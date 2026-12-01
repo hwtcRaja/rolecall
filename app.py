@@ -3935,6 +3935,8 @@ def init_db():
             ip TEXT DEFAULT '', user_agent TEXT DEFAULT '', agreed_at TIMESTAMP DEFAULT NOW(), PRIMARY KEY (user_id, version))""",
         """CREATE TABLE IF NOT EXISTS plan_access_log (
             id TEXT PRIMARY KEY, user_id TEXT, name TEXT DEFAULT '', ip TEXT DEFAULT '', at TIMESTAMP DEFAULT NOW())""",
+        # Names left blank by an earlier bug (the session name wasn't set)
+        "UPDATE plan_access_log l SET name=u.name FROM users u WHERE u.id=l.user_id AND COALESCE(l.name,'')=''",
         # Draft schedules on plan items (rehearsals, performances, class meetings)
         """CREATE TABLE IF NOT EXISTS plan_schedule (
             id TEXT PRIMARY KEY, item_id TEXT NOT NULL, name TEXT NOT NULL, event_type_id TEXT, date DATE NOT NULL,
@@ -4702,6 +4704,18 @@ def get_recipient_emails(settings=None):
         pass
     return emails
 
+
+@app.before_request
+def _session_name_alias():
+    """Some code reads the signed-in person's name as session['name'] and
+    some as session['user_name'] (the one login sets). Keep both filled so
+    nothing shows up as 'Someone', including sessions from before this fix."""
+    try:
+        if session.get('user_id') and not session.get('name') and session.get('user_name'):
+            session['name'] = session['user_name']
+    except Exception:
+        pass
+
 EMAIL_LOGO_URL = 'https://rolecall.hwtco.org/email-logo.png'
 _EMAIL_LOGO_CACHE = {}
 
@@ -5204,6 +5218,7 @@ def login():
     session.pop('impersonation_log_id', None)
     session['user_id'] = user['id']
     session['user_name'] = user['name']
+    session['name'] = user['name']
     session['role'] = user['role']
     # Store permissions in session for fast checking
     if user['role'] == 'admin':
@@ -5261,6 +5276,7 @@ def start_impersonation():
     session['impersonation_log_id'] = log_id
     session['user_id'] = target['id']
     session['user_name'] = target['name']
+    session['name'] = target['name']
     session['role'] = target['role']
     session['permissions'] = '{}' if target['role'] == 'admin' else (target.get('role_permissions') or '{}')
     result = {'id': target['id'], 'name': target['name'], 'email': target['email'],
@@ -5289,6 +5305,7 @@ def stop_impersonation():
     session.pop('impersonation_log_id', None)
     session['user_id'] = admin['id']
     session['user_name'] = admin['name']
+    session['name'] = admin['name']
     session['role'] = admin['role']
     session['permissions'] = '{}'
     return jsonify({'id': admin['id'], 'name': admin['name'], 'email': admin['email'],
@@ -5990,11 +6007,12 @@ def planner_access_report():
     try:
         agreed = fetchall(conn, '''SELECT a.typed_name, a.account_name, a.version, a.agreed_at, u.email FROM plan_agreements a
             LEFT JOIN users u ON u.id=a.user_id ORDER BY a.agreed_at DESC LIMIT 100''') or []
-        views = fetchall(conn, 'SELECT name, at FROM plan_access_log ORDER BY at DESC LIMIT 60') or []
+        views = fetchall(conn, '''SELECT COALESCE(NULLIF(l.name,''), u.name, 'Someone') AS name, u.email, l.at
+            FROM plan_access_log l LEFT JOIN users u ON u.id=l.user_id ORDER BY l.at DESC LIMIT 60''') or []
     finally:
         conn.close()
-    for r in agreed: r['agreed_at'] = str(r['agreed_at'])[:16]
-    for r in views: r['at'] = str(r['at'])[:16]
+    for r in agreed: r['agreed_at'] = str(r['agreed_at'])[:16].replace('T', ' ')
+    for r in views: r['at'] = str(r['at'])[:16].replace('T', ' ')
     return jsonify({'agreements': agreed, 'views': views, 'version': PLAN_AGREEMENT_VERSION})
 
 

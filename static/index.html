@@ -34768,7 +34768,7 @@ function renderRentalPaymentStatus(r){
     return '<div style="margin-top:8px;padding:8px 12px;background:'+bg+';border-radius:8px;border:1px solid '+border+'">'
       + '<div style="font-size:12px;font-weight:700;color:'+color+'">'+(paid ? ' Paid in Full' : overdue ? ' Payment Overdue' : ' Invoice Sent — Awaiting Payment')+'</div>'
       + '<div style="font-size:11px;color:'+color+';margin-top:2px">$'+((r.full_amount_cents||0)/100).toFixed(2)+(r.full_due_date?' · Due '+r.full_due_date:'')+(paid && r.full_paid_at ? ' · Paid '+String(r.full_paid_at).slice(0,10) : '')+'</div>'
-      + (!paid && r.full_public_url ? '<a href="'+r.full_public_url+'" target="_blank" style="font-size:11px;color:#145466;font-weight:600">View invoice </a>' : '')
+      + (!paid && r.full_public_url ? '<a href="'+r.full_public_url+'" target="_blank" style="font-size:11px;color:#145466;font-weight:600">View invoice </a>'+' <a href="#" style="font-size:11px;color:#145466;font-weight:600;margin-left:8px" onclick="event.preventDefault();resendRentalInvoice(\''+r.full_payment_id+'\',\''+r.agreement_id+'\')">Resend</a>' : '')
       + '</div>'
   }
   if((r.installment_count||0) > 0){
@@ -34803,7 +34803,7 @@ function renderRentalPaymentStatus(r){
     + (depositPaid && r.deposit_paid_at ? ' · Paid '+r.deposit_paid_at.slice(0,10) : '')
     + '</div>'
   if(!depositPaid && r.deposit_public_url){
-    html += '<a href="'+r.deposit_public_url+'" target="_blank" style="font-size:11px;color:#145466;font-weight:600">View invoice </a>'
+    html += '<a href="'+r.deposit_public_url+'" target="_blank" style="font-size:11px;color:#145466;font-weight:600">View invoice </a>'+' <a href="#" style="font-size:11px;color:#145466;font-weight:600;margin-left:8px" onclick="event.preventDefault();resendRentalInvoice(\''+r.deposit_payment_id+'\',\''+r.agreement_id+'\')">Resend</a>'
   }
   html += '</div>'
 
@@ -34825,7 +34825,7 @@ function renderRentalPaymentStatus(r){
         + (finalPaid && r.final_paid_at ? ' · Paid '+r.final_paid_at.slice(0,10) : '')
         + '</div>'
       if(!finalPaid && r.final_public_url){
-        html += '<a href="'+r.final_public_url+'" target="_blank" style="font-size:11px;color:#145466;font-weight:600">View invoice </a>'
+        html += '<a href="'+r.final_public_url+'" target="_blank" style="font-size:11px;color:#145466;font-weight:600">View invoice </a>'+' <a href="#" style="font-size:11px;color:#145466;font-weight:600;margin-left:8px" onclick="event.preventDefault();resendRentalInvoice(\''+r.final_payment_id+'\',\''+r.agreement_id+'\')">Resend</a>'
       }
       html += '</div>'
     }
@@ -35010,6 +35010,17 @@ async function checkRentalPaymentStatus(paymentId){
   } else {
     toast((res&&res.error)||'Could not check status','error')
   }
+}
+
+async function resendRentalInvoice(paymentId, agreementId){
+  const req = (_rentalData.requests||[]).find(r=>r.agreement_id===agreementId) || {}
+  const to = prompt('Email the invoice again to:', req.partner_email || '')
+  if(to === null) return
+  const res = await api('/api/rental/payments/'+paymentId+'/resend','POST',{to: to.trim()})
+  if(res && res.ok){
+    toast('Invoice sent again to '+res.to,'success')
+    if(document.getElementById('rental-payments-list-modal')) openRentalPaymentsListModal(agreementId)
+  } else toast((res&&res.error)||'Could not resend it','error')
 }
 
 async function markRentalPaymentPaid(paymentId, agreementId){
@@ -35319,6 +35330,7 @@ async function openRentalPaymentsListModal(agreementId){
       + (scheduled ? (autoWindow && !needsSending ? ' · Square invoice goes out automatically within the hour' : ' · Not yet invoiced'
                       + (p.due_date && !autoWindow ? ' · sends automatically '+_rpMinusDays(p.due_date, 7) : '')) : '') + '</div>'
       + (sendFailed ? '<div style="font-size:11.5px;color:#991b1b;margin-top:3px">'+escHtml(p.last_send_error)+'</div>' : '')
+      + (p.resent_at && !paid ? '<div style="font-size:11px;color:'+color+';margin-top:2px;opacity:.85">Resent '+escHtml(String(p.resent_at).slice(0,10))+(p.resend_count>1?' ('+p.resend_count+' times)':'')+'</div>' : '')
       + ((p.refunded_cents||p.credited_cents||p.credit_applied_cents) ? '<div style="font-size:11.5px;margin-top:3px;color:#6d28d9;font-weight:600">'
           + [p.refunded_cents?'Refunded $'+(p.refunded_cents/100).toFixed(2):'', p.credited_cents?'Turned into credit $'+(p.credited_cents/100).toFixed(2):'', p.credit_applied_cents?'Paid with credit $'+(p.credit_applied_cents/100).toFixed(2):''].filter(Boolean).join(' · ') + '</div>' : '')
       + '<div style="margin-top:6px;display:flex;gap:10px;align-items:center">'
@@ -35327,6 +35339,7 @@ async function openRentalPaymentsListModal(agreementId){
       + (paid && (p.amount_cents||0) > (p.refunded_cents||0) + (p.credited_cents||0) ? '<button class="btn btn-secondary btn-sm" style="font-size:11px;padding:4px 10px" onclick="rpRefund(\''+p.id+'\','+((p.amount_cents||0)-(p.refunded_cents||0)-(p.credited_cents||0))+')">Refund / credit</button>' : '')
       + (scheduled && _credit > 0 && (p.amount_cents||0) > 0 ? '<button class="btn btn-secondary btn-sm" style="font-size:11px;padding:4px 10px;color:#6d28d9" onclick="rpApplyCredit(\''+p.id+'\','+(p.amount_cents||0)+')">Apply credit</button>' : '')
       + (!paid && !scheduled?'<span style="font-size:11px;color:#145466;font-weight:600;cursor:pointer" onclick="checkRentalPaymentStatus(\''+p.id+'\').then(()=>openRentalPaymentsListModal(\''+agreementId+'\'))">Check Status</span>':'')
+      + (!paid && !scheduled && p.public_url ? '<button class="btn btn-secondary btn-sm" style="font-size:11px;padding:4px 10px" onclick="resendRentalInvoice(\''+p.id+'\',\''+agreementId+'\')">Resend</button>' : '')
       + (!paid?'<button class="btn btn-secondary btn-sm" style="font-size:11px;padding:4px 10px" onclick="markRentalPaymentPaid(\''+p.id+'\',\''+agreementId+'\')">Mark as Paid</button>':'')
       + (scheduled?'<button class="btn btn-secondary btn-sm" style="font-size:11px;padding:4px 10px" onclick="sendScheduledRentalInvoice(\''+p.id+'\',\''+agreementId+'\')">Send Now</button>':'')
       + (scheduled && p.payment_type==='installment'?'<button class="btn btn-secondary btn-sm" style="font-size:11px;padding:4px 10px" onclick="openEditRentalInstallmentModal(\''+p.id+'\',\''+agreementId+'\')">Edit</button>':'')

@@ -34760,6 +34760,16 @@ function renderRentalsPage(){
 // ── Deposit / Final Payment invoices (Square) ────────────────────────────
 
 function renderRentalPaymentStatus(r){
+  if(r.full_payment_id){
+    const paid = r.full_invoice_status === 'PAID'
+    const overdue = !paid && r.full_due_date && r.full_due_date < todayLocalISO()
+    const bg = paid ? '#f0fdf4' : overdue ? '#fef2f2' : '#fffbeb', border = paid ? '#86efac' : overdue ? '#fecaca' : '#fde68a', color = paid ? '#166534' : overdue ? '#991b1b' : '#92400e'
+    return '<div style="margin-top:8px;padding:8px 12px;background:'+bg+';border-radius:8px;border:1px solid '+border+'">'
+      + '<div style="font-size:12px;font-weight:700;color:'+color+'">'+(paid ? ' Paid in Full' : overdue ? ' Payment Overdue' : ' Invoice Sent — Awaiting Payment')+'</div>'
+      + '<div style="font-size:11px;color:'+color+';margin-top:2px">$'+((r.full_amount_cents||0)/100).toFixed(2)+(r.full_due_date?' · Due '+r.full_due_date:'')+(paid && r.full_paid_at ? ' · Paid '+String(r.full_paid_at).slice(0,10) : '')+'</div>'
+      + (!paid && r.full_public_url ? '<a href="'+r.full_public_url+'" target="_blank" style="font-size:11px;color:#145466;font-weight:600">View invoice </a>' : '')
+      + '</div>'
+  }
   if((r.installment_count||0) > 0){
     const paidCount = r.installment_paid_count||0
     const totalCount = r.installment_count||0
@@ -34826,8 +34836,18 @@ function renderRentalPaymentButtons(r){
   if(!r.partner_signed_at) return ''
   let html = ''
   const hasInstallments = (r.installment_count||0) > 0
-  const hasAnyPayments = hasInstallments || !!r.deposit_payment_id
-  if(hasInstallments){
+  const hasAnyPayments = hasInstallments || !!r.deposit_payment_id || !!r.full_payment_id
+  if(r.full_payment_id || (r.billing_frequency==='full' && !hasInstallments && !r.deposit_payment_id)){
+    // One payment for everything
+    if(!r.full_payment_id){
+      html += '<button class="btn btn-primary btn-sm" onclick="openFullInvoiceModal(\''+r.agreement_id+'\',\''+(r.total_amount||0)+'\')">Send Invoice'+((r.total_amount||0)>0?' for $'+((r.total_amount||0)/100).toFixed(2):'')+'</button>'
+      html += ' <a href="#" style="font-size:11.5px" onclick="event.preventDefault();this.nextElementSibling.style.display=\'inline\';this.remove()">Split it up instead</a><span style="display:none"> '
+        + '<button class="btn btn-secondary btn-sm" onclick="openDepositInvoiceModal(\''+r.agreement_id+'\')">Deposit Invoice</button> '
+        + '<button class="btn btn-secondary btn-sm" onclick="openPaymentPlanModal(\''+r.agreement_id+'\',\''+(r.total_amount||0)+'\',\''+(r.billing_months||6)+'\')">Installment Plan</button></span>'
+    } else if(r.full_invoice_status !== 'PAID'){
+      html += '<button class="btn btn-secondary btn-sm" onclick="checkRentalPaymentStatus(\''+r.full_payment_id+'\')">Check Payment Status</button>'
+    }
+  } else if(hasInstallments){
     const allPaid = r.installment_paid_count === r.installment_count
     if(allPaid){
       html += '<span style="font-size:12px;color:var(--green-600,#166534);font-weight:700"> Payment Plan Fully Paid</span>'
@@ -34921,6 +34941,23 @@ async function saveDepositInvoice(agreementId){
   } else {
     toast((res&&res.error)||'Could not generate invoice','error')
   }
+}
+
+function openFullInvoiceModal(agreementId, totalCents){
+  const total = totalCents>0 ? (totalCents/100).toFixed(2) : ''
+  showAdHocModal('full-inv','Send invoice',
+    '<div style="font-size:12.5px;color:var(--text-muted);margin-bottom:14px">One invoice for the whole amount, as the agreement says (paid in full, no deposit). Square emails it to the partner and hosts the payment page; RoleCall marks it paid automatically.</div>'
+    + '<div class="form-group"><label>Amount ($)</label><input type="number" id="full-amount" step="0.01" min="0" value="'+total+'"/>'
+    + (total?'<div style="font-size:11px;color:var(--text-muted);margin-top:4px">The agreement total. Change it only if something was added or taken off.</div>':'<div style="font-size:11px;color:#991b1b;margin-top:4px">No total is set on this partnership yet.</div>')+'</div>'
+    + '<div class="form-group"><label>Due date</label><input type="date" id="full-due" value="'+todayLocalISO()+'"/></div>'
+    + '<div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn btn-secondary" onclick="closeAdHocModal(\'full-inv\')">Cancel</button><button class="btn btn-primary" onclick="saveFullInvoice(\''+agreementId+'\')">Send Invoice</button></div>', 420)
+}
+async function saveFullInvoice(agreementId){
+  const amount = parseFloat((document.getElementById('full-amount')||{}).value), due = (document.getElementById('full-due')||{}).value
+  if(!amount || amount<=0){ toast('Enter the amount','error'); return }
+  const res = await api('/api/rental/agreements/'+agreementId+'/full-invoice','POST',{amount:amount, due_date:due})
+  if(res && res.ok){ toast(res.warning ? 'Invoice created, but: '+res.warning : 'Invoice sent','success'); closeAdHocModal('full-inv'); loadRentalsPage() }
+  else toast((res&&res.error)||'Could not send the invoice','error')
 }
 
 function openFinalInvoiceModal(agreementId, suggestedCents){

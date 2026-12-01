@@ -4697,10 +4697,52 @@ def get_recipient_emails(settings=None):
         pass
     return emails
 
+EMAIL_LOGO_URL = 'https://rolecall.hwtco.org/email-logo.png'
+_EMAIL_LOGO_CACHE = {}
+
+
+@app.route('/email-logo.png')
+def email_logo_png():
+    """The HWTC logo for emails: white on a transparent background, cropped
+    tight. The original hwtc_logo_white.png can be white on black and relied
+    on a CSS blend mode to hide the black, which Gmail and Outlook ignore, so
+    some people saw a black box behind the logo. This version needs nothing
+    from the email client."""
+    from flask import send_from_directory
+    if 'png' not in _EMAIL_LOGO_CACHE:
+        try:
+            import io, os
+            from PIL import Image
+            im = Image.open(os.path.join(app.root_path, 'static', 'images', 'hwtc_logo_white.png'))
+            if im.mode in ('RGBA', 'LA') or 'transparency' in im.info:
+                alpha = im.convert('RGBA').split()[3]
+                lum = im.convert('L')
+                # keep only what's both opaque and light (drops any dark backing)
+                from PIL import ImageChops
+                mask = ImageChops.multiply(alpha, lum.point(lambda v: min(255, int(v * 1.15))))
+            else:
+                mask = im.convert('L')   # white on black: brightness is the shape
+            box = mask.getbbox()
+            if box:
+                mask = mask.crop(box)
+            out = Image.new('RGBA', mask.size, (255, 255, 255, 0))
+            out.putalpha(mask)
+            if out.height > 240:
+                out = out.resize((int(out.width * 240 / out.height), 240), Image.LANCZOS)
+            buf = io.BytesIO(); out.save(buf, 'PNG', optimize=True)
+            _EMAIL_LOGO_CACHE['png'] = buf.getvalue()
+        except Exception as e:
+            app.logger.warning(f'email logo build failed, serving the original: {e}')
+            return send_from_directory(os.path.join(app.root_path, 'static', 'images'), 'hwtc_logo_white.png')
+    resp = app.response_class(_EMAIL_LOGO_CACHE['png'], mimetype='image/png')
+    resp.headers['Cache-Control'] = 'public, max-age=86400'
+    return resp
+
+
 def build_hwtc_email_html(subject, body_html, footer_note=''):
     """Wrap content in the standard HWTC branded email template."""
     footer_note = footer_note or 'You are receiving this email from Horizon West Theater Company. Questions? Reply to this email or contact us at <a href="mailto:info@hwtco.org" style="color:#0F6E56">info@hwtco.org</a>.'
-    logo_url = 'https://rolecall.hwtco.org/static/images/hwtc_logo_white.png'
+    logo_url = EMAIL_LOGO_URL
     return f'''<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1.0"/>
@@ -4711,7 +4753,7 @@ body{{font-family:Georgia,'Times New Roman',serif;background:#f5f4f0;color:#1a1a
 .wrapper{{max-width:620px;margin:32px auto;background:#fff;border-radius:12px;overflow:hidden;box-shadow:0 2px 16px rgba(0,0,0,0.08)}}
 .header{{background:#0d3d4d;padding:28px 40px;text-align:center}}
 .header-logo{{margin-bottom:12px}}
-.header-logo img{{height:48px;display:inline-block;mix-blend-mode:screen}}
+.header-logo img{{height:48px;display:inline-block}}
 .header h1{{font-size:22px;font-weight:400;color:#fff;line-height:1.35;margin-bottom:0}}
 .header-rule{{width:40px;height:2px;background:#1b708d;margin:14px auto 0}}
 .body{{padding:36px 40px}}
@@ -4832,7 +4874,7 @@ def build_waitlist_promoted_email_html(guardian_name, child_name, program_name, 
     return f'''
 <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:560px;margin:0 auto">
   <div style="background:linear-gradient(135deg,#0d3d4d,#145466);padding:32px 28px;text-align:center;border-radius:12px 12px 0 0">
-    <img src="https://rolecall.hwtco.org/static/images/hwtc_logo_white.png" alt="HWTC" style="height:40px;margin-bottom:14px"/>
+    <img src="https://rolecall.hwtco.org/email-logo.png" alt="HWTC" style="height:40px;margin-bottom:14px"/>
     <h1 style="color:#fff;margin:0;font-size:21px;font-weight:700">{heading}</h1>
     <p style="color:rgba(255,255,255,0.82);margin:6px 0 0;font-size:14px">{program_name}</p>
   </div>
@@ -4856,7 +4898,7 @@ def build_waitlist_email_html(guardian_name, program_name, position_desc, is_plu
     return f'''
 <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:560px;margin:0 auto">
   <div style="background:linear-gradient(135deg,#0d3d4d,#145466);padding:32px 28px;text-align:center;border-radius:12px 12px 0 0">
-    <img src="https://rolecall.hwtco.org/static/images/hwtc_logo_white.png" alt="HWTC" style="height:40px;margin-bottom:14px"/>
+    <img src="https://rolecall.hwtco.org/email-logo.png" alt="HWTC" style="height:40px;margin-bottom:14px"/>
     <h1 style="color:#fff;margin:0;font-size:21px;font-weight:700">You're on the Waitlist</h1>
     <p style="color:rgba(255,255,255,0.82);margin:6px 0 0;font-size:14px">{program_name}</p>
   </div>
@@ -4901,6 +4943,9 @@ def send_email(to_emails, subject, html_body, from_email=None, from_name=None, s
     (ok, error_or_none); on success the Resend response id is also
     returned as a third value when extra_headers is supplied, so callers
     can store it for threading."""
+    # A subject must be one line: replies to emails whose subject was folded
+    # across lines ("Re: …\n …") were being rejected by Resend.
+    subject = ' '.join(str(subject or '').split())
     settings = get_email_settings()
     api_key = settings.get('resend_api_key','').strip()
     if not api_key:
@@ -21921,7 +21966,7 @@ def build_report_email_html(report_type, data, params=None):
     today = date.today().strftime('%B %d, %Y')
     header = f'''<div style="font-family:-apple-system,sans-serif;max-width:700px;margin:0 auto">
     <div style="background:linear-gradient(135deg,#0d3d4d,#145466);padding:28px 32px;border-radius:12px 12px 0 0;color:#fff">
-        <img src="https://rolecall.hwtco.org/static/images/hwtc_logo_white.png" alt="HWTC" style="height:36px;margin-bottom:10px"/>
+        <img src="https://rolecall.hwtco.org/email-logo.png" alt="HWTC" style="height:36px;margin-bottom:10px"/>
         <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;opacity:0.7;margin-bottom:6px">Horizon West Theater Company</div>
         <div style="font-size:22px;font-weight:800">{{}}</div>
         <div style="font-size:13px;opacity:0.7;margin-top:4px">Generated {today}</div>
@@ -24029,7 +24074,7 @@ def email_send_report(rid):
         <td style="padding:8px 12px;font-weight:800;font-size:16px;color:#145466">{total:.1f}h</td></tr></tfoot></table>'''
     body = f'''<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:620px;margin:0 auto">
     <div style="background:linear-gradient(135deg,#0d3d4d,#145466);padding:28px 32px;border-radius:10px 10px 0 0;color:#fff">
-        <img src="https://rolecall.hwtco.org/static/images/hwtc_logo_white.png" style="height:40px;margin-bottom:12px" alt="HWTC"/>
+        <img src="https://rolecall.hwtco.org/email-logo.png" style="height:40px;margin-bottom:12px" alt="HWTC"/>
         <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:1px;opacity:0.7">Event Report</div>
         <div style="font-size:22px;font-weight:800;margin:4px 0"> {close_log.get('event_name','')}</div>
         <div style="font-size:13px;opacity:0.75">{close_log.get('event_date') or ''} &nbsp;·&nbsp; Opened by {open_log.get('elic_name',' - ') if open_log else ' - '} &nbsp;·&nbsp; Closed by {close_log.get('elic_name',' - ')}</div>
@@ -28671,7 +28716,7 @@ def create_board_meeting():
             for m in email_members:
                 body = f'''<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:560px;margin:0 auto">
                   <div style="background:linear-gradient(135deg,#0d3d4d,#145466);padding:28px 32px;border-radius:10px 10px 0 0">
-                    <img src="https://rolecall.hwtco.org/static/images/hwtc_logo_white.png" style="height:40px;margin-bottom:12px" alt="HWTC"/>
+                    <img src="https://rolecall.hwtco.org/email-logo.png" style="height:40px;margin-bottom:12px" alt="HWTC"/>
                     <div style="color:#fff;font-size:20px;font-weight:700"> Board Meeting Scheduled</div>
                   </div>
                   <div style="background:#fff;border:1px solid #e5e7eb;border-top:none;padding:28px 32px;border-radius:0 0 10px 10px">
@@ -32094,7 +32139,7 @@ def submit_refund_request():
                     f'Refund Request Received — {ref_number}',
                     f'''<div style="font-family:sans-serif;max-width:600px;margin:0 auto">
                         <div style="background:#145466;padding:20px 24px">
-                          <img src="https://rolecall.hwtco.org/static/images/hwtc_logo_white.png" height="40" style="height:40px"/>
+                          <img src="https://rolecall.hwtco.org/email-logo.png" height="40" style="height:40px"/>
                         </div>
                         <div style="padding:28px 24px">
                           <h2 style="color:#111;margin-bottom:8px">Refund Request Received</h2>
@@ -32356,7 +32401,7 @@ def update_refund_request(rid):
 
             html_body = f'''<div style="font-family:sans-serif;max-width:600px;margin:0 auto">
                 <div style="background:#145466;padding:20px 24px">
-                  <img src="https://rolecall.hwtco.org/static/images/hwtc_logo_white.png" height="40" style="height:40px"/>
+                  <img src="https://rolecall.hwtco.org/email-logo.png" height="40" style="height:40px"/>
                 </div>
                 <div style="padding:28px 24px">
                   <p style="color:#374151;font-size:15px;line-height:1.6">Dear {rr.get('requester_name','')},</p>
@@ -32557,7 +32602,7 @@ def process_square_refund(rid):
                     send_email(rr['requester_email'], f'Your Refund Has Been Processed — {rr["ref_number"]}',
                         f'''<div style="font-family:sans-serif;max-width:600px;margin:0 auto">
                         <div style="background:#145466;padding:20px 24px">
-                          <img src="https://rolecall.hwtco.org/static/images/hwtc_logo_white.png" height="40" style="height:40px"/>
+                          <img src="https://rolecall.hwtco.org/email-logo.png" height="40" style="height:40px"/>
                         </div>
                         <div style="padding:28px 24px">
                           <div style="background:#dcfce7;border:1.5px solid #86efac;border-radius:8px;padding:14px 16px;margin-bottom:20px">
@@ -32793,7 +32838,7 @@ def submit_licensing_request():
                     f'Licensing Request{"s" if len(created) > 1 else ""} Received',
                     f'''<div style="font-family:sans-serif;max-width:600px;margin:0 auto">
                         <div style="background:#145466;padding:20px 24px">
-                          <img src="https://rolecall.hwtco.org/static/images/hwtc_logo_white.png" height="40" style="height:40px"/>
+                          <img src="https://rolecall.hwtco.org/email-logo.png" height="40" style="height:40px"/>
                         </div>
                         <div style="padding:28px 24px">
                           <h2 style="color:#111;margin-bottom:8px">Licensing Request{"s" if len(created) > 1 else ""} Received</h2>
@@ -33310,7 +33355,7 @@ def public_submit_registration(slug):
                 send_email([email], f'You\'re on the interest list — {p["name"]}',
                     f'<div style="font-family:-apple-system,\'DM Sans\',sans-serif;max-width:560px;margin:0 auto;color:#1a2332">'
                     f'<div style="background:linear-gradient(135deg,#0d3d4d,#1b708d);padding:28px 24px;text-align:center;border-radius:12px 12px 0 0">'
-                    f'<img src="https://rolecall.hwtco.org/static/images/hwtc_logo_white.png" alt="HWTC" style="height:48px;margin-bottom:10px;display:block;margin-left:auto;margin-right:auto"/>'
+                    f'<img src="https://rolecall.hwtco.org/email-logo.png" alt="HWTC" style="height:48px;margin-bottom:10px;display:block;margin-left:auto;margin-right:auto"/>'
                     f'</div>'
                     f'<div style="background:#fff;padding:28px 28px 24px;border-radius:0 0 12px 12px;border:1px solid #e5e7eb">'
                     f'<h2 style="color:#0d3d4d;font-size:20px;margin:0 0 12px">You\'re on the list!</h2>'
@@ -34126,7 +34171,7 @@ def public_register_production(slug):
             send_email([email], f'You\'re on the interest list — {prod["name"]}',
                 f'<div style="font-family:-apple-system,sans-serif;max-width:560px;margin:0 auto">'
                 f'<div style="background:linear-gradient(135deg,#0d3d4d,#1b708d);padding:28px 24px;text-align:center;border-radius:12px 12px 0 0">'
-                f'<img src="https://rolecall.hwtco.org/static/images/hwtc_logo_white.png" alt="HWTC" style="height:48px;display:block;margin:0 auto 10px;mix-blend-mode:screen"/></div>'
+                f'<img src="https://rolecall.hwtco.org/email-logo.png" alt="HWTC" style="height:48px;display:block;margin:0 auto 10px"/></div>'
                 f'<div style="background:#fff;padding:28px;border-radius:0 0 12px 12px;border:1px solid #e5e7eb">'
                 f'<h2 style="color:#0d3d4d;margin:0 0 12px">You\'re on the list!</h2>'
                 f'<p>Hi {first},</p><p>Thanks for your interest in <strong>{prod["name"]}</strong>! We\'ll reach out as soon as registration opens.</p>'
@@ -34667,7 +34712,7 @@ def notify_production_interest_list(pid):
             send_email([email], f'Registration is now open — {prod["name"]}',
                 f'<div style="font-family:-apple-system,sans-serif;max-width:560px;margin:0 auto">'
                 f'<div style="background:linear-gradient(135deg,#0d3d4d,#1b708d);padding:28px 24px;text-align:center;border-radius:12px 12px 0 0">'
-                f'<img src="https://rolecall.hwtco.org/static/images/hwtc_logo_white.png" alt="HWTC" style="height:48px;display:block;margin:0 auto 10px;mix-blend-mode:screen"/></div>'
+                f'<img src="https://rolecall.hwtco.org/email-logo.png" alt="HWTC" style="height:48px;display:block;margin:0 auto 10px"/></div>'
                 f'<div style="background:#fff;padding:28px;border-radius:0 0 12px 12px;border:1px solid #e5e7eb">'
                 f'<h2 style="color:#0d3d4d;margin:0 0 12px">Registration is now open!</h2>'
                 f'<p>Hi {name},</p><p>Registration for <strong>{prod["name"]}</strong> is now open!</p>'
@@ -51584,7 +51629,7 @@ def notify_interest_list(pid):
             send_email([email], f'Registration is now open — {prog["name"]}',
                 f'<div style="font-family:-apple-system,sans-serif;max-width:560px;margin:0 auto;color:#1a2332">'
                 f'<div style="background:linear-gradient(135deg,#0d3d4d,#1b708d);padding:28px 24px;text-align:center;border-radius:12px 12px 0 0">'
-                f'<img src="https://rolecall.hwtco.org/static/images/hwtc_logo_white.png" alt="HWTC" style="height:48px;display:block;margin:0 auto 10px;mix-blend-mode:screen"/>'
+                f'<img src="https://rolecall.hwtco.org/email-logo.png" alt="HWTC" style="height:48px;display:block;margin:0 auto 10px"/>'
                 f'</div>'
                 f'<div style="background:#fff;padding:28px;border-radius:0 0 12px 12px;border:1px solid #e5e7eb">'
                 f'<h2 style="color:#0d3d4d;font-size:20px;margin:0 0 12px">Registration is now open!</h2>'

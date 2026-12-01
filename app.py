@@ -3941,6 +3941,11 @@ def init_db():
             start_time TEXT DEFAULT '', end_time TEXT DEFAULT '', location TEXT DEFAULT '', notes TEXT DEFAULT '',
             created_at TIMESTAMP DEFAULT NOW())""",
         "CREATE INDEX IF NOT EXISTS ix_plan_schedule_item ON plan_schedule(item_id)",
+        # Items without their own dates take them from their schedule (first to last date)
+        "ALTER TABLE plan_items ADD COLUMN IF NOT EXISTS dates_from_schedule BOOLEAN DEFAULT FALSE",
+        """UPDATE plan_items i SET start_date=s.lo, end_date=s.hi, dates_from_schedule=TRUE
+            FROM (SELECT item_id, MIN(date) AS lo, MAX(date) AS hi FROM plan_schedule GROUP BY item_id) s
+            WHERE s.item_id=i.id AND i.start_date IS NULL""",
         """CREATE TABLE IF NOT EXISTS plan_comments (
             id TEXT PRIMARY KEY, item_id TEXT NOT NULL, author TEXT DEFAULT '', body TEXT NOT NULL, created_at TIMESTAMP DEFAULT NOW())""",
         # Several ELICs per production / program (added to each of their events)
@@ -6216,14 +6221,30 @@ def planner_item_update(iid):
         if cur.get('status') == 'greenlit' and v['status'] != 'greenlit' and cur.get('greenlit_id'):
             v['status'] = 'greenlit'   # stays linked to the real thing it became
         old_start = str(cur['start_date'])[:10] if cur.get('start_date') else None
+        from_sched = bool(cur.get('dates_from_schedule'))
+        if 'start_date' in d and not v['start_date']:
+            from_sched = True            # dates cleared: follow the schedule again (if it has one)
+        elif from_sched and ('start_date' in d or 'end_date' in d):
+            import datetime as _dd
+            try:
+                old_len = (_dd.date.fromisoformat(str(cur['end_date'])[:10]) - _dd.date.fromisoformat(old_start)).days if old_start and cur.get('end_date') else None
+                new_len = (_dd.date.fromisoformat(v['end_date']) - _dd.date.fromisoformat(v['start_date'])).days if v['start_date'] and v['end_date'] else None
+            except Exception:
+                old_len = new_len = None
+            if not v['start_date']:
+                from_sched = True        # cleared: go back to following the schedule
+            elif old_len != new_len or (v['start_date'] == old_start and v['end_date'] != str(cur.get('end_date'))[:10]):
+                from_sched = False       # someone set the item's own dates
         if old_start and v['start_date'] and v['start_date'] != old_start and d.get('shift_schedule', True):
             import datetime as _d
             delta = (_d.date.fromisoformat(v['start_date']) - _d.date.fromisoformat(old_start)).days
             execute(conn, 'UPDATE plan_schedule SET date = date + %s WHERE item_id=%s', (delta, iid))
         execute(conn, '''UPDATE plan_items SET title=%s, kind=%s, status=%s, start_date=%s, end_date=%s, window_label=%s,
-                space=%s, color=%s, owner=%s, notes=%s, updated_at=NOW() WHERE id=%s''',
+                space=%s, color=%s, owner=%s, notes=%s, dates_from_schedule=%s, updated_at=NOW() WHERE id=%s''',
             (v['title'], v['kind'], v['status'], v['start_date'], v['end_date'], v['window_label'], v['space'], v['color'],
-             v['owner'], v['notes'], iid))
+             v['owner'], v['notes'], from_sched, iid))
+        if from_sched:
+            _plan_sync_span(conn, iid)
         conn.commit()
         row = fetchone(conn, '''SELECT i.*, (SELECT COUNT(*) FROM plan_comments c WHERE c.item_id=i.id) AS comments,
                 (SELECT COUNT(*) FROM plan_schedule ps WHERE ps.item_id=i.id) AS schedule_count
@@ -6406,6 +6427,22 @@ table{{width:100%;border-collapse:collapse}} td{{padding:5px 6px;border-bottom:1
 # class meetings). It moves with the item when the item is dragged, and on
 # Greenlight each date becomes a real event under the new production or
 # program, with its event type, times and place.
+def _plan_sync_span(conn, iid):
+    """An item with no dates of its own spans its schedule, first date to
+    last, so it isn't left in 'Not scheduled yet'. Keeps following the
+    schedule as dates are added or removed, until someone sets the item's
+    own dates."""
+    it = fetchone(conn, 'SELECT start_date, dates_from_schedule FROM plan_items WHERE id=%s', (iid,))
+    if not it or (it.get('start_date') and not it.get('dates_from_schedule')):
+        return
+    sp = fetchone(conn, 'SELECT MIN(date) AS lo, MAX(date) AS hi FROM plan_schedule WHERE item_id=%s', (iid,)) or {}
+    if sp.get('lo'):
+        execute(conn, 'UPDATE plan_items SET start_date=%s, end_date=%s, dates_from_schedule=TRUE, updated_at=NOW() WHERE id=%s',
+                (sp['lo'], sp['hi'], iid))
+    elif it.get('dates_from_schedule'):
+        execute(conn, 'UPDATE plan_items SET start_date=NULL, end_date=NULL, dates_from_schedule=FALSE, updated_at=NOW() WHERE id=%s', (iid,))
+
+
 def _plan_sched_rows(conn, iid):
     rows = fetchall(conn, '''SELECT s.*, COALESCE(t.name,'') AS type_name, COALESCE(t.color,'') AS type_color
         FROM plan_schedule s LEFT JOIN event_types t ON t.id=s.event_type_id
@@ -6422,7 +6459,8 @@ def planner_item_schedule(iid):
     conn = get_db()
     try:
         if request.method == 'DELETE':
-            execute(conn, 'DELETE FROM plan_schedule WHERE item_id=%s', (iid,)); conn.commit()
+            execute(conn, 'DELETE FROM plan_schedule WHERE item_id=%s', (iid,))
+            _plan_sync_span(conn, iid); conn.commit()
         elif request.method == 'POST':
             import datetime as _d
             d = request.json or {}
@@ -6458,6 +6496,7 @@ def planner_item_schedule(iid):
                 execute(conn, '''INSERT INTO plan_schedule (id, item_id, name, event_type_id, date, start_time, end_time, location, notes)
                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)''', (str(uuid.uuid4()), iid, base['name'], base['event_type_id'], dt,
                     base['start_time'], base['end_time'], base['location'], base['notes']))
+            _plan_sync_span(conn, iid)
             conn.commit()
         return jsonify(_plan_sched_rows(conn, iid))
     finally:
@@ -6484,6 +6523,7 @@ def planner_schedule_entry(sid):
             if 'event_type_id' in d: sets.append('event_type_id=%s'); vals.append(d.get('event_type_id') or None)
             if sets:
                 execute(conn, 'UPDATE plan_schedule SET ' + ', '.join(sets) + ' WHERE id=%s', tuple(vals) + (sid,))
+        _plan_sync_span(conn, row['item_id'])
         conn.commit()
         return jsonify(_plan_sched_rows(conn, row['item_id']))
     finally:
@@ -6976,6 +7016,7 @@ function openItem(id){
     + '<div class="two"><div class="f"><label>What is it</label><select id="f-kind"'+dis+'>'+Object.keys(KINDS).map(function(k){ return '<option value="'+k+'"'+(CUR.kind===k?' selected':'')+'>'+KINDS[k][0]+'</option>' }).join('')+'</select></div>'
     + '<div class="f"><label>How sure</label><select id="f-status"'+dis+'>'+Object.keys(STATUS).filter(function(k){ return k!=='greenlit' || CUR.status==='greenlit' }).map(function(k){ return '<option value="'+k+'"'+(CUR.status===k?' selected':'')+'>'+STATUS[k]+'</option>' }).join('')+'</select></div></div>'
     + '<div class="two"><div class="f"><label>From</label><input type="date" id="f-start" value="'+(CUR.start_date||'')+'"'+dis+'/></div><div class="f"><label>Through</label><input type="date" id="f-end" value="'+(CUR.end_date||'')+'"'+dis+'/></div></div>'
+    + '<div id="f-dates-note" class="muted" style="font-size:12px;margin-top:4px">'+(CUR.dates_from_schedule?'From its schedule: first to last date. Set your own dates to change that.':'')+'</div>'
     + '<div class="f"><label>Rough timing (if no dates yet)</label><input type="text" id="f-window" value="'+esc(CUR.window_label||'')+'" placeholder="e.g. Spring, March, after the holiday show"'+dis+'/></div>'
     + '<div class="two"><div class="f"><label>Where</label><input type="text" id="f-space" value="'+esc(CUR.space||'')+'" placeholder="Studio, Garden Theatre…"'+dis+'/></div><div class="f"><label>Who’s leading it</label><input type="text" id="f-owner" value="'+esc(CUR.owner||'')+'"'+dis+'/></div></div>'
     + '<div class="f"><label>Color</label><div class="swatches" id="f-color">'+SWATCH.map(function(c){ return '<button type="button" data-c="'+c+'" class="'+((CUR.color||'')===c?'on':'')+'" style="background:'+(c||'repeating-linear-gradient(135deg,#fff,#fff 4px,#ddd 4px,#ddd 8px)')+'" title="'+(c?c:'Use the type’s color')+'"'+dis+' onclick="pickColor(this)"></button>' }).join('')+'</div></div>'
@@ -7072,7 +7113,13 @@ async function saveScheduleEdit(sid){
 }
 async function delSchedule(sid){ var r = await api('/api/planner/schedule/'+sid,'DELETE'); if(r.error){ toast(r.error); return } loadSchedule(CUR.id); refreshQuiet() }
 async function clearSchedule(){ if(!confirm('Remove every date from this schedule?')) return; await api('/api/planner/items/'+CUR.id+'/schedule','DELETE'); loadSchedule(CUR.id); refreshQuiet() }
-async function refreshQuiet(){ var keep = CUR; var r = rangeFromTo(); var d = await api('/api/planner?scenario='+encodeURIComponent(S.scenario)+'&from='+r[0]+'&to='+r[1]); if(d && !d.error){ S.data = d; var ov = $('ov'); if(ov) ov.style.display='none'; render(); if(ov) ov.style.display='' } CUR = keep }
+async function refreshQuiet(){ var keep = CUR; var r = rangeFromTo(); var d = await api('/api/planner?scenario='+encodeURIComponent(S.scenario)+'&from='+r[0]+'&to='+r[1]); if(d && !d.error){ S.data = d; var ov = $('ov'); if(ov) ov.style.display='none'; render(); if(ov) ov.style.display='' }
+  CUR = keep
+  // the item's dates may now come from its schedule
+  var fresh = CUR && (S.data.items||[]).find(function(x){ return x.id===CUR.id })
+  if(fresh && fresh.dates_from_schedule && $('f-start')){ $('f-start').value = fresh.start_date||''; $('f-end').value = fresh.end_date||''; CUR.start_date = fresh.start_date; CUR.end_date = fresh.end_date; CUR.dates_from_schedule = true
+    $('f-dates-note').textContent = 'From its schedule: first to last date. Set your own dates to change that.' }
+  else if(fresh && !fresh.start_date && $('f-start')){ $('f-start').value=''; $('f-end').value=''; $('f-dates-note').textContent='' } }
 function greenlightBox(it, ro){
   if(it.status==='greenlit') return '<div class="box"><strong>✓ Greenlit</strong><div class="muted" style="margin-top:4px">Created as a '+(it.greenlit_kind==='program'?'program/class':esc(it.greenlit_kind||''))+(it.greenlit_by?' by '+esc(it.greenlit_by):'')+(it.greenlit_at?' on '+fmt(it.greenlit_at.slice(0,10)):'')+'. Finish setting it up in <a href="/" target="_blank">RoleCall</a>.</div></div>'
   if(ro) return ''
@@ -7092,7 +7139,8 @@ function pickColor(b){ document.querySelectorAll('#f-color button').forEach(func
 function closeItem(){ var o=$('ov'); if(o) o.remove(); CUR=null }
 function formVals(){
   return {title:$('f-title').value.trim(), kind:$('f-kind').value, status:$('f-status').value, start_date:$('f-start').value||null, end_date:$('f-end').value||$('f-start').value||null,
-    window_label:$('f-window').value, space:$('f-space').value, owner:$('f-owner').value, color:CUR.color||'', notes:$('f-notes').value, scenario_id:S.scenario}
+    window_label:$('f-window').value, space:$('f-space').value, owner:$('f-owner').value, color:CUR.color||'', notes:$('f-notes').value, scenario_id:S.scenario,
+    shift_schedule:false}   // typing dates sets the range; only dragging moves the schedule with it
 }
 async function saveCur(){
   var v = formVals(); if(!v.title){ toast('Give it a name'); return }

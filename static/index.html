@@ -35456,7 +35456,14 @@ async function partnerPortalLink(pid, action){
 
 async function approveRentalRequest(rid){
   const res = await api('/api/rental/requests/'+rid+'/approve','POST',{})
-  if(res&&res.ok){ toast('Request approved!','success'); loadRentalsPage() }
+  if(res&&res.ok){
+    toast('Request approved!','success')
+    await loadRentalsPage()
+    // Next step is the agreement: price it and generate it in one place
+    const req = (_rentalData.requests||[]).find(r=>r.id===rid)
+    if(req && req.status==='approved' && !req.agreement_id && (req.partnership_category||'') !== 'item_rental'
+       && confirm('Approved. Set the price and create the agreement now?')) openGenerateContractModal(rid)
+  }
   else toast((res&&res.error)||'Error','error')
 }
 
@@ -35615,6 +35622,20 @@ async function openGenerateContractModal(rid){
    <div style="font-size:16px;font-weight:800;color:var(--teal-dark);margin-bottom:4px">Generate Facility Use Agreement</div>
    <div style="font-size:13px;color:var(--text-muted);margin-bottom:6px">For <strong>${escHtml(req.partner_name||'')}</strong> &mdash; <strong>${escHtml(req.title||'')}</strong></div>
    <div style="margin-bottom:20px"><span style="padding:2px 10px;border-radius:20px;font-size:11px;font-weight:700;background:${catMeta.badge}">${catMeta.shortLabel}</span> <span style="font-size:11px;color:var(--text-muted)">— set on the request itself; change it there if this is wrong</span></div>
+   ${(!isTicketed && category!=='item_rental') ? `
+   <div style="background:var(--teal-light);border:1.5px solid var(--teal-100);border-radius:12px;padding:14px 16px;margin-bottom:18px">
+    <div style="font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:0.5px;color:var(--teal-dark);margin-bottom:8px">Price <span style="font-weight:400;text-transform:none;color:var(--text-muted)">— what the agreement and invoices will charge</span></div>
+    <div style="display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:10px">
+     <div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:4px">Rate type</label>
+      <select id="gen-rate-type" onchange="genPriceChanged('${rid}')" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box">
+       <option value="hourly">Hourly</option><option value="partial_day">Partial day</option><option value="half_day">Half day</option><option value="full_day">Full day</option><option value="flat">Flat fee</option></select></div>
+     <div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:4px">Rate ($)</label>
+      <input type="number" id="gen-rate" min="0" step="0.01" oninput="genPriceChanged('${rid}')" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:14px;font-weight:700;box-sizing:border-box"/></div>
+     <div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:4px">Total ($)</label>
+      <input type="number" id="gen-total" min="0" step="0.01" oninput="this.dataset.manual='1';genTotalChanged('${rid}')" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:16px;font-weight:800;box-sizing:border-box"/></div>
+    </div>
+    <div id="gen-price-hint" style="font-size:12px;color:var(--text-muted);margin-top:8px">Loading the schedule…</div>
+   </div>` : ''}
 
    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px">
     <div>
@@ -35707,6 +35728,7 @@ async function openGenerateContractModal(rid){
   </div>`
   overlay.addEventListener('click',function(e){ if(e.target===overlay) overlay.remove() })
   document.body.appendChild(overlay)
+  if(document.getElementById('gen-rate-type')) loadGenPricing(rid)
   await initContractEquipmentChecklist(rid)
   refreshRentalContractTerms(rid)
   api('/api/email-settings').then(function(s){
@@ -35716,6 +35738,54 @@ async function openGenerateContractModal(rid){
     if(nameEl && !nameEl.value) nameEl.value = s.rental_signatory_name || ''
     if(titleEl && !titleEl.value) titleEl.value = s.rental_signatory_title || ''
   })
+}
+
+// ── Price, inside the Generate Agreement window ──
+var _genPrice = {sessions:0, hours:0}
+async function loadGenPricing(rid){
+  const p = await api('/api/rental/requests/'+rid+'/pricing')
+  if(!p || p.error) return
+  _genPrice = {sessions: p.sessions||0, hours: p.total_hours||0}
+  const rt = document.getElementById('gen-rate-type'), rate = document.getElementById('gen-rate'), tot = document.getElementById('gen-total')
+  if(!rt) return
+  rt.value = ['hourly','partial_day','half_day','full_day','flat'].indexOf(p.rate_type)>=0 ? p.rate_type : 'hourly'
+  rate.value = p.rate_amount ? (p.rate_amount/100).toFixed(2) : ''
+  tot.value = p.total_amount ? (p.total_amount/100).toFixed(2) : ''
+  if(p.total_amount) tot.dataset.manual = '1'
+  genPriceChanged(rid)
+}
+function genSuggestedTotal(){
+  const rt = (document.getElementById('gen-rate-type')||{}).value, rate = parseFloat((document.getElementById('gen-rate')||{}).value)||0
+  if(!rate) return 0
+  if(rt==='hourly') return rate * (_genPrice.hours||0)
+  if(rt==='flat') return rate
+  return rate * (_genPrice.sessions||0)
+}
+function genPriceChanged(rid){
+  // Rate or rate type changed: fill the total in, unless someone typed their own
+  const tot = document.getElementById('gen-total'), sug = genSuggestedTotal()
+  if(tot && !tot.dataset.manual && sug){ tot.value = sug.toFixed(2); genTotalChanged(rid); return }
+  genPriceHint(rid)
+}
+function genPriceHint(rid){
+  const rt = (document.getElementById('gen-rate-type')||{}).value, tot = document.getElementById('gen-total'), hint = document.getElementById('gen-price-hint')
+  if(!hint) return
+  const sug = genSuggestedTotal()
+  const what = rt==='hourly' ? (_genPrice.hours||0)+' hour'+(_genPrice.hours===1?'':'s')+' across '+_genPrice.sessions+' session'+(_genPrice.sessions===1?'':'s')
+    : rt==='flat' ? 'one flat fee' : _genPrice.sessions+' session'+(_genPrice.sessions===1?'':'s')
+  const differs = tot && sug && Math.abs((parseFloat(tot.value)||0)-sug) > 0.004
+  hint.innerHTML = (_genPrice.sessions ? 'On the calendar: '+what+'.' : 'No dates on the calendar yet.')
+    + (sug ? ' Rate × that = <b>$'+sug.toFixed(2)+'</b>.' : '')
+    + (differs ? ' <a href="#" onclick="event.preventDefault();var t=document.getElementById(\'gen-total\');t.value=\''+sug.toFixed(2)+'\';delete t.dataset.manual;genTotalChanged(\''+rid+'\')">Use $'+sug.toFixed(2)+'</a>' : '')
+}
+function genTotalChanged(rid){
+  // Keep the payment plan in step with the price
+  const req = _rentalData.requests.find(r=>r.id===rid)
+  if(req){
+    req.total_amount = Math.round((parseFloat((document.getElementById('gen-total')||{}).value)||0)*100)
+    if(((document.querySelector('input[name="gen-billing-freq"]:checked')||{}).value)==='monthly') regenerateContractPaymentPlanRows(rid)
+  }
+  genPriceHint(rid)
 }
 
 async function initContractEquipmentChecklist(rid){
@@ -35811,6 +35881,15 @@ async function generateContract(rid){
   const req = _rentalData.requests.find(r=>r.id===rid) || {}
   const category = req.partnership_category || 'open_partnership'
   const isTicketed = category === 'ticketed_enrollment'
+  // Save the price first, so the agreement and invoices use it
+  if(document.getElementById('gen-rate-type')){
+    const totalC = Math.round((parseFloat((document.getElementById('gen-total')||{}).value)||0)*100)
+    if(!totalC && !confirm('No price is set, so the agreement will show $0. Generate it anyway?')) return
+    const pr = await api('/api/rental/requests/'+rid+'/pricing','POST',{rate_type: document.getElementById('gen-rate-type').value,
+      rate_amount: Math.round((parseFloat((document.getElementById('gen-rate')||{}).value)||0)*100), total_amount: totalC})
+    if(pr && pr.error){ toast(pr.error,'error'); return }
+    req.total_amount = totalC
+  }
   const depositVal = parseFloat((document.getElementById('gen-deposit')||{}).value||0)||0
   const depositStr = depositVal > 0 ? '$'+depositVal.toFixed(2) : null
   // Standard terms come from the editable clause library (Settings > Contract

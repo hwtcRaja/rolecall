@@ -2127,6 +2127,9 @@ def init_db():
         'CREATE INDEX IF NOT EXISTS ix_rental_internal_notes_request ON rental_internal_notes(request_id)',
         "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS awaiting_feedback BOOLEAN DEFAULT FALSE",
         "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS awaiting_since TIMESTAMP",
+        # When a lost invoice was emailed to the partner again
+        "ALTER TABLE rental_payments ADD COLUMN IF NOT EXISTS resent_at TIMESTAMP",
+        "ALTER TABLE rental_payments ADD COLUMN IF NOT EXISTS resend_count INTEGER DEFAULT 0",
         # Finished, denied, cancelled and archived partnerships aren't waiting on anyone
         "UPDATE rental_requests SET awaiting_feedback=FALSE WHERE awaiting_feedback AND status IN ('completed','denied','cancelled','archived')",
         "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS tour_scheduled_date TEXT DEFAULT ''",
@@ -46838,6 +46841,57 @@ def create_full_invoice(aid):
     if not pid:
         return jsonify({'error': payment_err or 'Could not generate the invoice'}), 400
     return jsonify({'ok': True, 'id': pid, 'warning': payment_err})
+
+@app.route('/api/rental/payments/<pid>/resend', methods=['POST'])
+def resend_rental_invoice(pid):
+    """Email the partner their invoice again (for when it got lost). Sends
+    our own email with the amount, due date and a Pay button that opens
+    Square's payment page for that same invoice, so nothing is duplicated.
+    Optionally to a different address."""
+    err = require_permission('rentals')
+    if err: return err
+    d = request.json or {}
+    conn = get_db()
+    try:
+        p = fetchone(conn, '''SELECT rp.*, rr.title, pr.name AS partner_name, pr.contact_name, pr.contact_email
+            FROM rental_payments rp JOIN rental_agreements ra ON ra.id=rp.agreement_id
+            JOIN rental_requests rr ON rr.id=ra.request_id LEFT JOIN rental_partners pr ON pr.id=rr.partner_id
+            WHERE rp.id=%s''', (pid,))
+        if not p:
+            return jsonify({'error': 'Invoice not found'}), 404
+        if (p.get('square_invoice_status') or '') == 'PAID':
+            return jsonify({'error': 'That invoice is already paid.'}), 400
+        if not p.get('public_url'):
+            return jsonify({'error': 'This one hasn’t been sent yet. Use Send Now instead.'}), 400
+        to = (d.get('to') or p.get('contact_email') or '').strip()
+        if '@' not in to:
+            return jsonify({'error': 'No email address to send it to.'}), 400
+        from html import escape as E
+        label = p.get('installment_label') or {'deposit': 'Deposit', 'final': 'Final payment', 'full': 'Payment in full'}.get(p.get('payment_type'), 'Invoice')
+        amt = f"${(int(p.get('amount_cents') or 0)) / 100:,.2f}"
+        due = ''
+        try:
+            import datetime as _d
+            due = _d.date.fromisoformat(str(p.get('due_date'))[:10]).strftime('%B %-d, %Y') if p.get('due_date') else ''
+        except Exception:
+            due = str(p.get('due_date') or '')
+        first = (p.get('contact_name') or '').split(' ')[0] or 'there'
+        body = (f"<p>Hi {E(first)},</p><p>Here’s your invoice again for <b>{E(p.get('title') or 'your Artistic Partnership')}</b>, in case the first one got lost.</p>"
+                f"<table style='border-collapse:collapse;margin:10px 0;font-size:14px'><tr><td style='padding:4px 14px 4px 0;color:#555'>Invoice</td><td><b>{E(label)}</b></td></tr>"
+                f"<tr><td style='padding:4px 14px 4px 0;color:#555'>Amount</td><td><b>{amt}</b></td></tr>"
+                + (f"<tr><td style='padding:4px 14px 4px 0;color:#555'>Due</td><td><b>{E(due)}</b></td></tr>" if due else '') + "</table>"
+                f"<p style='margin:18px 0'><a href='{E(p['public_url'])}' style='display:inline-block;background:#16728b;color:#fff;text-decoration:none;font-weight:800;padding:12px 26px;border-radius:9px'>View &amp; pay invoice</a></p>"
+                f"<p style='font-size:13px;color:#666'>The button opens the same Square invoice as before, so you won’t be charged twice. If you’ve already paid, you can ignore this.</p>")
+        subj = f"Your invoice: {label} for {p.get('title') or 'your partnership'}"
+        ok, e = send_email([to], subj, build_hwtc_email_html(subj, body), source='rental_invoice_resend')
+        if not ok:
+            return jsonify({'error': e or 'Could not send the email'}), 500
+        execute(conn, 'UPDATE rental_payments SET resent_at=NOW(), resend_count=COALESCE(resend_count,0)+1 WHERE id=%s', (pid,))
+        conn.commit()
+        return jsonify({'ok': True, 'to': to})
+    finally:
+        conn.close()
+
 
 RENTAL_INVOICE_LEAD_DAYS = 7  # auto-send each installment's Square invoice this many days before its due date
 

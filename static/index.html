@@ -34527,7 +34527,8 @@ function renderRentalsPage(){
   const needsAttention = r => !r.awaiting_feedback && !hasUpcomingTour(r) && !['denied','cancelled','signed','active','completed','archived'].includes(r.status)
   const isOngoing = r => ['signed','active'].includes(r.status)
   const needsAttentionCount = requests.filter(needsAttention).length
-  const awaitingFeedbackCount = requests.filter(r=>r.awaiting_feedback).length
+  const isAwaiting = r => r.awaiting_feedback && !['completed','denied','cancelled','archived'].includes(r.status)
+  const awaitingFeedbackCount = requests.filter(isAwaiting).length
   const tourScheduledCount = requests.filter(r=>r.tour_scheduled_date).length
   const ongoingCount = requests.filter(isOngoing).length
   const completedCount = requests.filter(r=>r.status==='completed').length
@@ -34549,7 +34550,7 @@ function renderRentalsPage(){
 
   const filteredRequests = _rentalFilter === 'needs_attention' ? requests.filter(needsAttention)
     : _rentalFilter === 'ongoing' ? requests.filter(isOngoing)
-    : _rentalFilter === 'awaiting_feedback' ? requests.filter(r=>r.awaiting_feedback)
+    : _rentalFilter === 'awaiting_feedback' ? requests.filter(isAwaiting)
     : _rentalFilter === 'tour_scheduled' ? requests.filter(r=>r.tour_scheduled_date)
     : _rentalFilter === 'completed' ? requests.filter(r=>r.status==='completed')
     : _rentalFilter === 'archived' ? requests.filter(r=>r.status==='archived')
@@ -34607,7 +34608,7 @@ function renderRentalsPage(){
           <div style="font-size:15px;font-weight:700">${escHtml(r.title||'')}</div>
           <span style="padding:2px 10px;border-radius:20px;font-size:11px;font-weight:700;background:${stColor}">${stLabel}</span>
           <span style="padding:2px 10px;border-radius:20px;font-size:11px;font-weight:700;background:${rentalCategoryMeta(r.partnership_category).badge}" title="${escHtml(rentalCategoryMeta(r.partnership_category).desc)}">${rentalCategoryMeta(r.partnership_category).shortLabel}</span>
-          ${r.awaiting_feedback?'<span style="padding:2px 10px;border-radius:20px;font-size:11px;font-weight:700;background:#dbeafe;color:#1e40af"> Awaiting Feedback</span>':''}
+          ${(r.awaiting_feedback && !['completed','denied','cancelled','archived'].includes(r.status))?'<span style="padding:2px 10px;border-radius:20px;font-size:11px;font-weight:700;background:#dbeafe;color:#1e40af"> Awaiting Feedback'+(function(){ if(!r.awaiting_since) return ''; var d=Math.floor((Date.now()-new Date(String(r.awaiting_since).replace(' ','T')).getTime())/864e5); return d>0?' · '+d+' day'+(d===1?'':'s'):'' })()+'</span>':''}
           ${r.tour_scheduled_date?'<span style="padding:2px 10px;border-radius:20px;font-size:11px;font-weight:700;background:#ffedd5;color:#9a3412"> Tour: '+r.tour_scheduled_date+(r.tour_scheduled_time?' '+r.tour_scheduled_time:'')+'</span>':''}
           ${r.source==='interest_form'?'<span style="padding:2px 10px;border-radius:20px;font-size:11px;font-weight:700;background:#ede9fe;color:#6d28d9"> Interest Form</span>':''}
          </div>
@@ -36629,6 +36630,8 @@ async function openRentalMessagesModal(rid){
     <div id="rm-reply-editor" style="height:140px;background:var(--surface);font-size:14px"></div>
    </div>
    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;flex-shrink:0">
+    <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;margin-right:auto;cursor:pointer" title="Untick for a thank-you or final confirmation, so this doesn't sit in Awaiting Feedback">
+     <input type="checkbox" id="rm-expect-reply" checked style="width:auto"/> Waiting for their reply</label>
     <button class="btn btn-secondary" onclick="this.closest('[style*=fixed]').remove()">Close</button>
     <button class="btn btn-primary" onclick="sendRentalMessage('${rid}')">Send</button>
    </div>
@@ -36675,9 +36678,12 @@ async function sendRentalMessage(rid){
   const body = _rentalMessageQuill.root.innerHTML
   const isEmpty = _rentalMessageQuill.getText().trim().length === 0
   if(isEmpty) return
-  const res = await api('/api/rental/requests/'+rid+'/messages','POST',{body})
+  const expect = !!(document.getElementById('rm-expect-reply')||{checked:true}).checked
+  const res = await api('/api/rental/requests/'+rid+'/messages','POST',{body, expect_reply: expect})
   if(res && res.ok){
     _rentalMessageQuill.setContents([])
+    const rr = (_rentalData.requests||[]).find(x=>x.id===rid); if(rr){ rr.awaiting_feedback = expect; rr.awaiting_since = expect ? new Date().toISOString() : null }
+    const cb = document.getElementById('rm-expect-reply'); if(cb) cb.checked = true
     await loadRentalThread(rid)
   } else {
     toast((res&&res.error)||'Could not send message','error')

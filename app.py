@@ -43934,6 +43934,12 @@ def get_rental_requests():
             (SELECT COUNT(*) FROM rental_messages rm WHERE rm.request_id=rr.id
                 AND rm.direction='inbound' AND rm.read_at IS NULL) AS unread_message_count,
             (SELECT id FROM rental_payments WHERE agreement_id=ra.id AND payment_type='deposit' ORDER BY created_at DESC LIMIT 1) AS deposit_payment_id,
+            (SELECT id FROM rental_payments WHERE agreement_id=ra.id AND payment_type='full' ORDER BY created_at DESC LIMIT 1) AS full_payment_id,
+            (SELECT amount_cents FROM rental_payments WHERE agreement_id=ra.id AND payment_type='full' ORDER BY created_at DESC LIMIT 1) AS full_amount_cents,
+            (SELECT square_invoice_status FROM rental_payments WHERE agreement_id=ra.id AND payment_type='full' ORDER BY created_at DESC LIMIT 1) AS full_invoice_status,
+            (SELECT paid_at FROM rental_payments WHERE agreement_id=ra.id AND payment_type='full' ORDER BY created_at DESC LIMIT 1) AS full_paid_at,
+            (SELECT public_url FROM rental_payments WHERE agreement_id=ra.id AND payment_type='full' ORDER BY created_at DESC LIMIT 1) AS full_public_url,
+            (SELECT due_date FROM rental_payments WHERE agreement_id=ra.id AND payment_type='full' ORDER BY created_at DESC LIMIT 1) AS full_due_date,
             (SELECT amount_cents FROM rental_payments WHERE agreement_id=ra.id AND payment_type='deposit' ORDER BY created_at DESC LIMIT 1) AS deposit_amount_cents,
             (SELECT square_invoice_status FROM rental_payments WHERE agreement_id=ra.id AND payment_type='deposit' ORDER BY created_at DESC LIMIT 1) AS deposit_invoice_status,
             (SELECT paid_at FROM rental_payments WHERE agreement_id=ra.id AND payment_type='deposit' ORDER BY created_at DESC LIMIT 1) AS deposit_paid_at,
@@ -46804,6 +46810,30 @@ def create_final_invoice(aid):
         return jsonify({'error': payment_err or 'Could not generate the final payment invoice'}), 400
     return jsonify({'ok': True, 'id': pid, 'warning': payment_err})
 
+@app.route('/api/rental/agreements/<aid>/full-invoice', methods=['POST'])
+def create_full_invoice(aid):
+    """One invoice for the whole amount, for agreements set to 'Full amount
+    collected upon signing' (no deposit, no installments)."""
+    err = require_permission('rentals')
+    if err: return err
+    d = request.json or {}
+    try:
+        amount_cents = int(round(float(d.get('amount') or 0) * 100))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Enter a valid amount'}), 400
+    due_date = (d.get('due_date') or '').strip() or date.today().isoformat()
+    conn = get_db()
+    existing = fetchone(conn, "SELECT id FROM rental_payments WHERE agreement_id=%s AND payment_type='full' AND COALESCE(square_invoice_status,'') NOT IN ('CANCELED','CANCELLED')", (aid,))
+    if existing and not d.get('again'):
+        conn.close()
+        return jsonify({'error': 'An invoice for the full amount has already been sent.'}), 400
+    user = fetchone(conn, 'SELECT name FROM users WHERE id=%s', (session.get('user_id'),))
+    pid, payment_err = _generate_rental_invoice(conn, aid, 'full', amount_cents, due_date, (user or {}).get('name', 'RoleCall'), label='Payment in full')
+    conn.close()
+    if not pid:
+        return jsonify({'error': payment_err or 'Could not generate the invoice'}), 400
+    return jsonify({'ok': True, 'id': pid, 'warning': payment_err})
+
 RENTAL_INVOICE_LEAD_DAYS = 7  # auto-send each installment's Square invoice this many days before its due date
 
 def _send_scheduled_rental_invoice(conn, payment_id, created_by):
@@ -47588,8 +47618,8 @@ def _apply_rental_invoice_update(conn, payment, invoice):
             req = fetchone(conn, '''SELECT rr.*, rp.name AS partner_name, rp.contact_email AS partner_email
                 FROM rental_requests rr LEFT JOIN rental_partners rp ON rp.id=rr.partner_id
                 WHERE rr.id=%s''', (agr['request_id'],))
-            label = payment.get('installment_label') or ('Deposit' if payment['payment_type'] == 'deposit' else 'Final Payment')
-            if req and payment['payment_type'] in ('deposit', 'installment') and req.get('status') in ('pending', 'approved', 'signed'):
+            label = payment.get('installment_label') or ('Deposit' if payment['payment_type'] == 'deposit' else 'Payment in full' if payment['payment_type'] == 'full' else 'Final Payment')
+            if req and payment['payment_type'] in ('deposit', 'installment', 'full') and req.get('status') in ('pending', 'approved', 'signed'):
                 execute(conn, "UPDATE rental_requests SET status='active', updated_at=NOW() WHERE id=%s", (req['id'],))
             # Figure out how much of this agreement is now paid off, across
             # every invoice (deposit/final/installments) tied to it, so the

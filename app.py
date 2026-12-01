@@ -44371,6 +44371,43 @@ def _generate_rental_occurrences_base(conn, request_id, d):
         _insert(cur.isoformat(), stime, etime)
         cur += _dto2.timedelta(days=1)
 
+
+@app.route('/api/rental/requests/<rid>/pricing', methods=['GET', 'POST'])
+def rental_request_pricing(rid):
+    """Just the price of a partnership (rate type, rate, total), so the
+    Generate Agreement window can set it without the full edit form. Also
+    reports how many sessions and hours are on the calendar, to suggest a total."""
+    err = require_auth()
+    if err: return err
+    conn = get_db()
+    try:
+        req = fetchone(conn, 'SELECT id, rate_type, rate_amount, total_amount, start_time, end_time FROM rental_requests WHERE id=%s', (rid,))
+        if not req:
+            return jsonify({'error': 'Not found'}), 404
+        if request.method == 'POST':
+            d = request.json or {}
+            rt = d.get('rate_type') if d.get('rate_type') in ('hourly', 'partial_day', 'half_day', 'full_day', 'flat') else (req.get('rate_type') or 'hourly')
+            execute(conn, 'UPDATE rental_requests SET rate_type=%s, rate_amount=%s, total_amount=%s, updated_at=NOW() WHERE id=%s',
+                    (rt, max(0, int(d.get('rate_amount') or 0)), max(0, int(d.get('total_amount') or 0)), rid))
+            conn.commit()
+            req = fetchone(conn, 'SELECT id, rate_type, rate_amount, total_amount, start_time, end_time FROM rental_requests WHERE id=%s', (rid,))
+        occ = fetchall(conn, '''SELECT occurrence_date, COALESCE(NULLIF(start_time,''), %s) AS st, COALESCE(NULLIF(end_time,''), %s) AS et
+            FROM rental_occurrences WHERE request_id=%s AND COALESCE(status,'scheduled') <> 'cancelled' ''',
+            (req.get('start_time') or '', req.get('end_time') or '', rid)) or []
+    finally:
+        conn.close()
+    def hours(st, et):
+        try:
+            a = [int(x) for x in str(st)[:5].split(':')]; b = [int(x) for x in str(et)[:5].split(':')]
+            h = (b[0] * 60 + b[1] - a[0] * 60 - a[1]) / 60
+            return h if h > 0 else 0
+        except Exception:
+            return 0
+    return jsonify({'rate_type': req.get('rate_type') or 'hourly', 'rate_amount': int(req.get('rate_amount') or 0),
+                    'total_amount': int(req.get('total_amount') or 0), 'sessions': len(occ),
+                    'total_hours': round(sum(hours(o['st'], o['et']) for o in occ), 2)})
+
+
 @app.route('/api/rental/requests/<rid>', methods=['PUT'])
 def update_rental_request(rid):
     err = require_auth()

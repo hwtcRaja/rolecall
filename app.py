@@ -2126,6 +2126,9 @@ def init_db():
             created_at TIMESTAMP DEFAULT NOW())""",
         'CREATE INDEX IF NOT EXISTS ix_rental_internal_notes_request ON rental_internal_notes(request_id)',
         "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS awaiting_feedback BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS awaiting_since TIMESTAMP",
+        # Finished, denied, cancelled and archived partnerships aren't waiting on anyone
+        "UPDATE rental_requests SET awaiting_feedback=FALSE WHERE awaiting_feedback AND status IN ('completed','denied','cancelled','archived')",
         "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS tour_scheduled_date TEXT DEFAULT ''",
         "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS tour_scheduled_time TEXT DEFAULT ''",
 
@@ -43412,7 +43415,7 @@ def set_rental_awaiting_feedback(rid):
     if not req:
         conn.close()
         return jsonify({'error': 'Not found'}), 404
-    execute(conn, 'UPDATE rental_requests SET awaiting_feedback=%s WHERE id=%s', (value, rid))
+    execute(conn, 'UPDATE rental_requests SET awaiting_feedback=%s, awaiting_since=CASE WHEN %s THEN NOW() ELSE NULL END WHERE id=%s', (value, value, rid))
     conn.commit(); conn.close()
     return jsonify({'ok': True, 'awaiting_feedback': value})
 
@@ -44760,6 +44763,7 @@ def deny_rental_request(rid):
         'at': _dtrd.datetime.now().isoformat(),
         'reason': reason
     })
+    execute(conn, "UPDATE rental_requests SET awaiting_feedback=FALSE, awaiting_since=NULL WHERE id=%s", (rid,))
     execute(conn, '''UPDATE rental_requests SET status='denied', denial_reason=%s,
         approval_history=%s, updated_at=NOW() WHERE id=%s''',
         (reason, _jrd.dumps(history), rid))
@@ -45422,6 +45426,7 @@ def archive_rental_request(rid):
         except Exception: history = []
         note = (d.get('note') or '').strip()[:1000]
         history.append({'action': 'archived', 'by': user.get('name', 'Admin'), 'at': _dta.datetime.now().isoformat(), 'reason': note})
+        execute(conn, "UPDATE rental_requests SET awaiting_feedback=FALSE, awaiting_since=NULL WHERE id=%s", (rid,))
         execute(conn, '''UPDATE rental_requests SET archived_from_status=status, status='archived', archive_note=%s,
             approval_history=%s, updated_at=NOW() WHERE id=%s''', (note, json.dumps(history), rid))
         # if it had been put on the calendar, free those dates
@@ -45509,7 +45514,7 @@ def complete_rental_request(rid):
     if req['status'] not in ('signed', 'active'):
         conn.close()
         return jsonify({'error': 'Only signed or active partnerships can be marked completed'}), 400
-    execute(conn, "UPDATE rental_requests SET status='completed', updated_at=NOW() WHERE id=%s", (rid,))
+    execute(conn, "UPDATE rental_requests SET status='completed', awaiting_feedback=FALSE, awaiting_since=NULL, updated_at=NOW() WHERE id=%s", (rid,))
     conn.commit(); conn.close()
     return jsonify({'ok': True})
 
@@ -48079,9 +48084,14 @@ def send_rental_message(rid):
         (id, request_id, direction, from_email, from_name, to_email, subject, body_html, body_text, sent_by)
         VALUES (%s,%s,'outbound',%s,%s,%s,%s,%s,%s,%s)''',
         (mid, rid, '', sender_name, to_email, subject, body_html, body_text, sender_name))
-    execute(conn, 'UPDATE rental_requests SET awaiting_feedback=TRUE WHERE id=%s', (rid,))
+    # "Waiting for their reply" is the sender's call: a thank-you or a final
+    # confirmation closes the loop instead of opening one.
+    d_ = request.json or {}
+    waiting = d_.get('expect_reply', True) is not False
+    execute(conn, 'UPDATE rental_requests SET awaiting_feedback=%s, awaiting_since=CASE WHEN %s THEN NOW() ELSE NULL END WHERE id=%s',
+            (waiting, waiting, rid))
     conn.commit(); conn.close()
-    return jsonify({'ok': True})
+    return jsonify({'ok': True, 'awaiting_feedback': waiting})
 
 def _rental_portal_thread_html(msgs):
     if not msgs:
@@ -48621,7 +48631,7 @@ def public_rental_message_submit(token):
         VALUES (%s,%s,'inbound',%s,%s,%s,%s,%s)''',
         (mid, req['id'], req.get('partner_email', ''), req.get('partner_contact', ''),
          f'Re: {req.get("title","")}', safe_body_html, body))
-    execute(conn, 'UPDATE rental_requests SET awaiting_feedback=FALSE WHERE id=%s', (req['id'],))
+    execute(conn, 'UPDATE rental_requests SET awaiting_feedback=FALSE, awaiting_since=NULL WHERE id=%s', (req['id'],))
     conn.commit()
     try:
         es = fetchone(conn, 'SELECT rental_approver_emails, rental_approval_levels FROM email_settings WHERE id=1') or {}

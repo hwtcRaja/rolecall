@@ -6664,6 +6664,7 @@ select,input[type=text],input[type=date],textarea{padding:7px 10px;border-radius
 .mtag{font-size:10px;font-weight:800;color:var(--muted)}
 .mreal{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .msched{font-size:10.5px;margin-top:2px;padding-left:5px;border-left:3px solid;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mrun{height:5px;border-radius:3px;margin-top:4px;cursor:pointer}
 .mchip{display:block;margin-top:3px;padding:2px 6px;border-radius:5px;font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:grab;user-select:none;touch-action:none;border:1.5px solid transparent}
 /* drawer */
 .ov{position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:50;display:flex;justify-content:flex-end}
@@ -6895,18 +6896,26 @@ function monthHTML(){
     var hol = S.showReal && (R.holidays||[]).find(function(c){ return c.start<=d && d<=c.end })
     var ev = S.showReal ? (R.events||[]).filter(function(e){ return e.date===d }) : []
     // Long runs (over a week, like a 7-week class) show on their first day and once a week, not every day
-    var mine = items.filter(function(it){ var e=it.end_date||it.start_date; if(!(it.start_date<=d && d<=e)) return false
-      return days(it.start_date,e) < 7 || d===it.start_date || dd.getDay()===0 || i===0 })
+    var covering = items.filter(function(it){ var e=it.end_date||it.start_date; return !(it.schedule_count>0) && it.start_date<=d && d<=e })
+    var mine = covering.filter(function(it){ return d===it.start_date || i===0 || (dd.getDate()===1 && d>it.start_date) })
+    var runs = covering.filter(function(it){ return mine.indexOf(it) < 0 })
     h += '<div class="mcell'+(dd.getMonth()!==m?' out':'')+(cl?' closed':'')+'" data-date="'+d+'"><div class="mday">'+dd.getDate()+(d===iso(new Date())?' · today':'')+'</div>'
       + (cl?'<div class="mtag">Studio closed'+(cl.reason?' · '+esc(cl.reason):'')+'</div>':'') + (hol&&!cl?'<div class="mtag">Phone closed'+(hol.label?' · '+esc(hol.label):'')+'</div>':'')
       + ev.slice(0,2).map(function(e){ return '<div class="mreal" title="'+esc(e.name)+'">· '+esc(e.what?e.what+': ':'')+esc(e.name)+'</div>' }).join('') + (ev.length>2?'<div class="mreal">+'+(ev.length-2)+' more</div>':'')
-      + mine.map(function(it){ return '<div class="mchip plan" data-id="'+it.id+'" style="'+styleFor(it)+'" title="'+esc(it.title)+'">'+(it.status==='greenlit'?'✓ ':'')+(it.start_date===d||i===0?esc(it.title):'↳ '+esc(it.title))+'</div>' }).join('')
+      + mine.map(function(it){ var e=it.end_date||it.start_date
+          return '<div class="mchip plan" data-id="'+it.id+'" style="'+styleFor(it)+'" title="'+esc(it.title+' · '+fmt(it.start_date)+(e!==it.start_date?' – '+fmt(e):''))+'">'+(it.status==='greenlit'?'✓ ':'')+esc(it.title)+(e!==it.start_date && it.start_date===d?' <span style="font-weight:500;opacity:.85">→ '+fmt(e)+'</span>':'')+'</div>' }).join('')
+      + runs.map(function(it){ var e=it.end_date||it.start_date
+          return '<div class="mrun plan" data-id="'+it.id+'" title="'+esc(it.title+' continues · '+fmt(it.start_date)+' – '+fmt(e))+'" style="background:'+color(it)+(it.status==='idea'||it.status==='tentative'?'66':'')+'"></div>' }).join('')
       + S.compares.map(function(cid, n){ var cd = S.compareData[cid]; if(!cd) return ''
           var nm = (S.data.scenarios.find(function(x){ return x.id===cid })||{}).name || ''
-          return (cd.items||[]).filter(function(it){ var e=it.end_date||it.start_date; return it.start_date && it.status!=='dropped' && it.start_date<=d && d<=e && (days(it.start_date,e)<7 || d===it.start_date || dd.getDay()===0 || i===0) })
+          var schedIds = {}; (cd.schedule||[]).forEach(function(x){ if(x.date===d) schedIds[x.item_id] = 1 })
+          return (cd.items||[]).filter(function(it){ var e=it.end_date||it.start_date; if(!it.start_date || it.status==='dropped' || !(it.start_date<=d && d<=e)) return false
+              return it.schedule_count>0 ? !!schedIds[it.id] : (d===it.start_date || i===0 || (dd.getDate()===1 && d>it.start_date)) })
             .map(function(it){ return '<div class="mchip plan" data-id="'+it.id+'" data-ro="1" title="'+esc(nm+': '+it.title)+'" style="background:transparent;border:1.5px dashed '+CMP_COLORS[n%CMP_COLORS.length]+';color:'+CMP_COLORS[n%CMP_COLORS.length]+'">'+esc(nm)+': '+esc(it.title)+'</div>' }).join('') }).join('')
-      + (S.data.schedule||[]).filter(function(x){ return x.date===d }).slice(0,3).map(function(x){ var it = items.find(function(y){ return y.id===x.item_id }) || {}
-          return '<div class="msched" style="border-left-color:'+color(it)+'" title="'+esc((it.title||'')+': '+x.name)+'">'+(x.start_time?tm(x.start_time)+' ':'')+esc(x.name)+' <span class="muted">· '+esc(it.title||'')+'</span></div>' }).join('')
+      + (S.data.schedule||[]).filter(function(x){ return x.date===d }).slice(0,4).map(function(x){ var it = items.find(function(y){ return y.id===x.item_id }) || {}
+          var same = String(x.name||'').toLowerCase()===String(it.title||'').toLowerCase()
+          return '<div class="mchip plan" data-id="'+(it.id||'')+'" style="'+styleFor(it)+'" title="'+esc((it.title||'')+': '+x.name+(x.start_time?' · '+tm(x.start_time)+(x.end_time?'–'+tm(x.end_time):''):''))+'">'
+            + (x.start_time?'<span style="font-weight:500;opacity:.9">'+tm(x.start_time)+'</span> ':'')+esc(x.name)+(same?'':' <span style="font-weight:500;opacity:.85">· '+esc(it.title||'')+'</span>')+'</div>' }).join('')
       + '</div>'
   }
   return h + '</div>'

@@ -2132,6 +2132,8 @@ def init_db():
         'CREATE INDEX IF NOT EXISTS ix_rental_internal_notes_request ON rental_internal_notes(request_id)',
         "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS awaiting_feedback BOOLEAN DEFAULT FALSE",
         "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS awaiting_since TIMESTAMP",
+        # How the partner needs the room set up (shown at the kiosk to whoever closes up before them)
+        "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS setup_needs TEXT DEFAULT ''",
         # When a lost invoice was emailed to the partner again
         "ALTER TABLE rental_payments ADD COLUMN IF NOT EXISTS resent_at TIMESTAMP",
         "ALTER TABLE rental_payments ADD COLUMN IF NOT EXISTS resend_count INTEGER DEFAULT 0",
@@ -18582,7 +18584,7 @@ def kiosk_next_use():
         cands = []
         for e in fetchall(conn, '''SELECT e.id, e.name, e.event_date, e.start_time, e.end_time, e.location, e.room, e.setup_needs,
                 e.production_id, e.program_id, e.rental_request_id, e.linked_session_id,
-                COALESCE(p.name, yp.name, rp.name, '') AS who, COALESCE(NULLIF(p.setup_needs,''), yp.setup_needs, '') AS program_setup
+                COALESCE(p.name, yp.name, rp.name, '') AS who, COALESCE(NULLIF(p.setup_needs,''), NULLIF(yp.setup_needs,''), rr.setup_needs, '') AS program_setup
             FROM events e LEFT JOIN productions p ON p.id=e.production_id LEFT JOIN youth_programs yp ON yp.id=e.program_id
             LEFT JOIN rental_requests rr ON rr.id=e.rental_request_id LEFT JOIN rental_partners rp ON rp.id=rr.partner_id
             WHERE e.event_date >= %s AND e.event_date <= %s AND COALESCE(e.status,'') NOT IN ('cancelled','closed')
@@ -44273,6 +44275,8 @@ def create_rental_request():
     _save_rental_pricing(conn, rid, d)
     # Nothing is added to the calendar yet — occurrences are only generated
     # once this request is fully approved (see approve_rental_request).
+    if (d.get('setup_needs') or '').strip():
+        execute(conn, 'UPDATE rental_requests SET setup_needs=%s WHERE id=%s', (d['setup_needs'].strip()[:1000], rid))
     conn.commit()
     # Send approval notification — use Level 1 emails from approval_levels, fallback to rental_approver_emails
     try:
@@ -44712,6 +44716,8 @@ def update_rental_request(rid):
         _generate_rental_occurrences(conn, rid, d)
         _sync_rental_events_for_request(conn, rid)
     _save_rental_pricing(conn, rid, d)
+    if 'setup_needs' in d:
+        execute(conn, 'UPDATE rental_requests SET setup_needs=%s WHERE id=%s', ((d.get('setup_needs') or '').strip()[:1000], rid))
     conn.commit(); conn.close()
     return jsonify({'ok': True})
 

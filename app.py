@@ -950,6 +950,8 @@ def init_db():
         "ALTER TABLE events ADD COLUMN IF NOT EXISTS expected_volunteers INTEGER",
         "ALTER TABLE events ADD COLUMN IF NOT EXISTS notes TEXT",
         "ALTER TABLE productions ADD COLUMN IF NOT EXISTS stage TEXT DEFAULT 'mainstage'",
+        # Usual room setup for a show's rehearsals (shown at the kiosk to whoever closes up before)
+        "ALTER TABLE productions ADD COLUMN IF NOT EXISTS setup_needs TEXT DEFAULT ''",
         "ALTER TABLE productions ADD COLUMN IF NOT EXISTS youth_program_id TEXT",
         "ALTER TABLE productions ADD COLUMN IF NOT EXISTS default_elic_id TEXT",
         "ALTER TABLE youth_programs ADD COLUMN IF NOT EXISTS default_elic_id TEXT",
@@ -16563,6 +16565,8 @@ def create_production():
         lr = fetchone(conn, "SELECT id FROM licensing_requests WHERE id=%s AND approved_to_produce=TRUE AND (production_id IS NULL OR production_id='')", (lic_id,))
         if lr:
             execute(conn, 'UPDATE licensing_requests SET production_id=%s, updated_at=NOW() WHERE id=%s', (pid, lic_id))
+    if 'setup_needs' in d:
+        execute(conn, 'UPDATE productions SET setup_needs=%s WHERE id=%s', ((d.get('setup_needs') or '').strip()[:1000], pid))
     conn.commit()
     prod = fetchone(conn, '''SELECT p.*, COALESCE(p.stage,'mainstage') as stage, v.name as default_elic_name FROM productions p LEFT JOIN elics el ON p.default_elic_id=el.id LEFT JOIN volunteers v ON el.volunteer_id=v.id WHERE p.id=%s''', (pid,))
     prod['members'] = []
@@ -16601,6 +16605,8 @@ def update_production(pid):
              d.get('image_url') or None, pid))
     if 'ticket_logo_url' in d:
         execute(conn, 'UPDATE productions SET ticket_logo_url=%s WHERE id=%s', (d.get('ticket_logo_url') or None, pid))
+    if 'setup_needs' in d:
+        execute(conn, 'UPDATE productions SET setup_needs=%s WHERE id=%s', ((d.get('setup_needs') or '').strip()[:1000], pid))
     conn.commit()
     prod = fetchone(conn, '''SELECT p.*, COALESCE(p.stage,'mainstage') as stage, v.name as default_elic_name FROM productions p LEFT JOIN elics el ON p.default_elic_id=el.id LEFT JOIN volunteers v ON el.volunteer_id=v.id WHERE p.id=%s''', (pid,))
     prod['members'] = fetchall(conn, '''
@@ -18576,7 +18582,7 @@ def kiosk_next_use():
         cands = []
         for e in fetchall(conn, '''SELECT e.id, e.name, e.event_date, e.start_time, e.end_time, e.location, e.room, e.setup_needs,
                 e.production_id, e.program_id, e.rental_request_id, e.linked_session_id,
-                COALESCE(p.name, yp.name, rp.name, '') AS who, COALESCE(yp.setup_needs, '') AS program_setup
+                COALESCE(p.name, yp.name, rp.name, '') AS who, COALESCE(NULLIF(p.setup_needs,''), yp.setup_needs, '') AS program_setup
             FROM events e LEFT JOIN productions p ON p.id=e.production_id LEFT JOIN youth_programs yp ON yp.id=e.program_id
             LEFT JOIN rental_requests rr ON rr.id=e.rental_request_id LEFT JOIN rental_partners rp ON rp.id=rr.partner_id
             WHERE e.event_date >= %s AND e.event_date <= %s AND COALESCE(e.status,'') NOT IN ('cancelled','closed')

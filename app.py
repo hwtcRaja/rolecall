@@ -938,6 +938,8 @@ def init_db():
         "ALTER TABLE events ADD COLUMN IF NOT EXISTS start_time TEXT",
         "ALTER TABLE events ADD COLUMN IF NOT EXISTS auto_log_hours BOOLEAN DEFAULT FALSE",
         "ALTER TABLE events ADD COLUMN IF NOT EXISTS end_time TEXT",
+        # How the room should be set up for this event (shown to whoever closes up before it)
+        "ALTER TABLE events ADD COLUMN IF NOT EXISTS setup_needs TEXT DEFAULT ''",
         "ALTER TABLE events ADD COLUMN IF NOT EXISTS end_date TEXT",
         "ALTER TABLE events ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'draft'",
         "ALTER TABLE events ADD COLUMN IF NOT EXISTS event_type_id TEXT",
@@ -1104,6 +1106,7 @@ def init_db():
         "ALTER TABLE email_settings ADD COLUMN IF NOT EXISTS sender_identities TEXT DEFAULT '[]'",
         "ALTER TABLE productions ADD COLUMN IF NOT EXISTS venue TEXT",
         "ALTER TABLE youth_programs ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active'",
+        "ALTER TABLE youth_programs ADD COLUMN IF NOT EXISTS setup_needs TEXT DEFAULT ''",
         """CREATE TABLE IF NOT EXISTS production_general_content (
             id TEXT PRIMARY KEY,
             production_id TEXT NOT NULL REFERENCES productions(id) ON DELETE CASCADE,
@@ -7513,6 +7516,8 @@ def create_event():
          d.get('hours_store_bonus_flat_cents') or None,
          d.get('kiosk_signin_mode') or 'auto',
          d.get('show_on_lobby', True)))
+    if (d.get('setup_needs') or '').strip():
+        execute(conn, 'UPDATE events SET setup_needs=%s WHERE id=%s', (d['setup_needs'].strip()[:1000], eid))
     conn.commit()
     # Everyone on the production's / program's ELIC list can open this event
     if d.get('production_id') or d.get('program_id'):
@@ -7614,6 +7619,8 @@ def update_event(eid):
          d.get('hours_store_bonus_multiplier') or None,
          d.get('hours_store_bonus_flat_cents') or None,
          d.get('kiosk_signin_mode') or 'auto', d.get('show_on_lobby', True), eid))
+    if 'setup_needs' in d:   # only when the form sent it, so quick edits elsewhere keep it
+        execute(conn, 'UPDATE events SET setup_needs=%s WHERE id=%s', ((d.get('setup_needs') or '').strip()[:1000], eid))
     # Kiosk state is driven by event_logs, not events.status — if the status
     # actually changed to open/closed here, mirror it into event_logs too.
     if new_status != prev_status and new_status in ('open', 'closed'):
@@ -9221,6 +9228,8 @@ def _save_event_program_fields(conn, pid, d):
     for, price, spots and the practical details people need. Maps onto the
     same columns classes use (single date, meeting times, location, price,
     capacity) so registration, the calendar and payments all just work."""
+    if 'setup_needs' in d:   # any program: how the room should be set up for its classes
+        execute(conn, 'UPDATE youth_programs SET setup_needs=%s WHERE id=%s', ((d.get('setup_needs') or '').strip()[:1000], pid))
     if (d.get('program_type') or '') != 'event':
         return
     date = (d.get('event_date') or '').strip()[:10] or None
@@ -18510,6 +18519,111 @@ def not_closed_watch():
         app.logger.warning(f'not-closed watch failed: {e}')
     finally:
         conn.close()
+
+
+# ─────────────────────────────────────────────
+# Who uses the studio next (for closing checklists)
+#
+# When someone closes up (ELIC closing an event, an instructor closing for
+# the day, an Artistic Partner checking out), the kiosk asks who's next in
+# the studio. If it's the same group (same production, program or
+# partnership), they can leave the room as it is. If not, they see what's
+# next, when, and its room setup needs, and must tick "room reset".
+# Looks at studio events (not off-site ones) and booked lesson/class times
+# over the next 7 days.
+# ─────────────────────────────────────────────
+def _nu_when(d, t):
+    import datetime as _d
+    h, m = _watch_time(t, '00:00')
+    try:
+        return _d.datetime.strptime(str(d)[:10], '%Y-%m-%d').replace(hour=h, minute=m)
+    except Exception:
+        return None
+
+
+@app.route('/api/kiosk/next-use')
+def kiosk_next_use():
+    import datetime as _d
+    from zoneinfo import ZoneInfo as _Z
+    now = _d.datetime.now(_Z('America/New_York')).replace(tzinfo=None)
+    if request.args.get('_now'):   # for testing
+        try: now = _d.datetime.fromisoformat(request.args['_now'])
+        except Exception: pass
+    event_id = request.args.get('event_id') or ''
+    occ_id = request.args.get('occurrence_id') or ''
+    vol_id = request.args.get('volunteer_id') or ''
+    conn = get_db()
+    try:
+        own = {'production_id': set(), 'program_id': set(), 'rental_request_id': set()}
+        skip_ids, room = set(), ''
+        if occ_id:
+            ev = fetchone(conn, 'SELECT id FROM events WHERE rental_occurrence_id=%s', (occ_id,))
+            if ev: event_id = ev['id']
+            occ = fetchone(conn, 'SELECT request_id FROM rental_occurrences WHERE id=%s', (occ_id,)) or {}
+            if occ.get('request_id'): own['rental_request_id'].add(occ['request_id'])
+        if event_id:
+            ev = fetchone(conn, 'SELECT * FROM events WHERE id=%s', (event_id,)) or {}
+            skip_ids.add(event_id)
+            for k in own:
+                if ev.get(k): own[k].add(ev[k])
+            room = (ev.get('room') or '').strip().lower()
+            if ev and not _event_is_onsite(ev):
+                return jsonify({'offsite': True})
+        if vol_id:
+            for r in fetchall(conn, 'SELECT id FROM youth_programs WHERE instructor_id=%s', (vol_id,)) or []:
+                own['program_id'].add(r['id'])
+        until = (now + _d.timedelta(days=7)).date().isoformat()
+        cands = []
+        for e in fetchall(conn, '''SELECT e.id, e.name, e.event_date, e.start_time, e.end_time, e.location, e.room, e.setup_needs,
+                e.production_id, e.program_id, e.rental_request_id, e.linked_session_id,
+                COALESCE(p.name, yp.name, rp.name, '') AS who, COALESCE(yp.setup_needs, '') AS program_setup
+            FROM events e LEFT JOIN productions p ON p.id=e.production_id LEFT JOIN youth_programs yp ON yp.id=e.program_id
+            LEFT JOIN rental_requests rr ON rr.id=e.rental_request_id LEFT JOIN rental_partners rp ON rp.id=rr.partner_id
+            WHERE e.event_date >= %s AND e.event_date <= %s AND COALESCE(e.status,'') NOT IN ('cancelled','closed')
+              AND COALESCE(e.is_external, FALSE) = FALSE''', (now.date().isoformat(), until)) or []:
+            if e['id'] in skip_ids or not _event_is_onsite(e):
+                continue
+            w = _nu_when(e['event_date'], e.get('start_time'))
+            if not w or w <= now:
+                continue
+            cands.append({'name': e['name'], 'who': e.get('who') or '', 'date': str(e['event_date'])[:10],
+                          'start_time': e.get('start_time') or '', 'end_time': e.get('end_time') or '',
+                          'room': e.get('room') or '',
+                          'setup_needs': ((e.get('setup_needs') or '').strip() or (e.get('program_setup') or '').strip()),
+                          'when': w, 'mine': any(e.get(k) and e[k] in own[k] for k in own),
+                          'session': e.get('linked_session_id')})
+        # Booked lesson/class times that aren't calendar events
+        linked = {c['session'] for c in cands if c.get('session')}
+        try:
+            for s in fetchall(conn, '''SELECT ps.id, ps.name, ps.start_date, ps.start_time, ps.end_time, ps.location, ps.program_id,
+                    yp.name AS program, COALESCE(yp.setup_needs,'') AS setup_needs
+                FROM program_sessions ps JOIN youth_programs yp ON yp.id=ps.program_id
+                WHERE ps.start_date >= %s AND ps.start_date <= %s AND COALESCE(ps.status,'open') NOT IN ('cancelled','closed')
+                  AND EXISTS (SELECT 1 FROM program_registrations pr WHERE pr.program_id=ps.program_id
+                              AND pr.session_ids LIKE '%%"' || ps.id || '"%%' AND pr.status NOT IN ('cancelled','waitlisted'))''',
+                    (now.date().isoformat(), until)) or []:
+                if s['id'] in linked or not _event_is_onsite({'location': s.get('location')}):
+                    continue
+                w = _nu_when(s['start_date'], s.get('start_time'))
+                if not w or w <= now:
+                    continue
+                cands.append({'name': s.get('name') or s['program'], 'who': s['program'], 'date': str(s['start_date'])[:10],
+                              'start_time': s.get('start_time') or '', 'end_time': s.get('end_time') or '', 'room': '',
+                              'setup_needs': s['setup_needs'].strip(), 'when': w, 'mine': s['program_id'] in own['program_id']})
+        except Exception:
+            conn.rollback()
+        if room:
+            same = [c for c in cands if not c['room'] or c['room'].strip().lower() == room]
+            cands = same or cands
+        cands.sort(key=lambda c: c['when'])
+        nxt = cands[0] if cands else None
+    finally:
+        conn.close()
+    if nxt:
+        nxt = dict(nxt); w = nxt.pop('when'); nxt.pop('session', None)
+        day = 'today' if w.date() == now.date() else ('tomorrow' if w.date() == (now + _d.timedelta(days=1)).date() else w.strftime('%A, %b %-d'))
+        nxt['when_label'] = day + ((' at ' + w.strftime('%-I:%M %p')) if nxt.get('start_time') else '')
+    return jsonify({'you_are_next': bool(nxt and nxt['mine']), 'next': nxt, 'until': until})
 
 
 @app.route('/api/partner-visit-logs')

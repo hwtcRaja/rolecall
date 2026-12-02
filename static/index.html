@@ -4111,7 +4111,7 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
  </div>
  <div class="form-group"><label>Description</label><textarea id="edit-event-desc" placeholder="What's happening at this event?"></textarea></div>
  <div class="form-group"><label>Internal Notes</label><textarea id="edit-event-notes" placeholder="Notes for staff/admins only…"></textarea></div>
- <div class="form-group"><label>Room setup needs</label><textarea id="edit-event-setup" rows="2" placeholder="e.g. Chairs in a semicircle, piano uncovered, mirrors open, tables folded away"></textarea><div style="font-size:11px;color:var(--text-muted);margin-top:4px">Shown at the kiosk to whoever closes up before this, so the room is ready. Leave blank to use the program&#39;s usual setup (if it has one).</div></div>
+ <div class="form-group"><label>Room setup needs</label><textarea id="edit-event-setup" rows="2" placeholder="e.g. Chairs in a semicircle, piano uncovered, mirrors open, tables folded away"></textarea><div style="font-size:11px;color:var(--text-muted);margin-top:4px">Shown at the kiosk to whoever closes up before this, so the room is ready. Leave blank to use the show&#39;s or program&#39;s usual setup (if it has one).</div></div>
 
  <!-- Event Options -->
  <div style="margin-top:4px">
@@ -4460,6 +4460,7 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
  <input type="hidden" id="prod-default-elic"/>
  <div style="font-size:11px;color:var(--text-muted);margin-top:4px">Everyone ticked can open and close this show's events at the kiosk. They're added to new events automatically.</div>
  </div>
+ <div class="form-group"><label>Room setup needs</label><textarea id="prod-setup" rows="2" placeholder="e.g. Stage blocks downstage, chairs in rows of 8, piano uncovered"></textarea><div style="font-size:11px;color:var(--text-muted);margin-top:4px">The usual setup for this show's rehearsals. Shown at the kiosk to whoever closes up before one; an event can set its own instead.</div></div>
  </div>
  <div class="form-group"><label>Description</label><textarea id="prod-desc" placeholder="Brief description…"></textarea></div>
  <div class="form-group"><label>Production Photo / Poster</label>
@@ -19793,6 +19794,7 @@ function openProductionModal(){
  updateStageUI()
  const pdesel2=document.getElementById('prod-default-elic')
  if(pdesel2) pdesel2.value=''
+ if(document.getElementById('prod-setup')) document.getElementById('prod-setup').value=''
  renderOwnerElics('prod', [])
  const importWrap=document.getElementById('prod-import-lic-wrap')
  if(importWrap) importWrap.style.display=''
@@ -19864,6 +19866,7 @@ function openEditProductionModal(pid){
  updateStageUI()
  const epdesel2=document.getElementById('prod-default-elic')
  if(epdesel2) epdesel2.value=p.default_elic_id||''
+ if(document.getElementById('prod-setup')) document.getElementById('prod-setup').value=p.setup_needs||''
  loadOwnerElics('prod','production',p.id,p.default_elic_id)
  openModal('modal-production')
 }
@@ -19898,7 +19901,8 @@ async function saveProduction(){
  description:document.getElementById('prod-desc').value.trim(),
  image_url:document.getElementById('prod-image-url')?.value.trim()||null,
  ticket_logo_url:document.getElementById('prod-logo-url')?.value.trim()||null,
- default_elic_id:ownerElicsChecked('prod')[0]||null
+ default_elic_id:ownerElicsChecked('prod')[0]||null,
+ setup_needs:document.getElementById('prod-setup')?.value.trim()||''
  }
  if(!editId){
   const licId = document.getElementById('prod-from-licensing-id')?.value

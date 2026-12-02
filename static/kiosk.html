@@ -908,6 +908,50 @@ function pkCheckCode(){
   if(!v){ document.getElementById('pk-err').textContent = 'Enter the code first.'; return }
   _pk.code = v; pkForm()
 }
+
+// ══ Who's next in the studio (closing checklists) ══
+// Same group next: leave the room as it is. Someone else (or nobody this
+// week): reset the room, and see what they need it set up for.
+async function nuFetch(qs){
+  try{ var d = await (await fetch('/api/kiosk/next-use?'+qs)).json(); return (d && !d.error && !d.offsite) ? d : null }catch(e){ return null }
+}
+function nuEsc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c] }) }
+function nuNeedsReset(d){ return !!d && !d.you_are_next }
+function nuResetLabel(d){
+  return d && d.next ? 'Room reset and set up for '+d.next.name+(d.next.who && d.next.who!==d.next.name ? ' ('+d.next.who+')' : '') : 'Room reset to its standard setup'
+}
+function nuPanelHTML(d){
+  if(!d) return ''
+  var n = d.next
+  var what = n ? '<div style="font-size:17px;font-weight:800;margin-top:4px">'+nuEsc(n.name)+(n.who && n.who!==n.name ? ' <span style="font-weight:600;opacity:.8">· '+nuEsc(n.who)+'</span>' : '')+'</div>'
+    + '<div style="font-size:14px;margin-top:2px">'+nuEsc(n.when_label||'')+(n.room ? ' · '+nuEsc(n.room) : '')+'</div>' : ''
+  if(d.you_are_next) return '<div class="nu-panel" style="text-align:left;margin:0 0 14px;padding:14px 16px;border-radius:14px;background:#f0fdf4;border:2px solid #86efac;color:#166534">'
+    + '<div style="font-size:13px;font-weight:800;text-transform:uppercase;letter-spacing:.04em">You’re next in the studio</div>'+what
+    + '<div style="font-size:14px;margin-top:6px">You can leave the room set up the way you have it.</div></div>'
+  var setup = n && n.setup_needs ? '<div style="margin-top:8px;padding:10px 12px;background:#fff;border-radius:10px;border:1px solid #fcd34d;font-size:15px;white-space:pre-wrap"><b>Set it up for them:</b>\n'+nuEsc(n.setup_needs)+'</div>'
+    : '<div style="font-size:14px;margin-top:6px">No setup notes, so reset the room to its standard setup.</div>'
+  return '<div class="nu-panel" style="text-align:left;margin:0 0 14px;padding:14px 16px;border-radius:14px;background:#fffbeb;border:2px solid #fcd34d;color:#92400e">'
+    + '<div style="font-size:13px;font-weight:800;text-transform:uppercase;letter-spacing:.04em">'+(n ? 'Someone else is next — please reset the room' : 'Nobody else is booked this week')+'</div>'
+    + (n ? what + setup : '<div style="font-size:14px;margin-top:6px">Please reset the room to its standard setup.</div>') + '</div>'
+}
+function nuItemButton(label, i){
+  return '<button type="button" class="idc-item" data-i="'+i+'" onclick="this.dataset.on=this.dataset.on===\'1\'?\'0\':\'1\';idcPaint()" style="display:flex;align-items:center;gap:14px;width:100%;text-align:left;padding:16px;margin-bottom:10px;border-radius:14px;border:2px solid #fcd34d;background:var(--surface);font-family:inherit;font-size:16px;font-weight:600;cursor:pointer"><span class="idc-box" style="width:28px;height:28px;border-radius:8px;border:2px solid var(--border);flex-shrink:0;display:flex;align-items:center;justify-content:center;font-weight:900"></span><span>'+nuEsc(label)+'</span></button>'
+}
+// For the instructor and partner overlays: add the panel at the top of the list, and the reset item to the list
+async function nuInject(ovId, qs, errId){
+  var d = await nuFetch(qs)
+  var ov = document.getElementById(ovId); if(!ov || !d) return
+  var first = ov.querySelector('.idc-item'), err = document.getElementById(errId)
+  var anchor = first || err; if(!anchor) return
+  anchor.insertAdjacentHTML('beforebegin', nuPanelHTML(d))
+  if(nuNeedsReset(d)){
+    var items = ov.querySelectorAll('.idc-item'), last = items[items.length-1]
+    var html = nuItemButton(nuResetLabel(d), items.length)
+    if(last) last.insertAdjacentHTML('afterend', html); else err.insertAdjacentHTML('beforebegin', html)
+    idcPaint()
+  }
+}
+
 function pkItems(items){
   return items.map(function(t,i){ return '<button type="button" class="idc-item" data-i="'+i+'" onclick="this.dataset.on=this.dataset.on===\'1\'?\'0\':\'1\';idcPaint()" style="display:flex;align-items:center;gap:14px;width:100%;text-align:left;padding:16px;margin-bottom:10px;border-radius:14px;border:2px solid var(--border);background:var(--surface);font-family:inherit;font-size:16px;font-weight:600;cursor:pointer"><span class="idc-box" style="width:28px;height:28px;border-radius:8px;border:2px solid var(--border);flex-shrink:0;display:flex;align-items:center;justify-content:center;font-weight:900"></span><span>'+pkEsc(t)+'</span></button>' }).join('')
 }
@@ -923,6 +967,7 @@ function pkForm(){
     + '<div style="display:flex;gap:10px"><button type="button" onclick="pkClose()" style="flex:1;'+PK_BTN+';border:2px solid var(--border);background:var(--surface)">'+(out?'Not yet':'Back')+'</button>'
     + '<button type="button" id="pk-go" onclick="pkSubmit()" style="flex:2;'+PK_BTN+';border:none;background:linear-gradient(135deg,#5b21b6,#7c3aed);color:#fff">'+(out?'We\u2019re out, door locked':'Check in')+'</button></div>')
   idcPaint()
+  if(out) nuInject('pk-ov', 'occurrence_id='+encodeURIComponent(b.id), 'pk-err')
   if(!out) setTimeout(function(){ var i = document.getElementById('pk-name'); if(i) i.focus() }, 50)
 }
 async function pkSubmit(){
@@ -1462,6 +1507,7 @@ function showInstructorDayChecklist(which, items){
     + '<button type="button" id="idc-go" onclick="submitInstructorDay(\''+which+'\')" style="flex:2;padding:16px;border-radius:14px;border:none;background:linear-gradient(135deg,#5b21b6,#7c3aed);color:#fff;font-family:inherit;font-size:17px;font-weight:800;cursor:pointer">'+(which==='open'?'Building is open \u2192':'Building is closed')+'</button></div></div>'
   document.body.appendChild(o)
   idcPaint()
+  if(which==='close' && typeof selVol!=='undefined' && selVol) nuInject('instr-day-ov', 'volunteer_id='+encodeURIComponent(selVol.id), 'idc-err')
 }
 function idcPaint(){
   document.querySelectorAll('.idc-item').forEach(function(b){
@@ -1847,6 +1893,12 @@ async function startClose(evid,evname){
     console.error('Failed to load checklist items:',e)
   }
   clResponses={}
+  closingEvent.nextUse = isOffSite ? null : await nuFetch('event_id='+encodeURIComponent(evid))
+  if(nuNeedsReset(closingEvent.nextUse)){
+    var nu = closingEvent.nextUse
+    checklistItems = checklistItems.concat([{id:'room_reset', label:nuResetLabel(nu), required:true, item_type:'checkbox',
+      hint: nu.next && nu.next.setup_needs ? 'Set it up for them: '+nu.next.setup_needs : 'Reset the room to its standard setup.'}])
+  }
   renderChecklist()
   showScreen('screen-checklist')
 }
@@ -1855,6 +1907,7 @@ function renderChecklist(){
   document.getElementById('cl-event-name').textContent=closingEvent.name
   document.getElementById('cl-subtitle').innerHTML='Complete the closing checklist before locking up'
     + (closingEvent.isOffSite ? '<div style="margin-top:8px;padding:8px 12px;background:#ede9fe;color:#6d28d9;border-radius:8px;font-size:13px;font-weight:600"> This is an off-site event — studio-only items have been removed</div>' : '')
+    + (closingEvent.nextUse ? '<div style="margin-top:12px">'+nuPanelHTML(closingEvent.nextUse)+'</div>' : '')
   const container=document.getElementById('cl-items')
   container.innerHTML=checklistItems.map(item=>`
     <div class="cl-item" id="cl-item-${item.id}">

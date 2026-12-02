@@ -3502,6 +3502,7 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
  <input type="hidden" id="program-default-elic"/>
  <div style="font-size:11px;color:var(--text-muted);margin-top:4px">Everyone ticked can open and close this program's events at the kiosk. They're added to new events automatically.</div>
  </div>
+ <div class="form-group"><label>Room setup needs</label><textarea id="program-setup" rows="2" placeholder="e.g. Chairs in a semicircle, piano uncovered, mirrors open, tables folded away"></textarea><div style="font-size:11px;color:var(--text-muted);margin-top:4px">The usual room setup for this class. Shown at the kiosk to whoever closes up before it meets; an event can set its own instead.</div></div>
  </div>
  <div id="program-event-fields" style="display:none;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:14px 14px 4px;margin-bottom:14px">
  <div style="font-size:13px;font-weight:700;margin-bottom:2px">Event details</div>
@@ -4110,6 +4111,7 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
  </div>
  <div class="form-group"><label>Description</label><textarea id="edit-event-desc" placeholder="What's happening at this event?"></textarea></div>
  <div class="form-group"><label>Internal Notes</label><textarea id="edit-event-notes" placeholder="Notes for staff/admins only…"></textarea></div>
+ <div class="form-group"><label>Room setup needs</label><textarea id="edit-event-setup" rows="2" placeholder="e.g. Chairs in a semicircle, piano uncovered, mirrors open, tables folded away"></textarea><div style="font-size:11px;color:var(--text-muted);margin-top:4px">Shown at the kiosk to whoever closes up before this, so the room is ready. Leave blank to use the program&#39;s usual setup (if it has one).</div></div>
 
  <!-- Event Options -->
  <div style="margin-top:4px">
@@ -23654,7 +23656,7 @@ function openEventModal(eid=null){
  document.getElementById('event-modal-title').textContent='New Event'
  document.getElementById('edit-event-id').value=''
  ;['edit-event-name','edit-event-date','edit-event-end-date','edit-event-start','edit-event-end',
- 'edit-event-location','edit-event-room','edit-event-desc','edit-event-notes'].forEach(id=>{
+ 'edit-event-location','edit-event-room','edit-event-desc','edit-event-notes','edit-event-setup'].forEach(id=>{
  const el=document.getElementById(id);if(el)el.value=''
  })
  setEventLocationUI('HWTC','')
@@ -23717,6 +23719,7 @@ function openEventModal(eid=null){
  document.getElementById('edit-event-volunteers').value=e.expected_volunteers||''
  document.getElementById('edit-event-desc').value=e.description||''
  document.getElementById('edit-event-notes').value=e.notes||''
+ if(document.getElementById('edit-event-setup')) document.getElementById('edit-event-setup').value=e.setup_needs||''
  document.getElementById('edit-event-bgcheck').checked=!!e.requires_background_check
  document.getElementById('edit-event-autolog').checked=!!e.auto_log_hours
  document.getElementById('edit-event-rsvp').checked=!!e.rsvp_enabled
@@ -23781,6 +23784,7 @@ async function saveEditEvent(){
  expected_volunteers:parseInt(document.getElementById('edit-event-volunteers')?.value)||null,
  description:document.getElementById('edit-event-desc')?.value.trim()||'',
  notes:document.getElementById('edit-event-notes')?.value.trim()||'',
+ setup_needs:document.getElementById('edit-event-setup')?.value.trim()||'',
  requires_background_check:document.getElementById('edit-event-bgcheck')?.checked||false,
  auto_log_hours:document.getElementById('edit-event-autolog')?.checked||false,
  rsvp_enabled:document.getElementById('edit-event-rsvp')?.checked||false,
@@ -26632,6 +26636,7 @@ function openNewProgramModal(){
  document.getElementById('program-pay-rate-amount').value=''
  const esel=document.getElementById('program-default-elic')
  if(esel) esel.value=''
+ if(document.getElementById('program-setup')) document.getElementById('program-setup').value=''
  renderOwnerElics('program', [])
  // Co-instructors need an existing program_id to attach to — hide until
  // the program's been created once, then it's available from Edit.
@@ -26661,6 +26666,7 @@ function openEditProgramModal(pid){
  document.getElementById('program-pay-rate-amount').value=p.pay_rate_amount||''
  const esel=document.getElementById('program-default-elic')
  if(esel) esel.value=p.default_elic_id||''
+ if(document.getElementById('program-setup')) document.getElementById('program-setup').value=p.setup_needs||''
  loadOwnerElics('program','program',p.id,p.default_elic_id)
  const coWrap=document.getElementById('program-co-instructors-wrap')
  if(coWrap){ coWrap.style.display=''; loadProgramCoInstructors(pid) }
@@ -27014,7 +27020,8 @@ async function saveYouthProgram(){
  is_paid_instruction:document.getElementById('program-is-paid-instruction').checked,
  pay_rate_type:document.getElementById('program-pay-rate-type')?.value||'hourly',
  pay_rate_amount:parseFloat(document.getElementById('program-pay-rate-amount')?.value)||0,
- default_elic_id:ownerElicsChecked('program')[0]||null
+ default_elic_id:ownerElicsChecked('program')[0]||null,
+ setup_needs:document.getElementById('program-setup')?.value.trim()||''
  }
  if(data.program_type==='event'){
    var ev = function(id){ return (document.getElementById(id)||{}).value||'' }

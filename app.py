@@ -24742,6 +24742,7 @@ def elic_welcome_packet_email(eid):
 # to call, where things are, what they can use, and their rental dates.
 PARTNER_LETTER_DEFAULTS = {
     'partner_letter_restroom': 'The restroom is off Studio B, next to the wall with the thermostat.',
+    'partner_letter_kiosk': 'The check-in kiosk is the tablet on the front desk.',
     'partner_letter_contact_name': '',
     'partner_letter_contact_phone': '',
 }
@@ -24805,6 +24806,7 @@ def partner_letter_html(req, partner, settings, dates, equipment, portal_url='',
         ('Your HWTC contact', (h(cname) + (f'<br/>{h(cphone)}' if cphone else '')) if (cname or cphone) else f'HWTC office, {phone}'),
         ('HWTC phone (call or text)', f'<b>{phone}</b>'),
         ('Studio address', '<br/>'.join(h(x) for x in addr_lines)),
+        ('Every visit', 'Check in at the kiosk when you arrive, and check out before you leave'),
         ('First rental', (h(_d(first_date.get('occurrence_date'), True)) + (', ' + h(_fmt_time12(first_date.get('start_time'))) if first_date.get('start_time') else '')) if first_date else 'See your agreement'),
     ]
     glance_html = '<table class="glance">' + ''.join(f'<tr><td class="gk">{k}</td></tr><tr><td class="gv">{v}</td></tr>' for k, v in glance) + '</table>'
@@ -24817,7 +24819,10 @@ def partner_letter_html(req, partner, settings, dates, equipment, portal_url='',
         '<p><b>Someone from HWTC will meet you at your first rental</b> to walk you through the space, the door and anything else you need, '
         'so you are set up for success. On later dates there may not be an HWTC team member on site, especially for recurring rentals. '
         f'That is expected, and we are always a phone call away at <b>{phone}</b>.</p>'
-        '<p>The pages that follow are your guide to the studio: how to get in and lock up, where things are, what you are welcome to use, '
+        '<p><b>Each time you use the studio, please check in at our kiosk when you arrive and check out before you leave.</b> '
+        'It takes a minute and gives us a record of who is in the building. '
+        'The steps are in section 2 of the guide.</p>'
+        '<p>The pages that follow are your guide to the studio: how to get in and lock up, checking in and out, where things are, what you are welcome to use, '
         'your partner portal, and your rental schedule, followed by a copy of your signed agreement. '
         'Please share them with anyone from your group who will open or close the space.</p>'
         f'<p>Most of all, thank you. Partnerships like ours are what keep the studio full of art and our community connected, '
@@ -24857,22 +24862,38 @@ def partner_letter_html(req, partner, settings, dates, equipment, portal_url='',
         + '<table class="note"><tr><td><b>Locking up:</b> repeat the steps and turn <b>Passage Mode off</b>, then pull the door from outside to make sure it is locked. '
           f'If the app will not connect, please do not prop the door and leave; call or text <b>{phone}</b>.</td></tr></table>'
 
-        + heading('2. Around the studio')
+        + heading('2. Checking in and out at the kiosk')
+        + f'<p>Please check in every time you use the studio, and check out before you leave. {h(settings["partner_letter_kiosk"])}</p>'
+        + '<div class="lbl" style="margin-top:6px">When you arrive</div>'
+        + steps([('On the kiosk welcome screen, tap <b>Artistic Partner</b>.', None),
+                 (f'Tap your booking for today, <b>{h(req.get("title") or org)}</b>.', None)]
+                + ([('Enter your front door code' + (f', <b>{h(door)}</b>' if door else '') + ' (the same code as the keypad).', None)] if door else [])
+                + [('Type your name and cell number, confirm the space looks the way you expected, and tap <b>Check in</b>.', None)])
+        + '<div class="lbl" style="margin-top:6px">Before you leave</div>'
+        + steps([('Tap <b>Artistic Partner</b> again, then your booking.' + (' Enter the door code again.' if door else ''), None),
+                 ('Tick each item on the short checklist: everyone from your group has left, lights off, thermostat set back, front door locked.', None),
+                 ('Tap <b>We\u2019re out, door locked</b>.', None)])
+        + '<table class="note"><tr><td><b>Please don\u2019t skip checking out.</b> If you check in but don\u2019t check out, HWTC is alerted an hour after '
+          'your booking ends, and someone may call you or come by to make sure the building is locked. '
+          f'If the kiosk isn\u2019t working, text {phone} with your name and the time you arrived or left.</td></tr></table>'
+
+        + heading('3. Around the studio')
         + '<table class="three"><tr>'
           f'<td><div class="lbl">Restroom</div>{h(settings["partner_letter_restroom"])}</td>'
           '<td><div class="lbl">Thermostat</div>In <b>Studio B</b>, on the wall closest to the restroom. Please keep it at <b>72&ndash;74&deg;F</b>.</td>'
           '<td><div class="lbl">Fire extinguisher</div>In the <b>lobby</b>.</td>'
           '</tr></table>'
 
-        + heading('3. Chairs, tables and equipment')
+        + heading('4. Chairs, tables and equipment')
         + '<p>In most cases you are welcome to use the <b>general chairs and tables</b> in the studio. '
           'For anything else, such as sound, lighting or props, please <b>check your agreement</b> and use only the equipment it includes.</p>'
         + eq_html
 
-        + heading('4. Before you leave')
+        + heading('5. Before you leave')
         + bullets(['Return chairs and tables to where you found them.', 'Take your belongings with you.',
                    'Take out any trash that could leave an odor, such as food (see below).',
-                   'Set the thermostat back to 75&deg;F or higher and turn off the lights.', 'Turn passage mode off and check that the door is locked.'])
+                   'Set the thermostat back to 75&deg;F or higher and turn off the lights.', 'Turn passage mode off and check that the door is locked.',
+                   'Check out at the kiosk.'])
         + '<div class="lbl" style="margin-top:10px">Trash and dumpsters</div>'
         + '<p>There are two dumpsters you are welcome to use, for everyday trash and for larger items:</p>'
         + bullets(['Behind the studio, to the right as you go out the back door of Studio B.', 'In front, to the right of the front door.'])
@@ -24880,23 +24901,23 @@ def partner_letter_html(req, partner, settings, dates, equipment, portal_url='',
           'custodial service, so the studio can sit empty for long stretches between groups, and anything left behind can make the space '
           'unpleasant for the next group.</p>'
 
-        + heading('5. Safety and questions')
+        + heading('6. Safety and questions')
         + bullets([f'<b>Emergencies:</b> call 911 first, then ' + (f'{h(cname)}' + (f' at {h(cphone)}' if cphone else '') + ' or ' if cname else '') + f'HWTC at {phone}.',
                    f'<b>Injuries or incidents:</b> care for the person first, then let us know the same day at {phone}.',
                    '<b>Working with children:</b> keep two adults in the room or within sight at all times.',
                    f'<b>Running late, a date change, or something broken:</b> call or text {phone} as early as you can.'])
 
-        + heading('6. Your partner portal')
+        + heading('7. Your partner portal')
         + '<p>Your partner portal is the easiest way to stay in touch with us. Bookmark it:</p>'
         + (f'<table class="note"><tr><td><a href="{h(portal_url)}">{h(portal_url)}</a></td></tr></table>' if portal_url else '')
         + bullets(['View and pay your invoices online.', 'See your agreement and your rental dates.',
                    'Send us a message or report an issue, such as something broken, missing or not working.'])
-        + heading('7. Your agreement')
+        + heading('8. Your agreement')
         + ('<p>A copy of your signed agreement is included at the end of this letter. It covers your dates, fees, the spaces you have booked '
            'and any equipment included. You can also find it any time in your partner portal.</p>' if has_agreement else
            '<p>Your agreement is available in your partner portal.</p>')
-        + ((heading('8. Additional information') + '<div class="extra">' + message_text_html(extra) + '</div>') if extra else '')
-        + heading(('9' if extra else '8') + '. Your rental schedule')
+        + ((heading('9. Additional information') + '<div class="extra">' + message_text_html(extra) + '</div>') if extra else '')
+        + heading(('10' if extra else '9') + '. Your rental schedule')
         + (('<table class="sched"><tr><th>Date</th><th>Time</th></tr>'
             + ''.join(f'<tr><td>{h(_d(o.get("occurrence_date"), True))}</td><td>{h(_fmt_time12(o.get("start_time")))}'
                       + (f' &ndash; {h(_fmt_time12(o.get("end_time")))}' if o.get('end_time') else '') + '</td></tr>' for o in dates[:30])
@@ -24926,8 +24947,8 @@ def partner_letter_html(req, partner, settings, dates, equipment, portal_url='',
         f'.extra {{ font-size: 10pt; }}' 'a { color: ' + teal + '; }'
         f'.sidenote {{ font-size: 8.5pt; color: {muted}; margin-top: 10px; }}'
         f'.ghead {{ font-size: 18pt; font-weight: bold; color: {deep}; margin-bottom: 6px; }}'
-        f'.h2 {{ font-size: 12.5pt; font-weight: bold; color: {deep}; margin-top: 16px; }}'
-        f'.rule {{ height: 1px; background-color: {gold}; margin: 3px 0 8px 0; }}'
+        f'.h2 {{ font-size: 12.5pt; font-weight: bold; color: {deep}; margin-top: 16px; -pdf-keep-with-next: true; }}'
+        f'.rule {{ height: 1px; background-color: {gold}; margin: 3px 0 8px 0; -pdf-keep-with-next: true; }}'
         'table.bl td { padding: 2px 4px; vertical-align: top; } td.b { width: 12px; color: ' + teal + '; }'
         'table.steps { width: 100%; } table.steps td { vertical-align: top; padding: 4px 4px 8px 4px; }'
         'td.n { width: 20px; padding: 2px 0 0 0; }'
@@ -25003,6 +25024,8 @@ def partner_welcome_letter_info(rid):
                      (d.get('extra') or '').strip()[:3000], rid))
             if 'restroom' in d:
                 _set_setting(conn, 'partner_letter_restroom', (d.get('restroom') or '').strip()[:300])
+            if 'kiosk' in d:
+                _set_setting(conn, 'partner_letter_kiosk', (d.get('kiosk') or '').strip()[:300] or PARTNER_LETTER_DEFAULTS['partner_letter_kiosk'])
             conn.commit()
         data = _partner_letter_data(conn, rid)
         if not data:
@@ -25011,7 +25034,7 @@ def partner_welcome_letter_info(rid):
         st = _partner_letter_settings(conn)
         return jsonify({'door_code': req.get('door_code') or '', 'contact_name': req.get('hwtc_contact_name') or st['partner_letter_contact_name'],
                         'contact_phone': req.get('hwtc_contact_phone') or st['partner_letter_contact_phone'] or st['elic_packet_phone'],
-                        'extra': req.get('welcome_extra') or '', 'partner': partner.get('name') or '', 'email': partner.get('contact_email') or '',
+                        'extra': req.get('welcome_extra') or '', 'kiosk': st['partner_letter_kiosk'], 'partner': partner.get('name') or '', 'email': partner.get('contact_email') or '',
                         'contact': partner.get('contact_name') or '', 'dates': len(dates),
                         'sent_at': str(req.get('welcome_sent_at'))[:16] if req.get('welcome_sent_at') else ''})
     finally:

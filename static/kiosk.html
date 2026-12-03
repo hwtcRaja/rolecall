@@ -967,7 +967,6 @@ function pkForm(){
     + '<div style="display:flex;gap:10px"><button type="button" onclick="pkClose()" style="flex:1;'+PK_BTN+';border:2px solid var(--border);background:var(--surface)">'+(out?'Not yet':'Back')+'</button>'
     + '<button type="button" id="pk-go" onclick="pkSubmit()" style="flex:2;'+PK_BTN+';border:none;background:linear-gradient(135deg,#5b21b6,#7c3aed);color:#fff">'+(out?'We\u2019re out, door locked':'Check in')+'</button></div>')
   idcPaint()
-  if(out) nuInject('pk-ov', 'occurrence_id='+encodeURIComponent(b.id), 'pk-err')
   if(!out) setTimeout(function(){ var i = document.getElementById('pk-name'); if(i) i.focus() }, 50)
 }
 async function pkSubmit(){

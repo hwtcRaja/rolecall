@@ -17659,6 +17659,20 @@ def kiosk_page():
     resp.headers['Cache-Control'] = 'no-store'
     return resp
 
+@app.route('/api/kiosk/version')
+def kiosk_version():
+    """Changes whenever kiosk.html is updated, so a kiosk tablet that's been
+    open all day reloads itself (when idle) after a deploy."""
+    import os
+    try:
+        v = str(int(os.path.getmtime(os.path.join(app.root_path, 'static', 'kiosk.html'))))
+    except Exception:
+        v = ''
+    resp = jsonify({'version': v})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
 @app.route('/kiosk/nfc')
 def kiosk_nfc_tap():
     """Public endpoint hit when volunteer taps NFC tag. Stores signal then redirects."""
@@ -18314,6 +18328,9 @@ def kiosk_partner_submit(which):
             conn.commit()
             return jsonify({'ok': True})
         # checkout (also works if they forgot to check in)
+        # Partners aren't asked to reset the room for the next group; a kiosk
+        # tablet still running an older page could send that item, so drop it.
+        responses = [x for x in responses if not str((x or {}).get('item') or (x or {}).get('label') or '').lower().startswith('room reset')]
         note = (d.get('note') or '').strip()[:1000]
         if note:
             responses = responses + [{'item': 'Anything we should know?', 'type': 'text', 'response': note}]
@@ -18495,34 +18512,73 @@ def not_closed_watch():
                 f"Event not closed: {r['name']}",
                 f"<p><b>{E(r['name'])}</b> was opened at the kiosk by {E(r['opener'])} at {E(opened or '')} and was scheduled to end at {E(ends)}.</p>"
                 f"<p>Nobody has closed it, so the closing checklist wasn't done and the building may not be locked. Please check, and have the ELIC close it at the kiosk.</p>")
-        # Instructor days opened but not closed
+        # Instructor days opened but not closed. When they should have closed
+        # up comes from their schedule (booked lessons and class events for
+        # programs they teach that day), not from kiosk timers: a quick
+        # check-in and check-out isn't the end of their teaching day.
         days = fetchall(conn, '''SELECT l.id, l.volunteer_id, l.day, l.opened_at, v.name, v.phone FROM instructor_day_logs l
             JOIN volunteers v ON v.id=l.volunteer_id
             WHERE l.opened_at IS NOT NULL AND l.closed_at IS NULL AND l.day >= %s''', (since,)) or []
         for r in days:
+            day = str(r['day'])[:10]
             active = fetchone(conn, "SELECT 1 AS x FROM kiosk_sessions WHERE volunteer_id=%s AND ended_at IS NULL AND started_at::date=%s LIMIT 1",
-                              (r['volunteer_id'], str(r['day'])[:10]))
+                              (r['volunteer_id'], day))
             if active:
                 continue
+            opened = r.get('opened_at')
+            if isinstance(opened, str):
+                try: opened = _d.datetime.fromisoformat(opened.replace('Z', ''))
+                except Exception: opened = None
+            if not opened:
+                continue
+            opened = opened.replace(tzinfo=tz) if opened.tzinfo is None else opened
+            sched_end = None
+            try:
+                progs = [x['id'] for x in (fetchall(conn, '''SELECT id FROM youth_programs WHERE instructor_id=%s
+                    UNION SELECT program_id FROM program_co_instructors WHERE volunteer_id=%s''', (r['volunteer_id'], r['volunteer_id'])) or [])]
+                ends = []
+                if progs:
+                    for x in fetchall(conn, '''SELECT ps.end_time FROM program_sessions ps WHERE ps.program_id = ANY(%s) AND ps.start_date=%s
+                            AND COALESCE(ps.status,'open') NOT IN ('cancelled','closed') AND COALESCE(ps.end_time,'') <> ''
+                            AND EXISTS (SELECT 1 FROM program_registrations pr WHERE pr.program_id=ps.program_id
+                                        AND pr.session_ids LIKE '%%"' || ps.id || '"%%' AND pr.status NOT IN ('cancelled','waitlisted'))''',
+                            (progs, day)) or []:
+                        ends.append(x['end_time'])
+                    for x in fetchall(conn, '''SELECT end_time FROM events WHERE program_id = ANY(%s) AND event_date=%s
+                            AND COALESCE(status,'') <> 'cancelled' AND COALESCE(end_time,'') <> '' ''', (progs, day)) or []:
+                        ends.append(x['end_time'])
+                for t in ends:
+                    hh, mm = _watch_time(t, '00:00')
+                    cand = _d.datetime.strptime(day, '%Y-%m-%d').replace(hour=hh, minute=mm, tzinfo=tz)
+                    if not sched_end or cand > sched_end:
+                        sched_end = cand
+            except Exception:
+                conn.rollback()
             last = fetchone(conn, 'SELECT MAX(ended_at) AS t FROM kiosk_sessions WHERE volunteer_id=%s AND started_at::date=%s',
-                            (r['volunteer_id'], str(r['day'])[:10])) or {}
-            ref = last.get('t') or r.get('opened_at')
-            if isinstance(ref, str):
-                try: ref = _d.datetime.fromisoformat(ref.replace('Z', ''))
-                except Exception: continue
-            if not ref:
+                            (r['volunteer_id'], day)) or {}
+            kiosk_end = last.get('t')
+            if isinstance(kiosk_end, str):
+                try: kiosk_end = _d.datetime.fromisoformat(kiosk_end.replace('Z', ''))
+                except Exception: kiosk_end = None
+            if kiosk_end is not None and kiosk_end.tzinfo is None:
+                kiosk_end = kiosk_end.replace(tzinfo=tz)
+            if sched_end:
+                due = max(x for x in (sched_end, kiosk_end, opened) if x) + _d.timedelta(hours=1)
+            else:
+                # Nothing on their schedule to go by: give them a good while
+                due = max(opened + _d.timedelta(hours=4), (kiosk_end or opened) + _d.timedelta(hours=1))
+            if now < due:
                 continue
-            ref = ref.replace(tzinfo=tz) if ref.tzinfo is None else ref
-            if now < ref + _d.timedelta(hours=1):
-                continue
-            who = r['name'] + (f" ({fmt_phone(r['phone'])})" if r.get('phone') else '')
+            fmt = lambda x: x.strftime('%-I:%M %p')
+            why = (f"Their last lesson was scheduled to end at {fmt(sched_end)}" if sched_end
+                   else "Nothing else is on their schedule today")
+            who = r['name'] + (f", {fmt_phone(r['phone'])}," if r.get('phone') else '')
             _not_closed_alert(conn, f"notclosed:iday:{r['id']}",
-                f":warning: *Instructor didn’t close up:* {who} opened the building at {_idl_time(r.get('opened_at'))} "
-                f"and their last lesson ended at {_idl_time(last.get('t')) or 'an unknown time'}, but they never did the closing checklist. "
-                f"The building may not be locked. Can someone check?",
+                f":warning: *Instructor didn’t close up:* {who} opened the building at {fmt(opened)}. {why}, "
+                f"and they still haven’t done the closing checklist. The building may not be locked. Can someone check?",
                 f"Instructor didn't close up: {r['name']}",
-                f"<p><b>{E(r['name'])}</b> opened the building at {E(_idl_time(r.get('opened_at')) or '')} and their last lesson ended at "
-                f"{E(_idl_time(last.get('t')) or 'an unknown time')}, but they never did the closing checklist.</p><p>The building may not be locked. Please check.</p>")
+                f"<p><b>{E(r['name'])}</b> opened the building at {E(fmt(opened))}. {E(why)}, "
+                f"and they still haven't done the closing checklist.</p><p>The building may not be locked. Please check.</p>")
     except Exception as e:
         app.logger.warning(f'not-closed watch failed: {e}')
     finally:
@@ -38934,9 +38990,13 @@ def log_call(call_sid, from_number, routed_to_name, routed_to_phone, status, is_
 
 def fmt_phone(p):
     """Format a phone number nicely."""
-    p = (p or '').strip().replace(' ','').replace('-','').replace('(','').replace(')','')
+    p = (p or '').strip().replace(' ','').replace('-','').replace('(','').replace(')','').replace('.','')
     if p.startswith('+1') and len(p)==12:
         return f'({p[2:5]}) {p[5:8]}-{p[8:]}'
+    if p.isdigit() and len(p) == 11 and p.startswith('1'):
+        p = p[1:]
+    if p.isdigit() and len(p) == 10:
+        return f'({p[0:3]}) {p[3:6]}-{p[6:]}'
     return p
 
 def get_call_thread_ts(call_sid):

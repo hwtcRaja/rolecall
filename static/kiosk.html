@@ -617,6 +617,22 @@ function tapStart(){
 }
 function goIdle(){clearTimeout(resetTmt);showScreen('screen-idle');clearTimeout(idleTmt);paidInstructionMode=false}
 
+// ── Pick up updates: after a deploy, a tablet that's been open all day
+// reloads itself the next time it's sitting on the welcome screen ──
+var _kioskVersion = null
+async function kioskCheckForUpdate(){
+  try{
+    var d = await (await fetch('/api/kiosk/version', {cache:'no-store'})).json()
+    if(!d || !d.version) return
+    if(_kioskVersion === null){ _kioskVersion = d.version; return }
+    var idle = document.getElementById('screen-idle')
+    var onIdle = idle && !idle.classList.contains('hidden') && !document.querySelector('[id$="-ov"]')
+    if(d.version !== _kioskVersion && onIdle) location.reload()
+  }catch(e){}
+}
+kioskCheckForUpdate()
+setInterval(kioskCheckForUpdate, 5*60*1000)
+
 // ── BEGIN / STOP VOLUNTEERING ──
 let _bvSelectedEvent = null
 let _bvTimerInterval = null

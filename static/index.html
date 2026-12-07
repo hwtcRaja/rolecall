@@ -34357,6 +34357,9 @@ async function openRentalItemsModal(rid){
   if(d.error){ toast(d.error,'error'); return }
   window._riRid = rid
   var canEditIt = canEdit('rentals')
+  // A price agreed for the whole rental wins over adding up the items
+  var agreed = d.agreed_total_cents || 0
+  var wholePrice = agreed > 0 && agreed !== d.quote_cents
   var rows = d.items.map(function(x){
     var st = x.status === 'out' ? '<span style="font-size:10px;font-weight:800;background:#fef3c7;color:#92400e;border-radius:8px;padding:1px 7px">OUT</span>'
       : x.status === 'returned' ? '<span style="font-size:10px;font-weight:800;background:#dcfce7;color:#166534;border-radius:8px;padding:1px 7px">RETURNED</span>' : ''
@@ -34371,18 +34374,26 @@ async function openRentalItemsModal(rid){
       + (x.checkout_condition?' · out: '+escHtml(x.checkout_condition):'')+(x.damage_note?' · <span style="color:#b45309">'+escHtml(x.damage_note)+'</span>':'')+'</div></div></div></td>'
       + '<td style="padding:7px 6px;text-align:center">'+(canEditIt&&x.status==='reserved'?'<input type="number" min="1" value="'+x.quantity+'" style="width:60px;padding:4px" onchange="riQty(\''+x.id+'\',this.value)"/>':x.quantity)+'</td>'
       + '<td style="padding:7px 6px;text-align:right">'
-      + (x.needs_price ? '<span style="color:#b45309;font-weight:700">Set price</span>' : _money(x.line_cents))
-      + '<div style="font-size:11px;color:var(--text-muted)">'+(x.negotiated ? 'agreed price'+(x.standard_cents?' (standard '+_money(x.standard_cents)+')':'') : x.rate_cents?_money(x.rate_cents)+' '+INV_UNIT[x.rate_unit]+(x.units>1?' × '+x.units:''):'price varies')+'</div>'
-      + (canEditIt ? '<a href="#" onclick="riSetPrice(\''+x.id+'\','+(x.negotiated?(x.line_cents/100):'\'\'')+');return false" style="font-size:11px">'+(x.negotiated?'change':'set price')+'</a>' : '') + '</td>'
+      + (x.needs_price ? (wholePrice ? '<span style="color:var(--text-muted)">Included</span>' : '<span style="color:#b45309;font-weight:700">Set price</span>') : _money(x.line_cents))
+      + '<div style="font-size:11px;color:var(--text-muted)">'+(x.needs_price && wholePrice ? 'in the rental price' : x.negotiated ? 'agreed price'+(x.standard_cents?' (standard '+_money(x.standard_cents)+')':'') : x.rate_cents?_money(x.rate_cents)+' '+INV_UNIT[x.rate_unit]+(x.units>1?' × '+x.units:''):'price varies')+'</div>'
+      + (canEditIt && !(x.needs_price && wholePrice) ? '<a href="#" onclick="riSetPrice(\''+x.id+'\','+(x.negotiated?(x.line_cents/100):'\'\'')+');return false" style="font-size:11px">'+(x.negotiated?'change':'set price')+'</a>' : '') + '</td>'
       + '<td style="padding:7px 6px;text-align:right;white-space:nowrap">'+act+'</td></tr>'
   }).join('')
-  var html = '<div style="font-size:13px;margin-bottom:10px">Pickup <strong>'+escHtml(d.pickup)+'</strong> → return by <strong>'+escHtml(d['return'])+'</strong></div>'
+  var nRes = d.items.filter(function(x){ return x.status==='reserved' }).length, nOut = d.items.filter(function(x){ return x.status==='out' }).length
+  var html = '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px"><div style="font-size:13px;flex:1">Pickup <strong>'+escHtml(d.pickup)+'</strong> → return by <strong>'+escHtml(d['return'])+'</strong></div>'
+    + (canEditIt && nRes > 1 ? '<button class="btn btn-primary btn-sm" onclick="riCheckoutAll('+nRes+')">Check out all ('+nRes+')</button>' : '')
+    + (canEditIt && nOut > 1 ? '<button class="btn btn-primary btn-sm" onclick="riCheckinAll('+nOut+')">Check in all ('+nOut+')</button>' : '') + '</div>'
     + ((d.wishes||[]).length ? '<div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 12px;margin-bottom:10px;font-size:12.5px"><strong>They\'re also looking for:</strong> '+d.wishes.map(function(w){ return escHtml(w.text) }).join(' · ')+'</div>' : '')
     + (d.items.length ? '<table style="width:100%;border-collapse:collapse;font-size:13px"><thead><tr style="text-align:left;color:var(--text-muted);font-size:11px;text-transform:uppercase"><th style="padding:4px 6px">Item</th><th style="padding:4px 6px;text-align:center">Qty</th><th style="padding:4px 6px;text-align:right">Fee</th><th></th></tr></thead><tbody>'+rows+'</tbody></table>'
       : '<div style="color:var(--text-muted);font-size:13px">No items yet.</div>')
     + '<div style="display:flex;justify-content:space-between;align-items:center;margin:12px 0;padding:10px 12px;background:var(--bg);border-radius:8px">'
-    + '<div><div style="font-weight:800;font-size:16px">Rental total '+_money(d.quote_cents)+(d.needs_price?' <span style="font-size:12px;color:#b45309">+ '+d.needs_price+' item'+(d.needs_price===1?'':'s')+' still need a price</span>':'')+'</div><div style="font-size:12px;color:var(--text-muted)">Replacement value of everything: '+_money(d.replacement_total_cents)+' (a guide for the security deposit)</div></div>'
-    + (canEditIt && d.items.length ? '<button class="btn btn-secondary btn-sm" onclick="riApplyQuote()">Use as the fee</button>' : '') + '</div>'
+    + (wholePrice
+        ? '<div><div style="font-weight:800;font-size:16px">Rental total '+_money(agreed)+' <span style="font-size:12px;font-weight:600;color:var(--text-muted)">agreed price for the whole rental</span></div>'
+          + '<div style="font-size:12px;color:var(--text-muted)">'+(d.quote_cents?'The items’ own prices add up to '+_money(d.quote_cents)+'. ':'')+'Change it with Edit on the partnership. Replacement value of everything: '+_money(d.replacement_total_cents)+' (a guide for the security deposit)</div></div>'
+          + (canEditIt && d.quote_cents ? '<button class="btn btn-secondary btn-sm" onclick="if(confirm(\'Replace the agreed '+_money(agreed)+' with the items’ total, '+_money(d.quote_cents)+'?\'))riApplyQuote()">Use the items’ total instead</button>' : '')
+        : '<div><div style="font-weight:800;font-size:16px">Rental total '+_money(d.quote_cents)+(d.needs_price?' <span style="font-size:12px;color:#b45309">+ '+d.needs_price+' item'+(d.needs_price===1?'':'s')+' still need a price</span>':'')+'</div><div style="font-size:12px;color:var(--text-muted)">Set a price on each item, or one price for the whole rental with Edit on the partnership. Replacement value of everything: '+_money(d.replacement_total_cents)+' (a guide for the security deposit)</div></div>'
+          + (canEditIt && d.items.length && d.quote_cents ? '<button class="btn btn-secondary btn-sm" onclick="riApplyQuote()">Use as the fee</button>' : ''))
+    + '</div>'
     + (canEditIt ? '<div style="font-size:12px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin:6px 0">Add items</div>'
         + '<input id="ri-q" placeholder="Search the inventory…" oninput="riSearch()" style="width:100%;margin-bottom:6px"/><div id="ri-results" style="max-height:240px;overflow:auto"></div>' : '')
   showAdHocModal('rental-items', 'Rental items', html, 720)
@@ -34446,9 +34457,28 @@ async function riSaveCheckin(resId){
   if(r.error){ toast(r.error,'error'); return }
   closeAdHocModal('ri-checkin'); toast('Checked in','success'); openRentalItemsModal(_riRid)
 }
+async function riCheckoutAll(n){
+  var c = prompt('Checking out all '+n+' items. Note the condition (optional), e.g. "all clean, a few loose threads":', '')
+  if(c === null) return
+  var r = await api('/api/rental/requests/'+_riRid+'/items/checkout-all','POST',{condition: c}); if(r.error){ toast(r.error,'error'); return }
+  toast('Checked out '+r.count+' items','success'); openRentalItemsModal(_riRid)
+}
+function riCheckinAll(n){
+  showAdHocModal('ri-checkin','Check in all '+n+' items',
+    '<div style="font-size:13px;color:var(--text-muted);margin-bottom:10px">Records everything as back in full. <b>If something is missing or damaged, close this and check that item in on its own first</b>, then use Check in all for the rest.</div>'
+    + '<div class="form-group"><label>Condition</label><select id="rc-cond"><option value="good">Good</option><option value="needs_cleaning">Needs cleaning</option></select></div>'
+    + '<div class="form-group"><label>Notes (optional)</label><textarea id="rc-note" rows="2"></textarea></div>'
+    + '<button class="btn btn-primary" style="width:100%" onclick="riSaveCheckinAll()">Check in all</button>', 440)
+}
+async function riSaveCheckinAll(){
+  var r = await api('/api/rental/requests/'+_riRid+'/items/checkin-all','POST',{condition: document.getElementById('rc-cond').value, note: document.getElementById('rc-note').value})
+  if(r.error){ toast(r.error,'error'); return }
+  closeAdHocModal('ri-checkin'); toast('Checked in '+r.count+' items','success'); openRentalItemsModal(_riRid)
+}
 async function riApplyQuote(){
   var r = await api('/api/rental/requests/'+_riRid+'/items/apply-quote','POST',{}); if(r.error){ toast(r.error,'error'); return }
   toast('Fee set to '+_money(r.total_cents),'success'); if(typeof loadRentalsPage==='function') loadRentalsPage()
+  if(document.getElementById('adhoc-rental-items') || window._riRid) openRentalItemsModal(_riRid)
 }
 
 async function loadRentalsPage(){

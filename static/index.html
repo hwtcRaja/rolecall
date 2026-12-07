@@ -34146,6 +34146,20 @@ var _inv = {items: [], cat: '', q: '', status: '', loaded: false}
 var INV_CAT = {costume:'Costume', prop:'Prop', equipment:'Equipment'}
 var INV_UNIT = {day:'per day', week:'per week', run:'per rental'}
 function _money(c){ return '$'+((c||0)/100).toFixed(2).replace(/\.00$/,'') }
+async function openInventoryNotify(){
+  var d = await api('/api/inventory/notify'); if(d.error){ toast(d.error,'error'); return }
+  showAdHocModal('inv-notify','Return alerts',
+    '<div style="font-size:13px;color:var(--text-muted);line-height:1.55;margin-bottom:12px">Partners get a reminder the day before rented items are due back, and a past-due email if they\'re late. '
+    + 'When items are overdue, these people get an email too (the day after, then weekly until they\'re checked in).</div>'
+    + '<div class="form-group"><label>Asset manager email(s)</label><input id="inv-notify-emails" value="'+escHtml(d.emails||'')+'" placeholder="assets@hwtco.org, someone@hwtco.org"/>'
+    + '<div style="font-size:11.5px;color:var(--text-muted);margin-top:3px">Separate more than one with commas. Left blank, alerts go to the report recipients in Email settings.</div></div>'
+    + '<button class="btn btn-primary" style="width:100%" onclick="saveInventoryNotify()">Save</button>', 460)
+}
+async function saveInventoryNotify(){
+  var r = await api('/api/inventory/notify','PUT',{emails: document.getElementById('inv-notify-emails').value})
+  if(r.error){ toast(r.error,'error'); return }
+  closeAdHocModal('inv-notify'); toast('Saved','success')
+}
 async function loadInventoryTab(){
   var el = document.getElementById('rtab-panel-4'); if(!el) return
   if(!_inv.loaded) el.innerHTML = '<div style="padding:30px;text-align:center;color:var(--text-muted)">Loading inventory…</div>'
@@ -34171,7 +34185,7 @@ function renderInventoryTab(){
     + '<select onchange="_inv.status=this.value;renderInventoryTab()" style="width:auto;padding:6px 8px;font-size:13px"><option value="">Any status</option>'
     + [['available','Available'],['repair','Needs repair / cleaning'],['retired','Retired']].map(function(o){ return '<option value="'+o[0]+'"'+(_inv.status===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('') + '</select>'
     + '<span style="flex:1"></span>'
-    + (canEditIt ? '<button class="btn btn-secondary btn-sm" onclick="openInventoryImport()">Import CSV</button><button class="btn btn-primary btn-sm" onclick="openInventoryItem()">+ Add item</button>' : '')
+    + (canEditIt ? '<button class="btn btn-secondary btn-sm" onclick="openInventoryNotify()">Return alerts</button><button class="btn btn-secondary btn-sm" onclick="openInventoryImport()">Import CSV</button><button class="btn btn-primary btn-sm" onclick="openInventoryItem()">+ Add item</button>' : '')
     + '</div>'
   // what's out and coming up
   h += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px">'

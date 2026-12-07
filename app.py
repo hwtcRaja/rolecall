@@ -38807,6 +38807,9 @@ def _start_oncall_scheduler():
                           id='rc_crash_report', max_instances=1, coalesce=True, misfire_grace_time=3600)
         # Anything opened at the kiosk but not closed an hour after it should have ended:
         # ELIC events, instructor days, Artistic Partner visits
+        # Rental items: reminder the day before they're due back, alerts once overdue
+        scheduler.add_job(inventory_return_watch, CronTrigger(hour=9, minute=20),
+                          id='inventory_return_watch', max_instances=1, coalesce=True, misfire_grace_time=3600)
         scheduler.add_job(not_closed_watch, CronTrigger(minute='10,40'),
                           id='not_closed_watch', max_instances=1, coalesce=True, misfire_grace_time=900)
         # After a closure ends, hand what came in while closed to whoever's on call
@@ -45517,10 +45520,11 @@ def rental_request_items(rid):
             conn.commit()
         items = _request_items(conn, rid)
         total = sum(x['line_cents'] for x in items)
+        agreed = int(req.get('total_amount') or 0)
         repl = sum(int(x.get('replacement_value_cents') or 0) * int(x.get('quantity') or 1) for x in items)
         wishes = fetchall(conn, 'SELECT id, text, status FROM inventory_wishes WHERE request_id=%s ORDER BY created_at', (rid,)) or []
         return jsonify({'items': items, 'quote_cents': total, 'replacement_total_cents': repl, 'needs_price': sum(1 for x in items if x['needs_price']),
-                        'wishes': wishes,
+                        'wishes': wishes, 'agreed_total_cents': agreed,
                         'pickup': req['start_date'], 'return': req.get('end_date') or req['start_date']})
     finally:
         conn.close()
@@ -45537,6 +45541,112 @@ def rental_request_apply_quote(rid):
         execute(conn, "UPDATE rental_requests SET total_amount=%s, rate_amount=%s, rate_type='Rental', updated_at=NOW() WHERE id=%s", (total, total, rid))
         conn.commit()
         return jsonify({'ok': True, 'total_cents': total})
+    finally:
+        conn.close()
+
+
+@app.route('/api/rental/requests/<rid>/items/<which>-all', methods=['POST'])
+def rental_request_items_bulk(rid, which):
+    """Check out (or check in) every item on a rental at once. Check-in-all
+    records everything as back in full and in good shape; anything missing
+    or damaged should be checked in on its own first."""
+    err = require_permission('rentals', 'edit')
+    if err: return err
+    if which not in ('checkout', 'checkin'):
+        return jsonify({'error': 'Unknown'}), 404
+    d = request.json or {}
+    who = session.get('name') or 'Staff'
+    conn = get_db()
+    try:
+        want = 'reserved' if which == 'checkout' else 'out'
+        rows = fetchall(conn, '''SELECT id, quantity FROM inventory_reservations WHERE request_id=%s AND parent_id IS NULL AND status=%s''',
+                        (rid, want)) or []
+        if not rows:
+            return jsonify({'error': 'Nothing to ' + ('check out' if which == 'checkout' else 'check in') + '.'}), 400
+        for r in rows:
+            if which == 'checkout':
+                execute(conn, '''UPDATE inventory_reservations SET status='out', checked_out_at=NOW(), checked_out_by=%s,
+                    checkout_condition=%s WHERE id=%s OR parent_id=%s''', (who, (d.get('condition') or '').strip()[:500], r['id'], r['id']))
+            else:
+                execute(conn, '''UPDATE inventory_reservations SET status='returned', returned_at=NOW(), returned_by=%s,
+                    returned_qty=quantity, return_condition=%s, damage_note=%s WHERE id=%s OR parent_id=%s''',
+                    (who, (d.get('condition') or 'good')[:40], (d.get('note') or '').strip()[:1000], r['id'], r['id']))
+        conn.commit()
+        return jsonify({'ok': True, 'count': len(rows)})
+    finally:
+        conn.close()
+
+
+def inventory_return_watch():
+    """Daily: items out on an Artistic Partnership.
+      - The day before they're due back, email the partner a reminder.
+      - Once they're overdue, email the partner and tell HWTC (Slack and the
+        report recipients) the day after, then once a week until returned."""
+    import datetime as _d
+    from html import escape as E
+    today = today_eastern()
+    conn = get_db()
+    try:
+        rows = fetchall(conn, '''SELECT r.request_id, r.end_date, r.quantity, i.name, rr.title, rp.name AS partner_name,
+                rp.contact_name, rp.contact_email, rp.contact_phone
+            FROM inventory_reservations r JOIN inventory_items i ON i.id=r.item_id
+            JOIN rental_requests rr ON rr.id=r.request_id LEFT JOIN rental_partners rp ON rp.id=rr.partner_id
+            WHERE r.status='out' AND r.parent_id IS NULL AND r.request_id IS NOT NULL''') or []
+        by = {}
+        for x in rows:
+            by.setdefault(x['request_id'], []).append(x)
+        for rid, items in by.items():
+            first = items[0]
+            try:
+                due = min(_d.date.fromisoformat(str(x['end_date'])[:10]) for x in items)
+            except Exception:
+                continue
+            due_txt = due.strftime('%A, %B ') + str(due.day)
+            lst = ''.join(f"<li>{E(x['name'])}{(' &times; ' + str(x['quantity'])) if int(x.get('quantity') or 1) > 1 else ''}</li>" for x in items)
+            name = (first.get('contact_name') or '').split(' ')[0] or 'there'
+            to = (first.get('contact_email') or '').strip()
+            late = (today - due).days
+            if late == -1 and to:
+                key = f'invremind:{rid}:{due.isoformat()}'
+                if not _setting(conn, key):
+                    _set_setting(conn, key, '1'); conn.commit()
+                    body = (f"<p>Hi {E(name)},</p><p>Just a friendly reminder that the items you're renting from Horizon West Theater Company "
+                            f"for <b>{E(first.get('title') or 'your rental')}</b> are due back tomorrow, <b>{E(due_txt)}</b>:</p><ul>{lst}</ul>"
+                            "<p>If you need a little more time, just reply to this email and let us know. Thank you!</p>")
+                    send_email([to], 'Reminder: rental items due back tomorrow', build_hwtc_email_html('Your rental items are due back tomorrow', body),
+                               source='inventory_due_reminder')
+            elif late >= 1 and (late == 1 or late % 7 == 0):
+                key = f'invlate:{rid}:{late}'
+                if _setting(conn, key):
+                    continue
+                _set_setting(conn, key, '1'); conn.commit()
+                if to:
+                    body = (f"<p>Hi {E(name)},</p><p>Our records show the items you rented for <b>{E(first.get('title') or 'your rental')}</b> "
+                            f"were due back on <b>{E(due_txt)}</b> and haven't been returned yet:</p><ul>{lst}</ul>"
+                            "<p>Please reply to let us know when you can bring them back. If you already returned them, thank you, and sorry for the mix-up!</p>")
+                    send_email([to], 'Your rental items are past due', build_hwtc_email_html('Your rental items are past due', body),
+                               source='inventory_overdue_partner')
+                who = (first.get('partner_name') or 'A partner') + (f", {first.get('contact_name')}" if first.get('contact_name') else '') \
+                    + (f", {fmt_phone(first['contact_phone'])}," if first.get('contact_phone') else '')
+                names = ', '.join(x['name'] + (f" ×{x['quantity']}" if int(x.get('quantity') or 1) > 1 else '') for x in items)
+                txt = (f":package: *Rental items overdue ({late} day{'s' if late != 1 else ''}):* {who} still has {names} "
+                       f"for {first.get('title') or 'their rental'}, due back {due_txt}. "
+                       + ("We emailed them a reminder. " if to else "There's no email on file for them. ")
+                       + "Check them in from the partnership's Rental items once they're back.")
+                post_to_slack_calls([{'type': 'section', 'text': {'type': 'mrkdwn', 'text': txt}}], text='Rental items overdue')
+                try:
+                    rc = get_recipient_emails(get_email_settings())
+                    if rc:
+                        send_email(rc, f"Rental items overdue: {first.get('partner_name') or 'partner'}",
+                                   build_hwtc_email_html('Rental items overdue',
+                                       f"<p>{E(who)} still has these items for <b>{E(first.get('title') or 'their rental')}</b>, "
+                                       f"due back {E(due_txt)} ({late} day{'s' if late != 1 else ''} ago):</p><ul>{lst}</ul>"
+                                       + ("<p>We emailed them a reminder.</p>" if to else "<p>There's no email on file for them.</p>")),
+                                   source='inventory_overdue_staff')
+                except Exception as e:
+                    app.logger.warning(f'overdue items staff email failed: {e}')
+    except Exception as e:
+        app.logger.warning(f'inventory return watch failed: {e}')
     finally:
         conn.close()
 

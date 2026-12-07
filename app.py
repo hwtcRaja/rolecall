@@ -1560,6 +1560,16 @@ def init_db():
         "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS hwtc_signed_name TEXT DEFAULT ''",
         "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS hwtc_signed_title TEXT DEFAULT ''",
         "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS hwtc_signed_at TIMESTAMP",
+        # someone else at HWTC signs first (e.g. the asset manager), then it goes to the partner
+        "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS hwtc_sign_token TEXT DEFAULT ''",
+        "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS hwtc_pending_name TEXT DEFAULT ''",
+        "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS hwtc_pending_title TEXT DEFAULT ''",
+        "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS hwtc_signer_email TEXT DEFAULT ''",
+        "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS hwtc_requested_at TIMESTAMP",
+        "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS hwtc_requested_by TEXT DEFAULT ''",
+        "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS hwtc_requested_by_email TEXT DEFAULT ''",
+        "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS send_after_hwtc BOOLEAN DEFAULT TRUE",
+        "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS deposit_text TEXT DEFAULT ''",
         "ALTER TABLE email_settings ADD COLUMN IF NOT EXISTS rental_signatory_name TEXT DEFAULT ''",
         "ALTER TABLE email_settings ADD COLUMN IF NOT EXISTS rental_signatory_title TEXT DEFAULT ''",
         """CREATE TABLE IF NOT EXISTS inbox_threads (
@@ -44262,6 +44272,7 @@ def get_rental_requests():
             ra.id AS agreement_id, ra.status AS agreement_status,
             ra.partner_signed_at, ra.partner_signed_name, ra.signing_token,
             ra.hwtc_signed_name, ra.hwtc_signed_title,
+            ra.hwtc_pending_name, ra.hwtc_signer_email, ra.send_after_hwtc, ra.hwtc_requested_at,
             COALESCE(rr.approval_level, 0) AS approval_level,
             COALESCE(rr.approval_history, '[]') AS approval_history,
             COALESCE(rr.denial_reason, '') AS denial_reason,
@@ -44936,7 +44947,7 @@ def _rebuild_rental_contract_html(conn, agr, req, hwtc_name=None, hwtc_title=Non
     else:
         hwtc_signed_at_str = (hwtc_signed_at_dt or datetime.now()).strftime('%B %-d, %Y')
     return _build_rental_contract_html(conn, req, agr.get('custom_terms') or '', agr.get('poc_name') or '',
-        agr.get('poc_email') or '', agr.get('poc_phone') or '', '', req.get('revenue_split_notes') or '',
+        agr.get('poc_email') or '', agr.get('poc_phone') or '', agr.get('deposit_text') or '', req.get('revenue_split_notes') or '',
         req.get('billing_frequency') or 'deposit_final', occurrences, installments_plan, agr.get('additional_terms') or '',
         equipment_selections, hwtc_name or '', hwtc_title or '', hwtc_signed_at_str)
 
@@ -45001,7 +45012,8 @@ def sign_hwtc_rental_agreement(aid):
     hwtc_signed_at_dt = datetime.now()
     contract_html = _rebuild_rental_contract_html(conn, agr, req, hwtc_signer_name, hwtc_signer_title, hwtc_signed_at_dt)
     execute(conn, '''UPDATE rental_agreements SET contract_html=%s, hwtc_signed_name=%s,
-        hwtc_signed_title=%s, hwtc_signed_at=%s, updated_at=NOW() WHERE id=%s''',
+        hwtc_signed_title=%s, hwtc_signed_at=%s, hwtc_sign_token='',
+        status=CASE WHEN status='awaiting_hwtc' THEN 'draft' ELSE status END, updated_at=NOW() WHERE id=%s''',
         (contract_html, hwtc_signer_name, hwtc_signer_title, hwtc_signed_at_dt, aid))
     conn.commit(); conn.close()
     return jsonify({'ok': True})
@@ -46079,7 +46091,20 @@ def generate_rental_contract(rid):
     # particular contract can override it (e.g. sign as themselves instead).
     hwtc_signer_name = (d.get('hwtc_signatory_name') or '').strip()
     hwtc_signer_title = (d.get('hwtc_signatory_title') or '').strip()
-    if not hwtc_signer_name:
+    ask_hwtc = d.get('hwtc_sign_mode') == 'request'
+    ask_email = (d.get('hwtc_signer_email') or '').strip()
+    if ask_hwtc:
+        if not hwtc_signer_name or '@' not in ask_email:
+            conn.close()
+            return jsonify({'error': "Add the name and email of the person signing for HWTC."}), 400
+        # remember who usually signs, so it's filled in next time
+        _set_setting(conn, 'rental_hwtc_signer_last', json.dumps({'mode': 'request', 'name': hwtc_signer_name,
+                     'title': hwtc_signer_title, 'email': ask_email, 'auto_send': d.get('send_after_hwtc') is not False}))
+        pending_name, pending_title = hwtc_signer_name, hwtc_signer_title
+        hwtc_signer_name = hwtc_signer_title = ''
+    elif hwtc_signer_name and d.get('hwtc_sign_mode') == 'now':
+        _set_setting(conn, 'rental_hwtc_signer_last', json.dumps(dict(json.loads(_setting(conn, 'rental_hwtc_signer_last') or '{}'), mode='now')))
+    if not hwtc_signer_name and not ask_hwtc:
         es_for_sig = es_for_terms if es_for_terms is not None else get_email_settings()
         hwtc_signer_name = (es_for_sig.get('rental_signatory_name') or '').strip()
         hwtc_signer_title = (es_for_sig.get('rental_signatory_title') or '').strip()
@@ -46089,7 +46114,7 @@ def generate_rental_contract(rid):
     occurrences = fetchall(conn, 'SELECT occurrence_date, start_time, end_time FROM rental_occurrences WHERE request_id=%s ORDER BY occurrence_date', (rid,)) or []
     contract_html = _build_rental_contract_html(conn, req, custom_terms, poc_name, poc_email, poc_phone, deposit, revenue_split_notes, billing_frequency, occurrences, installments_plan, additional_terms, equipment_selections, hwtc_signer_name, hwtc_signer_title, hwtc_signed_at_str)
     # Delete any existing draft agreement
-    execute(conn, "DELETE FROM rental_agreements WHERE request_id=%s AND status='draft'", (rid,))
+    execute(conn, "DELETE FROM rental_agreements WHERE request_id=%s AND status IN ('draft','awaiting_hwtc')", (rid,))
     aid = str(_urgc.uuid4())
     execute(conn, '''INSERT INTO rental_agreements
         (id, request_id, contract_html, signing_token, status, custom_terms, poc_name, poc_email, poc_phone, additional_terms,
@@ -46097,7 +46122,21 @@ def generate_rental_contract(rid):
         VALUES (%s,%s,%s,%s,'draft',%s,%s,%s,%s,%s,%s,%s,%s)''',
         (aid, rid, contract_html, token, custom_terms, poc_name, poc_email, poc_phone, additional_terms,
          hwtc_signer_name, hwtc_signer_title, hwtc_signed_at_dt))
-    conn.commit(); conn.close()
+    execute(conn, 'UPDATE rental_agreements SET deposit_text=%s WHERE id=%s', (deposit or '', aid))
+    if ask_hwtc:
+        me = fetchone(conn, 'SELECT name, email FROM users WHERE id=%s', (session.get('user_id'),)) or {}
+        execute(conn, '''UPDATE rental_agreements SET status='awaiting_hwtc', hwtc_sign_token=%s, hwtc_pending_name=%s,
+            hwtc_pending_title=%s, hwtc_signer_email=%s, hwtc_requested_at=NOW(), hwtc_requested_by=%s,
+            hwtc_requested_by_email=%s, send_after_hwtc=%s WHERE id=%s''',
+            (_sec.token_urlsafe(32), pending_name, pending_title, ask_email, me.get('name') or session.get('user_name') or '',
+             me.get('email') or '', d.get('send_after_hwtc') is not False, aid))
+    conn.commit()
+    if ask_hwtc:
+        ok, e = _email_hwtc_signer(conn, aid)
+        conn.close()
+        return jsonify({'ok': True, 'id': aid, 'token': token, 'awaiting_hwtc': True, 'emailed': ok, 'email_error': e,
+                        'signing_url': f'https://rolecall.hwtco.org/rent/sign/{token}'})
+    conn.close()
     signing_url = f'https://rolecall.hwtco.org/rent/sign/{token}'
     return jsonify({'ok': True, 'id': aid, 'token': token, 'signing_url': signing_url})
 
@@ -46820,12 +46859,6 @@ def _build_rental_contract_html(conn, req, custom_terms='', poc_name='', poc_ema
         hwtc_sig_line_html = '<div style="margin-top:24px;border-bottom:1px solid #9ca3af;min-height:32px"></div>'
         hwtc_sig_caption_html = '<div style="font-size:12px;color:#6b7280;margin-top:4px">Signature &amp; Date</div>'
 
-    default_details_rows = f'''<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc;width:35%">Project / Event</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("title","")}</td></tr>
-<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Space</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("space_name","")}</td></tr>
-<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Date(s)</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{date_range}</td></tr>
-<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Time</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{time_range}</td></tr>
-<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Purpose / Nature of Activities</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("purpose","")}</td></tr>
-{fee_rows}'''
     return f'''<!DOCTYPE html><html><head><meta charset="utf-8">
 <style>body{{font-family:Georgia,serif;font-size:14px;line-height:1.6;color:#1a2332;max-width:800px;margin:0 auto;padding:40px}}
 h2{{font-size:20px;border-bottom:2px solid #145466;padding-bottom:8px}}
@@ -46846,7 +46879,12 @@ h3{{font-size:15px;color:#145466}}p{{margin:0 0 12px}}em{{color:#145466}}</style
 <h3 style="color:#0d3d4d;margin-top:20px">{details_heading}</h3>
 <table style="width:100%;border-collapse:collapse;font-size:14px;margin-bottom:16px">
 {category_row}
-{details_rows if details_rows is not None else default_details_rows}
+{details_rows if details_rows is not None else f'''<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc;width:35%">Project / Event</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("title","")}</td></tr>
+<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Space</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("space_name","")}</td></tr>
+<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Date(s)</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{date_range}</td></tr>
+<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Time</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{time_range}</td></tr>
+<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Purpose / Nature of Activities</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("purpose","")}</td></tr>
+{fee_rows}'''}
 </table>
 {poc_block}
 {terms_html}
@@ -46913,26 +46951,28 @@ def rental_contract_internal_preview(aid):
 </body></html>'''
 
 
-@app.route('/api/rental/agreements/<aid>/send', methods=['POST'])
-def send_rental_agreement(aid):
-    err = require_auth()
-    if err: return err
-    conn = get_db()
-    agr = fetchone(conn, '''SELECT ra.*, rr.partner_id, rp.contact_email, rp.contact_name, rp.name AS partner_name, rr.title
+def _agreement_doc_name(category):
+    return 'Rental Agreement' if category == 'item_rental' else 'Artistic Partnership and Studio Use Agreement'
+
+
+def _send_agreement_to_partner(conn, aid):
+    """Emails the partner their signing link. Returns (ok, error, signing_url)."""
+    agr = fetchone(conn, '''SELECT ra.*, rr.partner_id, rr.partnership_category, rp.contact_email, rp.contact_name, rp.name AS partner_name, rr.title
         FROM rental_agreements ra
         JOIN rental_requests rr ON rr.id=ra.request_id
         LEFT JOIN rental_partners rp ON rp.id=rr.partner_id
         WHERE ra.id=%s''', (aid,))
     if not agr:
-        conn.close()
-        return jsonify({'error': 'Agreement not found'}), 404
+        return False, 'Agreement not found', ''
     signing_url = f'https://rolecall.hwtco.org/rent/sign/{agr["signing_token"]}'
-    email_to = agr.get('contact_email','')
-    if email_to:
-        subject = f'Artistic Partnership and Studio Use Agreement – {agr.get("title","")}'
-        body = f'''Dear {agr.get("contact_name","") or agr.get("partner_name","")},
+    email_to = agr.get('contact_email', '')
+    if not email_to:
+        return False, 'The partner has no email on file.', signing_url
+    doc = _agreement_doc_name(agr.get('partnership_category'))
+    subject = f'{doc} – {agr.get("title","")}'
+    body = f'''Dear {agr.get("contact_name","") or agr.get("partner_name","")},
 
-Please review and digitally sign your Artistic Partnership and Studio Use Agreement with Horizon West Theater Company.
+Please review and digitally sign your {doc} with Horizon West Theater Company.
 
 Click the link below to review and sign:
 {signing_url}
@@ -46940,15 +46980,209 @@ Click the link below to review and sign:
 If you have any questions, please contact us.
 
 Horizon West Theater Company'''
-        try:
-            send_email(email_to, subject, build_hwtc_email_html(subject, body))
-            execute(conn, "UPDATE rental_agreements SET status='sent', sent_at=NOW() WHERE id=%s", (aid,))
-            conn.commit()
-        except Exception as e:
-            conn.close()
+    try:
+        send_email(email_to, subject, build_hwtc_email_html(subject, body))
+        execute(conn, "UPDATE rental_agreements SET status='sent', sent_at=NOW() WHERE id=%s", (aid,))
+        conn.commit()
+    except Exception as e:
+        return False, f'Email failed: {e}', signing_url
+    return True, None, signing_url
+
+
+@app.route('/api/rental/agreements/<aid>/send', methods=['POST'])
+def send_rental_agreement(aid):
+    err = require_auth()
+    if err: return err
+    d = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        agr = fetchone(conn, 'SELECT status, hwtc_pending_name, hwtc_signed_at FROM rental_agreements WHERE id=%s', (aid,))
+        if not agr:
+            return jsonify({'error': 'Agreement not found'}), 404
+        if agr.get('status') == 'awaiting_hwtc' and not agr.get('hwtc_signed_at') and not d.get('force'):
+            return jsonify({'error': f"{agr.get('hwtc_pending_name') or 'HWTC'} hasn't signed it yet.", 'awaiting_hwtc': True}), 409
+        ok, e, url = _send_agreement_to_partner(conn, aid)
+        if not ok and e and e.startswith('Email failed'):
+            return jsonify({'error': e}), 500
+        return jsonify({'ok': True, 'signing_url': url})
+    finally:
+        conn.close()
+
+
+def _email_hwtc_signer(conn, aid):
+    """Emails the HWTC person who signs first a link to review and sign."""
+    a = fetchone(conn, '''SELECT ra.*, rr.title, rr.partnership_category, rp.name AS partner_name FROM rental_agreements ra
+        JOIN rental_requests rr ON rr.id=ra.request_id LEFT JOIN rental_partners rp ON rp.id=rr.partner_id WHERE ra.id=%s''', (aid,))
+    if not a or not a.get('hwtc_sign_token') or not a.get('hwtc_signer_email'):
+        return False, 'No one to send it to'
+    from html import escape as E
+    url = f'https://rolecall.hwtco.org/rent/hwtc-sign/{a["hwtc_sign_token"]}'
+    first = (a.get('hwtc_pending_name') or '').split(' ')[0] or 'there'
+    doc = _agreement_doc_name(a.get('partnership_category'))
+    then = ("Once you sign, it goes to them automatically for their signature." if a.get('send_after_hwtc')
+            else f"Once you sign, {E(a.get('hwtc_requested_by') or 'whoever set it up')} will send it to them.")
+    body = (f"<p>Hi {E(first)},</p><p>{E(a.get('hwtc_requested_by') or 'Someone at HWTC')} set up the {E(doc.lower())} with "
+            f"<b>{E(a.get('partner_name') or 'a partner')}</b> for <b>{E(a.get('title') or '')}</b> and it needs your signature for HWTC first. {then}</p>"
+            f"<p style=\"margin:22px 0\"><a href=\"{url}\" style=\"background:#145466;color:#fff;padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:700\">Review and sign</a></p>"
+            f"<p style=\"color:#6b7280;font-size:13px\">If something needs changing, let {E(a.get('hwtc_requested_by') or 'them')} know instead of signing.</p>")
+    return send_email([a['hwtc_signer_email']], f"Please sign for HWTC: {a.get('partner_name') or ''} {doc.lower()}".strip(),
+                      build_hwtc_email_html('Your signature is needed', body), source='rental_hwtc_sign_request')
+
+
+@app.route('/api/rental/hwtc-signer-default')
+def rental_hwtc_signer_default():
+    """Who signs for HWTC by default in the Generate Agreement window: the
+    contract signatory from Settings for signing now, and whoever was last
+    asked to sign first."""
+    err = require_permission('rentals', 'view')
+    if err: return err
+    es = get_email_settings() or {}
+    conn = get_db()
+    try:
+        try: last = json.loads(_setting(conn, 'rental_hwtc_signer_last') or '{}')
+        except Exception: last = {}
+    finally:
+        conn.close()
+    return jsonify({'mode': last.get('mode') or 'now', 'signatory_name': es.get('rental_signatory_name') or '',
+                    'signatory_title': es.get('rental_signatory_title') or '', 'ask_name': last.get('name') or '',
+                    'ask_title': last.get('title') or '', 'ask_email': last.get('email') or '',
+                    'auto_send': last.get('auto_send', True)})
+
+
+@app.route('/api/rental/agreements/<aid>/request-hwtc-signature', methods=['POST'])
+def request_hwtc_signature(aid):
+    """Send (or resend) the HWTC sign-first link. With a name and email it
+    (re)assigns who signs."""
+    err = require_permission('rentals', 'edit')
+    if err: return err
+    import secrets as _sec
+    d = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        a = fetchone(conn, 'SELECT * FROM rental_agreements WHERE id=%s', (aid,))
+        if not a:
+            return jsonify({'error': 'Agreement not found'}), 404
+        if a.get('partner_signed_at'):
+            return jsonify({'error': 'The partner already signed this one.'}), 400
+        name = (d.get('name') or a.get('hwtc_pending_name') or '').strip()
+        email = (d.get('email') or a.get('hwtc_signer_email') or '').strip()
+        if not name or '@' not in email:
+            return jsonify({'error': 'Add the name and email of the person signing for HWTC.'}), 400
+        me = fetchone(conn, 'SELECT name, email FROM users WHERE id=%s', (session.get('user_id'),)) or {}
+        execute(conn, '''UPDATE rental_agreements SET status=CASE WHEN status IN ('draft','awaiting_hwtc') THEN 'awaiting_hwtc' ELSE status END,
+            hwtc_sign_token=COALESCE(NULLIF(hwtc_sign_token,''), %s), hwtc_pending_name=%s, hwtc_pending_title=%s, hwtc_signer_email=%s,
+            hwtc_requested_at=NOW(), hwtc_requested_by=COALESCE(NULLIF(hwtc_requested_by,''), %s),
+            hwtc_requested_by_email=COALESCE(NULLIF(hwtc_requested_by_email,''), %s), send_after_hwtc=%s WHERE id=%s''',
+            (_sec.token_urlsafe(32), name, (d.get('title') if d.get('title') is not None else a.get('hwtc_pending_title') or '').strip(), email,
+             me.get('name') or '', me.get('email') or '',
+             (d.get('auto_send') is not False) if 'auto_send' in d else bool(a.get('send_after_hwtc', True)), aid))
+        conn.commit()
+        ok, e = _email_hwtc_signer(conn, aid)
+        if not ok:
             return jsonify({'error': f'Email failed: {e}'}), 500
-    conn.close()
-    return jsonify({'ok': True, 'signing_url': signing_url})
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
+@app.route('/rent/hwtc-sign/<token>', methods=['GET', 'POST'])
+def rental_hwtc_sign_page(token):
+    """The page the HWTC signer (e.g. the asset manager) opens from their
+    email: review the agreement and sign for HWTC. Then it goes to the
+    partner automatically, or back to whoever set it up to send."""
+    from html import escape as E
+    conn = get_db()
+    try:
+        a = fetchone(conn, '''SELECT ra.*, rr.title, rr.partnership_category, rp.name AS partner_name, rp.contact_email AS partner_email
+            FROM rental_agreements ra JOIN rental_requests rr ON rr.id=ra.request_id
+            LEFT JOIN rental_partners rp ON rp.id=rr.partner_id WHERE ra.hwtc_sign_token=%s AND ra.hwtc_sign_token<>''  ''', (token,))
+        if request.method == 'POST':
+            if not a:
+                return jsonify({'error': 'This link is no longer active. A newer version of the agreement may have been made.'}), 404
+            if a.get('hwtc_signed_at'):
+                return jsonify({'error': 'Already signed'}), 400
+            d = request.get_json(silent=True) or {}
+            name = (d.get('name') or '').strip()
+            title = (d.get('title') or '').strip()
+            if len(name) < 3:
+                return jsonify({'error': 'Type your full name to sign.'}), 400
+            req = fetchone(conn, '''SELECT rr.*, rp.name AS partner_name, rp.contact_name, rp.contact_email, rp.contact_phone,
+                rp.organization_type, rs.name AS space_name, rs.amenities FROM rental_requests rr
+                LEFT JOIN rental_partners rp ON rp.id=rr.partner_id LEFT JOIN rental_spaces rs ON rs.id=rr.space_id WHERE rr.id=%s''', (a['request_id'],))
+            when = datetime.now()
+            html = _rebuild_rental_contract_html(conn, a, req, name, title, when)
+            execute(conn, '''UPDATE rental_agreements SET contract_html=%s, hwtc_signed_name=%s, hwtc_signed_title=%s, hwtc_signed_at=%s,
+                status=CASE WHEN status='awaiting_hwtc' THEN 'draft' ELSE status END, updated_at=NOW() WHERE id=%s''', (html, name, title, when, a['id']))
+            conn.commit()
+            sent, why = False, ''
+            if a.get('send_after_hwtc') and a.get('status') == 'awaiting_hwtc':
+                sent, why, _u = _send_agreement_to_partner(conn, a['id'])
+            # let whoever set it up know
+            if a.get('hwtc_requested_by_email'):
+                try:
+                    doc = _agreement_doc_name(a.get('partnership_category')).lower()
+                    if sent:
+                        msg = f"It's been sent to {E(a.get('partner_name') or 'the partner')} ({E(a.get('partner_email') or '')}) to sign."
+                    elif a.get('status') != 'awaiting_hwtc':
+                        msg = "It had already been sent to the partner, so the copy they sign now includes HWTC's signature."
+                    elif a.get('send_after_hwtc'):
+                        msg = f"It couldn't be sent to the partner automatically ({E(why or 'unknown problem')}), so send it from RoleCall."
+                    else:
+                        msg = "It's ready for you to send to the partner from RoleCall."
+                    send_email([a['hwtc_requested_by_email']], f"{name} signed the {a.get('partner_name') or ''} {doc}".replace('  ', ' '),
+                               build_hwtc_email_html('Signed for HWTC', f"<p>{E(name)} signed the {E(doc)} for <b>{E(a.get('title') or '')}</b> on HWTC's behalf.</p><p>{msg}</p>"),
+                               source='rental_hwtc_signed')
+                except Exception as e:
+                    app.logger.warning(f'hwtc signed notice failed: {e}')
+            return jsonify({'ok': True, 'sent': sent, 'partner_name': a.get('partner_name') or ''})
+    finally:
+        conn.close()
+    page = lambda inner: (f'''<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign for HWTC</title><style>body{{font-family:-apple-system,Segoe UI,sans-serif;text-align:center;padding:60px 20px;color:#0d3d4d}}</style></head><body>{inner}</body></html>''')
+    if not a:
+        return page('<h2>This link is no longer active</h2><p>A newer version of the agreement may have been made. Check with whoever sent it to you.</p>'), 404
+    if a.get('hwtc_signed_at'):
+        return page(f'<h2>&#10003; Already signed</h2><p>{E(a.get("hwtc_signed_name") or "")} signed this for HWTC on {E(str(a["hwtc_signed_at"])[:10])}.</p>')
+    auto = bool(a.get('send_after_hwtc'))
+    return f'''<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign for HWTC – {E(a.get("title") or "")}</title>
+<style>
+body{{font-family:Georgia,serif;font-size:14px;color:#1a2332;margin:0;padding:0;background:#f8fafc}}
+.note{{max-width:860px;margin:0 auto;background:#fffbeb;border-bottom:1px solid #fde68a;padding:14px 20px;font-family:-apple-system,Segoe UI,sans-serif;font-size:14px;color:#78350f;box-sizing:border-box}}
+.contract-wrap{{max-width:860px;margin:0 auto;background:#fff;padding:40px;box-shadow:0 2px 20px rgba(0,0,0,0.08);box-sizing:border-box}}
+@media(max-width:600px){{.contract-wrap{{padding:20px 16px}}}}
+.sign-bar{{position:sticky;bottom:0;background:#fff;border-top:2px solid #145466;padding:16px 20px;max-width:860px;margin:0 auto;box-shadow:0 -4px 20px rgba(0,0,0,0.1);box-sizing:border-box}}
+.sign-btn{{background:#145466;color:#fff;border:none;padding:14px 32px;border-radius:10px;font-size:16px;font-weight:700;cursor:pointer;width:100%}}
+.sign-btn:disabled{{background:#9ca3af;cursor:not-allowed}}
+input[type=text]{{width:100%;padding:11px 13px;border:2px solid #d1d5db;border-radius:8px;font-size:16px;font-family:Georgia,serif;box-sizing:border-box}}
+.row{{display:flex;gap:8px}} .row>*{{flex:1}} @media(max-width:600px){{.row{{flex-direction:column}}}}
+</style></head><body>
+<div class="note"><b>You're signing for Horizon West Theater Company.</b> {E(a.get("hwtc_requested_by") or "Someone at HWTC")} asked you to review this before it goes to {E(a.get("partner_name") or "the partner")}.
+{"Once you sign, it's sent to them automatically." if auto else "Once you sign, it goes back to " + E(a.get("hwtc_requested_by") or "them") + " to send."}
+If something needs changing, don't sign; let {E(a.get("hwtc_requested_by") or "them")} know instead.</div>
+<div class="contract-wrap">{a.get("contract_html") or ""}</div>
+<div class="sign-bar" id="bar"><div style="max-width:520px;margin:0 auto">
+<div style="font-size:13px;font-weight:700;color:#0d3d4d;margin-bottom:6px">Type your full name to sign for HWTC</div>
+<div class="row"><input type="text" id="sig-name" value="{E(a.get("hwtc_pending_name") or "")}" placeholder="Your full name" oninput="chk()"/>
+<input type="text" id="sig-title" value="{E(a.get("hwtc_pending_title") or "")}" placeholder="Your title"/></div>
+<div id="sig-error" style="color:#dc2626;font-size:12px;margin-top:4px"></div>
+<button class="sign-btn" id="sign-btn" style="margin-top:10px" onclick="go()">Sign for HWTC{" and send to " + E(a.get("partner_name") or "partner") if auto else ""}</button>
+<div style="font-size:11px;color:#9ca3af;margin-top:8px;text-align:center">This is a legally binding electronic signature on HWTC's behalf.</div>
+</div></div>
+<script>
+function chk(){{ document.getElementById('sign-btn').disabled = document.getElementById('sig-name').value.trim().length < 3 }} chk()
+async function go(){{
+  const b = document.getElementById('sign-btn'); b.disabled = true; b.textContent = 'Signing…'
+  const r = await fetch(location.pathname, {{method:'POST', headers:{{'Content-Type':'application/json'}},
+    body: JSON.stringify({{name: document.getElementById('sig-name').value.trim(), title: document.getElementById('sig-title').value.trim()}})}})
+  const d = await r.json().catch(()=>({{}}))
+  if(!d.ok){{ document.getElementById('sig-error').textContent = d.error || 'Something went wrong.'; b.disabled = false; b.textContent = 'Sign for HWTC'; return }}
+  document.getElementById('bar').innerHTML = '<div style="background:#dcfce7;color:#166534;padding:18px;border-radius:10px;text-align:center;font-size:17px;font-weight:700">&#10003; Signed for HWTC' + (d.sent ? '. It\\'s been sent to ' + (d.partner_name || 'the partner') + ' to sign.' : '. Thank you!') + '</div>'
+  window.scrollTo(0, document.body.scrollHeight)
+}}
+</script></body></html>'''
+
 
 @app.route('/rent/sign/<token>', methods=['GET'])
 def rental_signing_page(token):

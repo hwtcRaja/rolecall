@@ -45577,11 +45577,34 @@ def rental_request_items_bulk(rid, which):
         conn.close()
 
 
+def asset_manager_emails(conn):
+    """Who hears about rental items (Inventory tab → Notify). Falls back to
+    the report recipients if nobody's set."""
+    import re as _re
+    raw = _setting(conn, 'asset_manager_emails', '') or ''
+    lst = [e for e in _re.split(r'[\s,;]+', raw) if '@' in e]
+    return lst or get_recipient_emails(get_email_settings())
+
+
+@app.route('/api/inventory/notify', methods=['GET', 'PUT'])
+def inventory_notify_setting():
+    err = require_permission('rentals', 'view' if request.method == 'GET' else 'edit')
+    if err: return err
+    conn = get_db()
+    try:
+        if request.method == 'PUT':
+            _set_setting(conn, 'asset_manager_emails', ((request.json or {}).get('emails') or '').strip()[:500])
+            conn.commit()
+        return jsonify({'emails': _setting(conn, 'asset_manager_emails', '') or ''})
+    finally:
+        conn.close()
+
+
 def inventory_return_watch():
     """Daily: items out on an Artistic Partnership.
       - The day before they're due back, email the partner a reminder.
-      - Once they're overdue, email the partner and tell HWTC (Slack and the
-        report recipients) the day after, then once a week until returned."""
+      - Once they're overdue, email the partner and the asset manager the
+        day after, then once a week until returned. (Email only, no Slack.)"""
     import datetime as _d
     from html import escape as E
     today = today_eastern()
@@ -45628,20 +45651,15 @@ def inventory_return_watch():
                                source='inventory_overdue_partner')
                 who = (first.get('partner_name') or 'A partner') + (f", {first.get('contact_name')}" if first.get('contact_name') else '') \
                     + (f", {fmt_phone(first['contact_phone'])}," if first.get('contact_phone') else '')
-                names = ', '.join(x['name'] + (f" ×{x['quantity']}" if int(x.get('quantity') or 1) > 1 else '') for x in items)
-                txt = (f":package: *Rental items overdue ({late} day{'s' if late != 1 else ''}):* {who} still has {names} "
-                       f"for {first.get('title') or 'their rental'}, due back {due_txt}. "
-                       + ("We emailed them a reminder. " if to else "There's no email on file for them. ")
-                       + "Check them in from the partnership's Rental items once they're back.")
-                post_to_slack_calls([{'type': 'section', 'text': {'type': 'mrkdwn', 'text': txt}}], text='Rental items overdue')
                 try:
-                    rc = get_recipient_emails(get_email_settings())
+                    rc = asset_manager_emails(conn)
                     if rc:
                         send_email(rc, f"Rental items overdue: {first.get('partner_name') or 'partner'}",
                                    build_hwtc_email_html('Rental items overdue',
                                        f"<p>{E(who)} still has these items for <b>{E(first.get('title') or 'their rental')}</b>, "
                                        f"due back {E(due_txt)} ({late} day{'s' if late != 1 else ''} ago):</p><ul>{lst}</ul>"
-                                       + ("<p>We emailed them a reminder.</p>" if to else "<p>There's no email on file for them.</p>")),
+                                       + ("<p>We emailed them a reminder.</p>" if to else "<p>There's no email on file for them.</p>")
+                                       + "<p>Check the items in from the partnership's Rental items once they're back.</p>"),
                                    source='inventory_overdue_staff')
                 except Exception as e:
                     app.logger.warning(f'overdue items staff email failed: {e}')

@@ -34687,8 +34687,10 @@ function renderRentalsPage(){
          ${r.notes?`<div style="font-size:12px;color:#374151;margin-top:6px;background:#f9fafb;border-radius:8px;padding:8px 12px"><strong style="color:var(--text-muted);font-size:10px;text-transform:uppercase;letter-spacing:0.4px;display:block;margin-bottom:2px">Additional Notes (from form)</strong>${escHtml(r.notes)}</div>`:''}
          ${r.agreement_id?`<div style="margin-top:8px;padding:8px 12px;background:${r.partner_signed_at?'#f0fdf4':'#f5f3ff'};border-radius:8px;border:1px solid ${r.partner_signed_at?'#86efac':'#c4b5fd'}">
           <div style="font-size:12px;font-weight:700;color:${r.partner_signed_at?'#166534':'#6d28d9'}">
-           ${r.partner_signed_at?'Contract Signed':'Contract Generated — Awaiting Signature'}
+           ${r.partner_signed_at?'Contract Signed':r.agreement_status==='awaiting_hwtc'?'Contract Generated — Waiting on HWTC Signature':'Contract Generated — Awaiting Signature'}
           </div>
+          ${r.agreement_status==='awaiting_hwtc'?`<div style="font-size:11px;color:#6d28d9;margin-top:2px">Sent to ${escHtml(r.hwtc_pending_name||'')} (${escHtml(r.hwtc_signer_email||'')}) to sign for HWTC${r.send_after_hwtc?', then it goes to the partner automatically':''}</div>`:''}
+          ${r.hwtc_signed_name&&!r.partner_signed_at&&r.agreement_status!=='awaiting_hwtc'?`<div style="font-size:11px;color:#6d28d9;margin-top:2px">Signed for HWTC by ${escHtml(r.hwtc_signed_name)}</div>`:''}
           ${r.partner_signed_at?`<div style="font-size:11px;color:#166534;margin-top:2px">Signed on ${r.partner_signed_at.slice(0,10)}</div>`:''}
           ${r.agreement_status==='sent'&&!r.partner_signed_at?`<div style="font-size:11px;color:#6d28d9;margin-top:2px">Sent to ${escHtml(r.partner_email||'')} for signature</div>`:''}
          </div>`:''}
@@ -34700,6 +34702,7 @@ function renderRentalsPage(){
           ${levels.length>1&&currentLevel<levels.length-1?`Approve (L${currentLevel+1}: ${escHtml((levels[currentLevel]||{}).label||'')})` : 'Approve Request'}</button>`:''}
          ${r.status==='approved'||r.agreement_id?`<button class="btn btn-primary btn-sm" onclick="openGenerateContractModal('${r.id}')">
           ${r.agreement_id?'Regenerate Contract':'Generate Contract'}</button>`:''}
+         ${r.agreement_status==='awaiting_hwtc'&&!r.partner_signed_at?`<button class="btn btn-secondary btn-sm" onclick="requestHwtcSignature('${r.agreement_id}','${escHtml((r.hwtc_pending_name||'').replace(/'/g,''))}')">Resend to ${escHtml(r.hwtc_pending_name||'HWTC signer')}</button>`:''}
          ${r.agreement_id&&!r.partner_signed_at?`<button class="btn btn-secondary btn-sm" onclick="sendRentalAgreement('${r.agreement_id}','${r.id}')">
           ${r.agreement_status==='sent'?'Resend to Partner':'Send to Partner'}</button>`:''}
          ${r.agreement_id&&!r.partner_signed_at?`<button class="btn btn-secondary btn-sm" onclick="openMarkRentalSignedModal('${r.agreement_id}')" title="Use this if the partner signed a printed or emailed copy instead of the e-sign link"> Mark as Signed</button>`:''}
@@ -35590,7 +35593,11 @@ async function reopenRentalRequest(rid){
 
 async function sendRentalAgreement(aid, rid){
   if(!confirm('Send signing link to partner by email?')) return
-  const res = await api('/api/rental/agreements/'+aid+'/send','POST')
+  let res = await api('/api/rental/agreements/'+aid+'/send','POST')
+  if(res && res.awaiting_hwtc){
+    if(!confirm(res.error+' Send it to the partner without HWTC\'s signature anyway?')) return
+    res = await api('/api/rental/agreements/'+aid+'/send','POST',{force:true})
+  }
   if(res&&res.ok){ toast('Agreement sent!','success'); loadRentalsPage() }
   else toast((res&&res.error)||'Error','error')
 }
@@ -35715,6 +35722,77 @@ function copyRentalPaymentPlanLink(agreementId){
   }
 }
 
+
+// ── Who signs for HWTC (Generate Agreement) ──
+// Sign now as the contract signatory, or send it to someone at HWTC
+// (e.g. the asset manager) to sign first, then on to the partner.
+function genSignerBlockHtml(){
+  const inp = 'width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box'
+  const opt = 'display:flex;align-items:flex-start;gap:8px;font-size:13px;cursor:pointer;padding:9px 11px;border:1.5px solid var(--border-md);border-radius:10px;flex:1;min-width:200px'
+  return `<div style="margin-bottom:20px">
+    <div style="font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:0.5px;color:var(--teal-dark);margin-bottom:8px">Signing for HWTC</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+     <label style="${opt}"><input type="radio" name="gen-sign-mode" value="now" checked onchange="genSignModeChanged()" style="margin-top:2px"/><span><strong>Sign it now</strong><br><span style="font-size:11.5px;color:var(--text-muted)">Our signature goes on as it's generated</span></span></label>
+     <label style="${opt}"><input type="radio" name="gen-sign-mode" value="request" onchange="genSignModeChanged()" style="margin-top:2px"/><span><strong>Send to someone at HWTC first</strong><br><span style="font-size:11.5px;color:var(--text-muted)">They review and sign, then it goes to the partner</span></span></label>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px">
+     <input type="text" id="gen-hwtc-signer-name" placeholder="Name" style="${inp}"/>
+     <input type="text" id="gen-hwtc-signer-title" placeholder="Title (e.g. Asset Manager)" style="${inp}"/>
+     <input type="email" id="gen-hwtc-signer-email" placeholder="Their email" style="${inp};display:none"/>
+    </div>
+    <label id="gen-sign-auto-wrap" style="display:none;align-items:center;gap:6px;font-size:12.5px;margin-top:8px;cursor:pointer"><input type="checkbox" id="gen-sign-auto" checked/> Send it to the partner automatically once they sign</label>
+    <div id="gen-sign-hint" style="font-size:11.5px;color:var(--text-muted);margin-top:6px">Defaults to the contract signatory in Settings.</div>
+   </div>`
+}
+var _genSignerDefault = null
+async function initGenSigner(){
+  const d = await api('/api/rental/hwtc-signer-default')
+  _genSignerDefault = (d && !d.error) ? d : {mode:'now'}
+  const r = document.querySelector('input[name="gen-sign-mode"][value="'+(_genSignerDefault.mode==='request'?'request':'now')+'"]')
+  if(r) r.checked = true
+  const auto = document.getElementById('gen-sign-auto'); if(auto) auto.checked = _genSignerDefault.auto_send !== false
+  genSignModeChanged()
+}
+function genSignModeChanged(){
+  const mode = (document.querySelector('input[name="gen-sign-mode"]:checked')||{}).value || 'now'
+  const d = _genSignerDefault || {}
+  const n = document.getElementById('gen-hwtc-signer-name'), t = document.getElementById('gen-hwtc-signer-title'), e = document.getElementById('gen-hwtc-signer-email')
+  if(!n) return
+  const ask = mode === 'request'
+  n.value = ask ? (d.ask_name||'') : (d.signatory_name||'')
+  t.value = ask ? (d.ask_title||'') : (d.signatory_title||'')
+  e.value = d.ask_email || ''
+  e.style.display = ask ? '' : 'none'
+  document.getElementById('gen-sign-auto-wrap').style.display = ask ? 'flex' : 'none'
+  document.getElementById('gen-sign-hint').textContent = ask
+    ? "We'll email them a link to review and sign. You'll get an email when they do."
+    : 'Defaults to the contract signatory in Settings.'
+  document.querySelectorAll('.gen-generate-btn').forEach(function(b){ b.textContent = ask ? 'Generate & Send for Signature' : 'Generate Agreement' })
+}
+function genSignerPayload(){
+  const mode = (document.querySelector('input[name="gen-sign-mode"]:checked')||{}).value || 'now'
+  return {hwtc_sign_mode: mode,
+    hwtc_signatory_name: ((document.getElementById('gen-hwtc-signer-name')||{}).value||'').trim(),
+    hwtc_signatory_title: ((document.getElementById('gen-hwtc-signer-title')||{}).value||'').trim(),
+    hwtc_signer_email: mode==='request' ? ((document.getElementById('gen-hwtc-signer-email')||{}).value||'').trim() : '',
+    send_after_hwtc: mode==='request' ? !!(document.getElementById('gen-sign-auto')||{}).checked : undefined}
+}
+function genSignerCheck(){
+  const p = genSignerPayload()
+  if(p.hwtc_sign_mode==='request' && (!p.hwtc_signatory_name || p.hwtc_signer_email.indexOf('@')<1)){
+    toast('Add the name and email of who should sign for HWTC','error'); return null }
+  return p
+}
+function genDoneToast(res){
+  if(res.awaiting_hwtc) toast(res.emailed ? 'Agreement generated and sent to be signed for HWTC' : 'Agreement generated, but the email to the HWTC signer failed: '+(res.email_error||''), res.emailed?'success':'error')
+  else toast('Agreement generated!','success')
+}
+async function requestHwtcSignature(aid, name){
+  if(!confirm('Email '+(name||'the HWTC signer')+' the signing link again?')) return
+  const r = await api('/api/rental/agreements/'+aid+'/request-hwtc-signature','POST',{})
+  if(r && r.ok) toast('Sent','success'); else toast((r&&r.error)||'Error','error')
+}
+
 // ── Rental agreement for lending costumes, props and equipment ──
 // Different from the studio agreements: no space, times, billing plans or
 // studio equipment — just the items, pickup/return, the fee and a deposit.
@@ -35766,25 +35844,16 @@ async function openGenerateItemRentalModal(rid){
     </div>
    </div>
 
-   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-bottom:18px">
-    <div>
-     <div style="${lbl}">HWTC contact</div>
-     <div style="display:flex;flex-direction:column;gap:6px">
-      <input type="text" id="gen-poc-name" placeholder="Name" style="${inp}"/>
-      <input type="email" id="gen-poc-email" placeholder="Email" style="${inp}"/>
-      <input type="tel" id="gen-poc-phone" placeholder="Phone" style="${inp}"/>
-     </div>
-     <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">Who they reach out to about pickup and return.</div>
-    </div>
-    <div>
-     <div style="${lbl}">Signing for HWTC</div>
-     <div style="display:flex;flex-direction:column;gap:6px">
-      <input type="text" id="gen-hwtc-signer-name" placeholder="Name" style="${inp}"/>
-      <input type="text" id="gen-hwtc-signer-title" placeholder="Title" style="${inp}"/>
-     </div>
-     <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">Defaults to the contract signatory in Settings.</div>
+   <div style="margin-bottom:18px">
+    <div style="${lbl}">HWTC contact <span style="font-weight:400;text-transform:none;color:var(--text-muted)">— who they reach out to about pickup and return</span></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px">
+     <input type="text" id="gen-poc-name" placeholder="Name" style="${inp}"/>
+     <input type="email" id="gen-poc-email" placeholder="Email" style="${inp}"/>
+     <input type="tel" id="gen-poc-phone" placeholder="Phone" style="${inp}"/>
     </div>
    </div>
+
+   ${genSignerBlockHtml()}
 
    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
     <div style="${lbl};margin-bottom:0">Rental terms</div>
@@ -35807,18 +35876,13 @@ async function openGenerateItemRentalModal(rid){
 
    <div style="display:flex;gap:8px;justify-content:flex-end">
     <button class="btn btn-secondary" onclick="document.getElementById('generate-contract-modal').remove()">Cancel</button>
-    <button class="btn btn-primary" onclick="generateItemRentalContract('${rid}')">Generate Agreement</button>
+    <button class="btn btn-primary gen-generate-btn" onclick="generateItemRentalContract('${rid}')">Generate Agreement</button>
    </div>
   </div>`
   overlay.addEventListener('click',function(e){ if(e.target===overlay) overlay.remove() })
   document.body.appendChild(overlay)
   refreshItemRentalTerms(rid)
-  api('/api/email-settings').then(function(s){
-    if(!s || s.error) return
-    const nameEl = document.getElementById('gen-hwtc-signer-name'), titleEl = document.getElementById('gen-hwtc-signer-title')
-    if(nameEl && !nameEl.value) nameEl.value = s.rental_signatory_name || ''
-    if(titleEl && !titleEl.value) titleEl.value = s.rental_signatory_title || ''
-  })
+  initGenSigner()
 }
 var _girTimer = null
 function refreshItemRentalTerms(rid){
@@ -35833,6 +35897,7 @@ function refreshItemRentalTerms(rid){
 }
 async function generateItemRentalContract(rid){
   const req = _rentalData.requests.find(r=>r.id===rid) || {}
+  const signer = genSignerCheck(); if(!signer) return
   const feeC = Math.round((parseFloat((document.getElementById('gir-fee')||{}).value)||0)*100)
   if(!feeC && !confirm('No rental fee is set, so the agreement will show $0. Generate it anyway?')) return
   const pr = await api('/api/rental/requests/'+rid+'/pricing','POST',{rate_type:'flat', rate_amount: feeC, total_amount: feeC})
@@ -35847,12 +35912,10 @@ async function generateItemRentalContract(rid){
     poc_email: (document.getElementById('gen-poc-email')||{}).value||'',
     poc_phone: (document.getElementById('gen-poc-phone')||{}).value||'',
     deposit: dep>0 ? '$'+dep.toFixed(2) : null, billing_frequency: 'full', billing_months: null,
-    installments_plan: null, equipment_selections: [],
-    hwtc_signatory_name: (document.getElementById('gen-hwtc-signer-name')||{}).value||'',
-    hwtc_signatory_title: (document.getElementById('gen-hwtc-signer-title')||{}).value||''
+    installments_plan: null, equipment_selections: [], ...signer
   })
   if(res && res.ok){
-    toast('Agreement generated!','success')
+    genDoneToast(res)
     document.getElementById('generate-contract-modal')?.remove()
     loadRentalsPage()
   } else toast((res&&res.error)||'Error','error')
@@ -35912,14 +35975,7 @@ async function openGenerateContractModal(rid){
     </div>
    </div>
 
-   <div style="margin-bottom:20px">
-    <div style="font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:0.5px;color:var(--teal-dark);margin-bottom:8px">Signing on HWTC's Behalf</div>
-    <div style="font-size:11px;color:var(--text-muted);margin-bottom:8px">Defaults to whoever's set up as the org's contract signatory in Settings — change it here to sign as someone else for this one contract instead.</div>
-    <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px">
-     <input type="text" id="gen-hwtc-signer-name" placeholder="Name" style="width:100%;padding:7px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box"/>
-     <input type="text" id="gen-hwtc-signer-title" placeholder="Title" style="width:100%;padding:7px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box"/>
-    </div>
-   </div>
+   ${genSignerBlockHtml()}
 
    ${!isTicketed ? `
    <div style="margin-bottom:20px">
@@ -35975,7 +36031,7 @@ async function openGenerateContractModal(rid){
 
    <div style="display:flex;gap:8px;justify-content:flex-end">
     <button class="btn btn-secondary" onclick="this.closest('[style*=fixed]').remove()">Cancel</button>
-    <button class="btn btn-primary" onclick="generateContract('${rid}')">Generate Agreement</button>
+    <button class="btn btn-primary gen-generate-btn" onclick="generateContract('${rid}')">Generate Agreement</button>
    </div>
   </div>`
   overlay.addEventListener('click',function(e){ if(e.target===overlay) overlay.remove() })
@@ -35983,13 +36039,7 @@ async function openGenerateContractModal(rid){
   if(document.getElementById('gen-rate-type')) loadGenPricing(rid)
   await initContractEquipmentChecklist(rid)
   refreshRentalContractTerms(rid)
-  api('/api/email-settings').then(function(s){
-    if(!s || s.error) return
-    const nameEl = document.getElementById('gen-hwtc-signer-name')
-    const titleEl = document.getElementById('gen-hwtc-signer-title')
-    if(nameEl && !nameEl.value) nameEl.value = s.rental_signatory_name || ''
-    if(titleEl && !titleEl.value) titleEl.value = s.rental_signatory_title || ''
-  })
+  initGenSigner()
 }
 
 // ── Price, inside the Generate Agreement window ──
@@ -36133,6 +36183,7 @@ async function generateContract(rid){
   const req = _rentalData.requests.find(r=>r.id===rid) || {}
   const category = req.partnership_category || 'open_partnership'
   const isTicketed = category === 'ticketed_enrollment'
+  const signer = genSignerCheck(); if(!signer) return
   // Save the price first, so the agreement and invoices use it
   if(document.getElementById('gen-rate-type')){
     const totalC = Math.round((parseFloat((document.getElementById('gen-total')||{}).value)||0)*100)
@@ -36176,12 +36227,10 @@ async function generateContract(rid){
   const res = await api('/api/rental/requests/'+rid+'/generate-contract','POST',{
     custom_terms: customTerms, additional_terms: additionalTerms, poc_name: pocName, poc_email: pocEmail, poc_phone: pocPhone,
     deposit: depositStr, billing_frequency: billingFrequency, billing_months: billingMonths,
-    revenue_split_notes: revenueSplitNotes, installments_plan: installmentsPlan, equipment_selections: equipmentSelections,
-    hwtc_signatory_name: (document.getElementById('gen-hwtc-signer-name')||{}).value||'',
-    hwtc_signatory_title: (document.getElementById('gen-hwtc-signer-title')||{}).value||''
+    revenue_split_notes: revenueSplitNotes, installments_plan: installmentsPlan, equipment_selections: equipmentSelections, ...signer
   })
   if(res&&res.ok){
-    toast('Agreement generated!','success')
+    genDoneToast(res)
     document.querySelector('[style*="position:fixed"][style*="z-index:10000"]')?.remove()
     loadRentalsPage()
   } else toast((res&&res.error)||'Error','error')

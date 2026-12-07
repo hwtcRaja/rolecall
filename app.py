@@ -46820,6 +46820,12 @@ def _build_rental_contract_html(conn, req, custom_terms='', poc_name='', poc_ema
         hwtc_sig_line_html = '<div style="margin-top:24px;border-bottom:1px solid #9ca3af;min-height:32px"></div>'
         hwtc_sig_caption_html = '<div style="font-size:12px;color:#6b7280;margin-top:4px">Signature &amp; Date</div>'
 
+    default_details_rows = f'''<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc;width:35%">Project / Event</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("title","")}</td></tr>
+<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Space</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("space_name","")}</td></tr>
+<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Date(s)</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{date_range}</td></tr>
+<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Time</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{time_range}</td></tr>
+<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Purpose / Nature of Activities</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("purpose","")}</td></tr>
+{fee_rows}'''
     return f'''<!DOCTYPE html><html><head><meta charset="utf-8">
 <style>body{{font-family:Georgia,serif;font-size:14px;line-height:1.6;color:#1a2332;max-width:800px;margin:0 auto;padding:40px}}
 h2{{font-size:20px;border-bottom:2px solid #145466;padding-bottom:8px}}
@@ -46840,12 +46846,7 @@ h3{{font-size:15px;color:#145466}}p{{margin:0 0 12px}}em{{color:#145466}}</style
 <h3 style="color:#0d3d4d;margin-top:20px">{details_heading}</h3>
 <table style="width:100%;border-collapse:collapse;font-size:14px;margin-bottom:16px">
 {category_row}
-{details_rows if details_rows is not None else f'''<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc;width:35%">Project / Event</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("title","")}</td></tr>
-<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Space</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("space_name","")}</td></tr>
-<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Date(s)</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{date_range}</td></tr>
-<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Time</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{time_range}</td></tr>
-<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Purpose / Nature of Activities</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("purpose","")}</td></tr>
-{fee_rows}'''}
+{details_rows if details_rows is not None else default_details_rows}
 </table>
 {poc_block}
 {terms_html}

@@ -46460,6 +46460,10 @@ def _render_rental_contract_terms(conn, category, billing_frequency, context):
           AND (category = '' OR category = %s OR (category = 'fee_based' AND %s != 'ticketed_enrollment'))
           AND (billing_frequency = '' OR billing_frequency = %s)
         ORDER BY sort_order, clause_number''', (category, category, billing_frequency)) or []
+    if category == 'item_rental' and context.get('deposit') in ('', 'as agreed', None):
+        # no security deposit on this rental, so leave that clause out
+        rows = [r for r in rows if '{deposit}' not in (r.get('body_template') or '')]
+        rows = [dict(r, clause_number=f'2.{i + 1}') for i, r in enumerate(rows)]
     parts = []
     for row in rows:
         title = _render_clause_template(row.get('title') or '', context)
@@ -46660,7 +46664,7 @@ def _build_rental_contract_html(conn, req, custom_terms='', poc_name='', poc_ema
     }
     category_label = category_labels.get(category, category_labels['open_partnership'])
     doc_title = doc_titles.get(category, doc_titles['open_partnership'])
-    category_row = f'<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Partnership Category</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{category_label}</td></tr>'
+    category_row = f'<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">{"Agreement Type" if category == "item_rental" else "Partnership Category"}</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{category_label}</td></tr>'
 
     # ── Fee / revenue rows for the details table ──
     if category == 'ticketed_enrollment':
@@ -46678,10 +46682,43 @@ def _build_rental_contract_html(conn, req, custom_terms='', poc_name='', poc_ema
 {deposit_row}
 <tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Billing Credit</td><td style="padding:6px 10px;border:1px solid #e5e7eb"><em>{credit_text}</em></td></tr>'''
 
+    _td = 'padding:6px 10px;border:1px solid #e5e7eb'
+    _th = _td + ';font-weight:700;background:#f8fafc'
+    details_heading = '1. COLLABORATION DETAILS'
+    details_rows = None
+    if category == 'item_rental':
+        # Lending costumes and props: no space, times or hourly rates — just
+        # what's going out, when it comes back, what it costs and the deposit
+        details_heading = '1. RENTAL DETAILS'
+        try:
+            _ri = _request_items(conn, req['id'])
+        except Exception:
+            _ri = []
+        _n = sum(int(x.get('quantity') or 1) for x in _ri)
+        _repl = sum(int(x.get('replacement_value_cents') or 0) * int(x.get('quantity') or 1) for x in _ri)
+        if not total_cents and _ri:
+            total_cents = sum(x['line_cents'] for x in _ri)
+            total_str = f'${total_cents/100:.2f}' if total_cents else 'To be invoiced'
+        if req.get('pricing_mode') == 'donation':
+            total_str = 'No rental fee (donation)'
+        _pick = _format_date_human(req.get('start_date') or '')
+        _ret = _format_date_human(req.get('end_date') or req.get('start_date') or '')
+        details_rows = (
+            f'<tr><td style="{_th};width:35%">Rental</td><td style="{_td}">{_h(req.get("title") or "")}</td></tr>'
+            f'<tr><td style="{_th}">Items</td><td style="{_td}">{_n} item{"s" if _n != 1 else ""} &mdash; listed in Exhibit B</td></tr>'
+            f'<tr><td style="{_th}">Pickup</td><td style="{_td}">{_pick}</td></tr>'
+            f'<tr><td style="{_th}">Return By</td><td style="{_td}"><strong>{_ret}</strong></td></tr>'
+            + (f'<tr><td style="{_th}">Used For</td><td style="{_td}">{_h(req.get("purpose") or "")}</td></tr>' if (req.get('purpose') or '').strip() else '')
+            + f'<tr><td style="{_th}">Rental Fee</td><td style="{_td}"><strong>{total_str}</strong>'
+            + (' &mdash; paid in full before pickup' if total_cents and req.get('pricing_mode') != 'donation' else '') + '</td></tr>'
+            + (f'<tr><td style="{_th}">Security Deposit</td><td style="{_td}"><strong>{deposit}</strong> &mdash; refundable, returned once everything is checked back in</td></tr>' if deposit else '')
+            + (f'<tr><td style="{_th}">Replacement Value</td><td style="{_td}">${_repl/100:,.2f} total (charged only for items lost or damaged)</td></tr>' if _repl else '')
+        )
+
     poc_block = ''
     if poc_name or poc_email or poc_phone:
         poc_block = f'''<h3 style="color:#0d3d4d;margin-top:20px">HWTC POINT OF CONTACT</h3>
-<p>For any questions or concerns before, during, or after the collaboration, please contact:</p>
+<p>For any questions or concerns before, during, or after the {'rental' if category == 'item_rental' else 'collaboration'}, please contact:</p>
 <p><strong>{poc_name}</strong>{(' &bull; ' + poc_email) if poc_email else ''}{(' &bull; ' + poc_phone) if poc_phone else ''}</p>'''
 
     if custom_terms.strip():
@@ -46726,6 +46763,15 @@ def _build_rental_contract_html(conn, req, custom_terms='', poc_name='', poc_ema
                 for x in _its)
             _tot = sum(x['line_cents'] for x in _its)
             _rep = sum(int(x.get('replacement_value_cents') or 0) * int(x.get('quantity') or 1) for x in _its)
+            if total_cents and total_cents != _tot:
+                # one price for the whole rental, so the items don't carry their own
+                _rows = ''.join(
+                    f'<tr><td style="padding:6px 10px;border:1px solid #e5e7eb">{_h(x["name"])}' + (f' <span style="color:#6b7280">({_h(x["sizes"])})</span>' if x.get('sizes') else '') + '</td>'
+                    f'<td style="padding:6px 10px;border:1px solid #e5e7eb;text-align:center">{int(x.get("quantity") or 1)}</td>'
+                    f'<td style="padding:6px 10px;border:1px solid #e5e7eb;text-align:right;color:#6b7280">Included</td>'
+                    f'<td style="padding:6px 10px;border:1px solid #e5e7eb;text-align:right">${int(x.get("replacement_value_cents") or 0)*int(x.get("quantity") or 1)/100:,.2f}</td></tr>'
+                    for x in _its)
+                _tot = total_cents
             exhibit_b_html = f'''<div style="page-break-before:always"></div>
 <h2 style="color:#0d3d4d;margin-top:24px;text-align:center">EXHIBIT B: RENTAL ITEMS</h2>
 <p>Pickup: <strong>{_format_date_human(req.get('start_date') or '')}</strong> &middot; Return by: <strong>{_format_date_human(req.get('end_date') or req.get('start_date') or '')}</strong></p>
@@ -46786,25 +46832,25 @@ h3{{font-size:15px;color:#145466}}p{{margin:0 0 12px}}em{{color:#145466}}</style
 <div style="font-size:12px;color:#6b7280">hwtco.org</div>
 </div>
 <h2 style="color:#0d3d4d;margin-top:24px;text-align:center">{doc_title}</h2>
-<p>This {doc_title.title()} (&ldquo;Agreement&rdquo;) is entered into as of <strong>{today}</strong> by and between:</p>
+<p>This {doc_title.title().replace('&Amp;', '&amp;')} (&ldquo;Agreement&rdquo;) is entered into as of <strong>{today}</strong> by and between:</p>
 <p><strong>Horizon West Theater Company</strong> (&ldquo;HWTC&rdquo;), a nonprofit performing arts organization located at 1220 Winter Garden Vineland Rd, Suite 108, Winter Garden, FL 34787</p>
 <p>and</p>
 <p><strong>{partner_name}</strong> (&ldquo;Partner Organization&rdquo;), represented by <strong>{contact_name}</strong>.</p>
 <p>Together referred to as the &ldquo;Parties.&rdquo;</p>
-<h3 style="color:#0d3d4d;margin-top:20px">1. COLLABORATION DETAILS</h3>
+<h3 style="color:#0d3d4d;margin-top:20px">{details_heading}</h3>
 <table style="width:100%;border-collapse:collapse;font-size:14px;margin-bottom:16px">
 {category_row}
-<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc;width:35%">Project / Event</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("title","")}</td></tr>
+{details_rows if details_rows is not None else f'''<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc;width:35%">Project / Event</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("title","")}</td></tr>
 <tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Space</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("space_name","")}</td></tr>
 <tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Date(s)</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{date_range}</td></tr>
 <tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Time</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{time_range}</td></tr>
 <tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Purpose / Nature of Activities</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("purpose","")}</td></tr>
-{fee_rows}
+{fee_rows}'''}
 </table>
 {poc_block}
 {terms_html}
 <h3 style="color:#0d3d4d;margin-top:20px">3. SIGNATURES</h3>
-<p>By signing below, both parties agree to the terms and conditions of this {doc_title.title()}, and affirm that all activities conducted hereunder are in connection with nonprofit community theater operations.</p>
+<p>By signing below, both parties agree to the terms and conditions of this {doc_title.title().replace('&Amp;', '&amp;')}, and affirm that all activities conducted hereunder are in connection with nonprofit community theater operations.</p>
 <table style="width:100%;border-collapse:collapse;margin-top:24px"><tr>
 <td style="width:50%;vertical-align:top;padding-right:14px;border-top:2px solid #0d3d4d;padding-top:8px">
 <div style="font-weight:700;font-size:14px">Horizon West Theater Company</div>

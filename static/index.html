@@ -35715,10 +35715,154 @@ function copyRentalPaymentPlanLink(agreementId){
   }
 }
 
+// ── Rental agreement for lending costumes, props and equipment ──
+// Different from the studio agreements: no space, times, billing plans or
+// studio equipment — just the items, pickup/return, the fee and a deposit.
+async function openGenerateItemRentalModal(rid){
+  const req = _rentalData.requests.find(r=>r.id===rid)
+  if(!req) return
+  const d = await api('/api/rental/requests/'+rid+'/items')
+  if(!d || d.error){ toast((d&&d.error)||'Could not load the items','error'); return }
+  const fee = d.agreed_total_cents || d.quote_cents || 0
+  const lbl = 'font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:0.5px;color:var(--teal-dark);margin-bottom:8px'
+  const inp = 'width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box'
+  const fmtD = function(x){ try { return formatDate(x) } catch(e){ return x||'' } }
+  const nItems = d.items.reduce(function(a,x){ return a + (x.quantity||1) }, 0)
+  const itemList = d.items.length
+    ? '<div style="display:flex;flex-direction:column;gap:4px;max-height:180px;overflow-y:auto">' + d.items.map(function(x){
+        return '<div style="display:flex;justify-content:space-between;gap:10px;font-size:13px;padding:4px 0;border-bottom:1px solid var(--border)"><span>'
+          + escHtml(x.name) + (x.quantity>1?' <span style="color:var(--text-muted)">× '+x.quantity+'</span>':'') + (x.sizes?' <span style="color:var(--text-muted);font-size:12px">('+escHtml(x.sizes)+')</span>':'')
+          + '</span><span style="color:var(--text-muted);font-size:12px;white-space:nowrap">'+(x.replacement_value_cents?'replaces at '+_money((x.replacement_value_cents||0)*(x.quantity||1)):'')+'</span></div>'
+      }).join('') + '</div>'
+    : '<div style="font-size:13px;color:#b45309;font-weight:600">No items on this rental yet. Add them first so they show up in the agreement.</div>'
+  const overlay = document.createElement('div')
+  overlay.id = 'generate-contract-modal'
+  overlay.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:10000;display:flex;align-items:center;justify-content:center;padding:20px'
+  overlay.innerHTML=`<div style="background:var(--surface);border-radius:14px;width:100%;max-width:640px;padding:24px;max-height:94vh;overflow-y:auto;box-sizing:border-box">
+   <div style="font-size:16px;font-weight:800;color:var(--teal-dark);margin-bottom:4px">Generate Rental Agreement</div>
+   <div style="font-size:13px;color:var(--text-muted);margin-bottom:18px">Costumes, props &amp; equipment for <strong>${escHtml(req.partner_name||'')}</strong> &mdash; <strong>${escHtml(req.title||'')}</strong></div>
+
+   <div style="background:var(--bg);border:1.5px solid var(--border-md);border-radius:12px;padding:14px 16px;margin-bottom:18px">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap">
+     <div style="${lbl}">What they're renting <span style="font-weight:400;text-transform:none;color:var(--text-muted)">— ${nItems} item${nItems===1?'':'s'}</span></div>
+     <a href="#" onclick="document.getElementById('generate-contract-modal').remove();openRentalItemsModal('${rid}');return false" style="font-size:12px">Edit items</a>
+    </div>
+    ${itemList}
+    <div style="font-size:13px;margin-top:10px">Pickup <strong>${escHtml(fmtD(d.pickup))}</strong> &rarr; return by <strong>${escHtml(fmtD(d['return']))}</strong></div>
+   </div>
+
+   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-bottom:18px">
+    <div>
+     <div style="${lbl}">Rental fee</div>
+     <div style="display:flex;align-items:center;gap:6px"><span style="font-size:16px;font-weight:700;color:var(--text-muted)">$</span>
+      <input type="number" id="gir-fee" min="0" step="0.01" value="${fee?(fee/100).toFixed(2):''}" placeholder="0.00" style="${inp};font-size:15px;font-weight:700"/></div>
+     <div style="font-size:11.5px;color:var(--text-muted);line-height:1.4;margin-top:4px">The price for the whole rental. Paid in full before pickup — you'll send the invoice once they sign.${d.quote_cents && d.agreed_total_cents && d.quote_cents!==d.agreed_total_cents ? ' (The items’ own prices add up to '+_money(d.quote_cents)+'.)' : ''}</div>
+    </div>
+    <div>
+     <div style="${lbl}">Security deposit <span style="font-weight:400;text-transform:none;color:var(--text-muted)">— optional</span></div>
+     <div style="display:flex;align-items:center;gap:6px"><span style="font-size:16px;font-weight:700;color:var(--text-muted)">$</span>
+      <input type="number" id="gen-deposit" min="0" step="0.01" placeholder="None" oninput="refreshItemRentalTerms('${rid}')" style="${inp}"/></div>
+     <div style="font-size:11.5px;color:var(--text-muted);line-height:1.4;margin-top:4px">Refundable. Returned once everything is checked back in, less any loss or damage.${d.replacement_total_cents?' Replacement value of everything: <strong>'+_money(d.replacement_total_cents)+'</strong>.':''} Leave blank for no deposit.</div>
+    </div>
+   </div>
+
+   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-bottom:18px">
+    <div>
+     <div style="${lbl}">HWTC contact</div>
+     <div style="display:flex;flex-direction:column;gap:6px">
+      <input type="text" id="gen-poc-name" placeholder="Name" style="${inp}"/>
+      <input type="email" id="gen-poc-email" placeholder="Email" style="${inp}"/>
+      <input type="tel" id="gen-poc-phone" placeholder="Phone" style="${inp}"/>
+     </div>
+     <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">Who they reach out to about pickup and return.</div>
+    </div>
+    <div>
+     <div style="${lbl}">Signing for HWTC</div>
+     <div style="display:flex;flex-direction:column;gap:6px">
+      <input type="text" id="gen-hwtc-signer-name" placeholder="Name" style="${inp}"/>
+      <input type="text" id="gen-hwtc-signer-title" placeholder="Title" style="${inp}"/>
+     </div>
+     <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">Defaults to the contract signatory in Settings.</div>
+    </div>
+   </div>
+
+   <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+    <div style="${lbl};margin-bottom:0">Rental terms</div>
+    <span style="font-size:11px;color:var(--text-muted)">Edit these in Settings &gt; Contract Clauses</span>
+   </div>
+   <div id="gen-terms-preview" style="background:var(--bg);border:1.5px solid var(--border-md);border-radius:10px;padding:14px 16px;margin-bottom:12px;font-size:12.5px;line-height:1.6;max-height:240px;overflow-y:auto">Loading…</div>
+   <div style="margin-bottom:12px">
+    <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;color:var(--text-muted)">
+     <input type="checkbox" id="gen-override-toggle" onchange="document.getElementById('gen-override-wrap').style.display=this.checked?'':'none'"/>
+     Use different terms for this rental only
+    </label>
+    <div id="gen-override-wrap" style="display:none;margin-top:6px">
+     <textarea id="gen-override-terms" rows="8" placeholder="The full terms for this one agreement — replaces everything above." style="${inp};font-size:12px"></textarea>
+    </div>
+   </div>
+   <div style="margin-bottom:16px">
+    <div style="font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-muted);margin-bottom:4px">Anything else (optional)</div>
+    <textarea id="gen-extra-terms" rows="2" placeholder="e.g. Please return costumes on their hangers in the garment bags provided." style="${inp};font-size:12.5px"></textarea>
+   </div>
+
+   <div style="display:flex;gap:8px;justify-content:flex-end">
+    <button class="btn btn-secondary" onclick="document.getElementById('generate-contract-modal').remove()">Cancel</button>
+    <button class="btn btn-primary" onclick="generateItemRentalContract('${rid}')">Generate Agreement</button>
+   </div>
+  </div>`
+  overlay.addEventListener('click',function(e){ if(e.target===overlay) overlay.remove() })
+  document.body.appendChild(overlay)
+  refreshItemRentalTerms(rid)
+  api('/api/email-settings').then(function(s){
+    if(!s || s.error) return
+    const nameEl = document.getElementById('gen-hwtc-signer-name'), titleEl = document.getElementById('gen-hwtc-signer-title')
+    if(nameEl && !nameEl.value) nameEl.value = s.rental_signatory_name || ''
+    if(titleEl && !titleEl.value) titleEl.value = s.rental_signatory_title || ''
+  })
+}
+var _girTimer = null
+function refreshItemRentalTerms(rid){
+  clearTimeout(_girTimer)
+  _girTimer = setTimeout(async function(){
+    const dep = parseFloat((document.getElementById('gen-deposit')||{}).value)||0
+    const params = new URLSearchParams({category:'item_rental', billing_frequency:'full', deposit: dep>0 ? '$'+dep.toFixed(2) : ''})
+    const res = await api('/api/rental/requests/'+rid+'/default-terms?'+params.toString())
+    const el = document.getElementById('gen-terms-preview'); if(!el) return
+    el.innerHTML = (res && res.terms_html) ? res.terms_html : '<span style="color:var(--red-600)">Could not load the terms.</span>'
+  }, 250)
+}
+async function generateItemRentalContract(rid){
+  const req = _rentalData.requests.find(r=>r.id===rid) || {}
+  const feeC = Math.round((parseFloat((document.getElementById('gir-fee')||{}).value)||0)*100)
+  if(!feeC && !confirm('No rental fee is set, so the agreement will show $0. Generate it anyway?')) return
+  const pr = await api('/api/rental/requests/'+rid+'/pricing','POST',{rate_type:'flat', rate_amount: feeC, total_amount: feeC})
+  if(pr && pr.error){ toast(pr.error,'error'); return }
+  req.total_amount = feeC
+  const dep = parseFloat((document.getElementById('gen-deposit')||{}).value)||0
+  const overrideOn = (document.getElementById('gen-override-toggle')||{}).checked
+  const res = await api('/api/rental/requests/'+rid+'/generate-contract','POST',{
+    custom_terms: overrideOn ? ((document.getElementById('gen-override-terms')||{}).value||'').trim() : '',
+    additional_terms: ((document.getElementById('gen-extra-terms')||{}).value||'').trim(),
+    poc_name: (document.getElementById('gen-poc-name')||{}).value||'',
+    poc_email: (document.getElementById('gen-poc-email')||{}).value||'',
+    poc_phone: (document.getElementById('gen-poc-phone')||{}).value||'',
+    deposit: dep>0 ? '$'+dep.toFixed(2) : null, billing_frequency: 'full', billing_months: null,
+    installments_plan: null, equipment_selections: [],
+    hwtc_signatory_name: (document.getElementById('gen-hwtc-signer-name')||{}).value||'',
+    hwtc_signatory_title: (document.getElementById('gen-hwtc-signer-title')||{}).value||''
+  })
+  if(res && res.ok){
+    toast('Agreement generated!','success')
+    document.getElementById('generate-contract-modal')?.remove()
+    loadRentalsPage()
+  } else toast((res&&res.error)||'Error','error')
+}
+
 async function openGenerateContractModal(rid){
   const req = _rentalData.requests.find(r=>r.id===rid)
   if(!req) return
   const category = req.partnership_category || 'open_partnership'
+  if(category === 'item_rental') return openGenerateItemRentalModal(rid)
   const isTicketed = category === 'ticketed_enrollment'
   const billingFreq = req.billing_frequency || 'deposit_final'
 

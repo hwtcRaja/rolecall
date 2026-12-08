@@ -1570,6 +1570,29 @@ def init_db():
         "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS hwtc_requested_by_email TEXT DEFAULT ''",
         "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS send_after_hwtc BOOLEAN DEFAULT TRUE",
         "ALTER TABLE rental_agreements ADD COLUMN IF NOT EXISTS deposit_text TEXT DEFAULT ''",
+        # gift certificates
+        """CREATE TABLE IF NOT EXISTS gift_certificates (
+            id TEXT PRIMARY KEY, code TEXT NOT NULL, code_norm TEXT UNIQUE NOT NULL, kind TEXT NOT NULL,
+            original_cents INTEGER DEFAULT 0, balance_cents INTEGER DEFAULT 0, max_value_cents INTEGER DEFAULT 0,
+            tickets_total INTEGER DEFAULT 0, tickets_left INTEGER DEFAULT 0, status TEXT DEFAULT 'pending',
+            purchaser_name TEXT DEFAULT '', purchaser_email TEXT DEFAULT '', recipient_name TEXT DEFAULT '',
+            recipient_email TEXT DEFAULT '', message TEXT DEFAULT '', source TEXT DEFAULT 'online', paid_how TEXT DEFAULT '',
+            price_cents INTEGER DEFAULT 0, square_order_id TEXT, square_checkout_id TEXT, notes TEXT DEFAULT '',
+            created_by TEXT DEFAULT '', created_at TIMESTAMP DEFAULT NOW(), activated_at TIMESTAMP, sent_at TIMESTAMP,
+            sent_to TEXT DEFAULT '', voided_at TIMESTAMP, voided_by TEXT DEFAULT '', void_reason TEXT DEFAULT '')""",
+        """CREATE TABLE IF NOT EXISTS gift_certificate_uses (
+            id TEXT PRIMARY KEY, cert_id TEXT REFERENCES gift_certificates(id) ON DELETE CASCADE, status TEXT DEFAULT 'held',
+            cents INTEGER DEFAULT 0, tickets INTEGER DEFAULT 0, context TEXT DEFAULT '', ref_id TEXT, description TEXT DEFAULT '',
+            square_order_id TEXT, square_checkout_id TEXT, note TEXT DEFAULT '', by_name TEXT DEFAULT '',
+            created_at TIMESTAMP DEFAULT NOW(), settled_at TIMESTAMP)""",
+        "CREATE INDEX IF NOT EXISTS idx_gcu_order ON gift_certificate_uses(square_order_id)",
+        "CREATE INDEX IF NOT EXISTS idx_gc_order ON gift_certificates(square_order_id)",
+        "ALTER TABLE program_registrations ADD COLUMN IF NOT EXISTS gift_cert_code TEXT",
+        "ALTER TABLE program_registrations ADD COLUMN IF NOT EXISTS gift_cert_cents INTEGER DEFAULT 0",
+        "ALTER TABLE ticket_orders ADD COLUMN IF NOT EXISTS gift_cert_code TEXT",
+        "ALTER TABLE ticket_orders ADD COLUMN IF NOT EXISTS gift_cert_cents INTEGER DEFAULT 0",
+        "ALTER TABLE cart_orders ADD COLUMN IF NOT EXISTS gift_cert_code TEXT",
+        "ALTER TABLE cart_orders ADD COLUMN IF NOT EXISTS gift_cert_cents INTEGER DEFAULT 0",
         "ALTER TABLE email_settings ADD COLUMN IF NOT EXISTS rental_signatory_name TEXT DEFAULT ''",
         "ALTER TABLE email_settings ADD COLUMN IF NOT EXISTS rental_signatory_title TEXT DEFAULT ''",
         """CREATE TABLE IF NOT EXISTS inbox_threads (
@@ -14783,6 +14806,33 @@ def mark_benefit_cart_code_used(conn, dc, context=''):
         'Code ' + bc['code'] + (' · ' + context if context else ''), 'Class registration'))
 
 
+def _gc_lookup(code):
+    c = get_db()
+    try:
+        return gc_find(c, code)
+    finally:
+        c.close()
+
+
+def _gc_validate_registration(g, context, d, price):
+    """Validate-code answer for a gift certificate typed in a registration
+    page's promo code box. The page shows the label and the new total;
+    checkout works out the real amount again."""
+    why = gc_usable(g, context)
+    if why:
+        return {'valid': False, 'error': why}
+    num = max(1, int(d.get('num_registrations') or 1))
+    basket = int(price) * num
+    if g['kind'] == 'class':
+        cents, why = gc_cover_class(g, [(int(price), int(price))] * num)
+        if why:
+            return {'valid': False, 'error': why}
+    else:
+        cents = gc_cover_amount(g, basket)
+    return {'valid': True, 'discount_amount': cents, 'final_price': max(0, basket - cents), 'is_sibling': False,
+            'is_gift': True, 'label': gc_checkout_label(g, cents)}
+
+
 @app.route('/api/public/program/<slug>/validate-discount', methods=['POST'])
 def validate_discount(slug):
     d = request.json or {}
@@ -14795,9 +14845,13 @@ def validate_discount(slug):
         conn.close()
         return jsonify({'valid': False, 'error': 'Program not found'})
     dc, dc_table = find_discount_code(conn, code, 'program_id', prog['id'])
-    conn.close()
     if not dc:
+        g = gc_find(conn, code)
+        conn.close()
+        if g:
+            return jsonify(_gc_validate_registration(g, 'class', d, prog.get('price') or 0))
         return jsonify({'valid': False, 'error': 'Invalid or expired code'})
+    conn.close()
     if dc.get('max_uses') and (dc.get('uses') or 0) >= dc['max_uses']:
         return jsonify({'valid': False, 'error': 'This code has reached its maximum uses'})
     price = prog.get('price') or 0
@@ -33908,8 +33962,17 @@ def public_submit_registration(slug):
     # Apply promo discount code
     discount_amount = 0
     discount_code = (d.get('discount_code') or '').strip().upper()
+    gift = None
     if discount_code and price > 0:
         dc, dc_table = find_discount_code(conn, discount_code, 'program_id', p['id'])
+        if not dc:
+            gift = gc_find(conn, discount_code, lock=True)
+            if gift:
+                why = gc_usable(gift, 'class')
+                if why:
+                    conn.close()
+                    return jsonify({'error': why}), 400
+                discount_code, dc = '', None
         if dc and (not dc.get('max_uses') or dc.get('uses', 0) < dc['max_uses']):
             min_spend = dc.get('min_spend') or 0
             if not (min_spend > 0 and basket < min_spend):
@@ -33941,6 +34004,17 @@ def public_submit_registration(slug):
     # Deposit payment plan
     deposit = p.get('deposit_amount') or 0
     effective_price = max(0, basket - discount_amount - sibling_discount_amount)
+    gift_cents = 0
+    if gift:
+        if gift['kind'] == 'class':
+            per = effective_price // participant_count if participant_count else effective_price
+            gift_cents, why = gc_cover_class(gift, [(price, per)] * participant_count)
+            if why:
+                conn.close()
+                return jsonify({'error': why}), 400
+        else:
+            gift_cents = gc_cover_amount(gift, effective_price)
+        effective_price -= gift_cents
     use_deposit = deposit > 0 and effective_price > deposit and d.get('payment_type') == 'deposit'
     charge_now = deposit if use_deposit else effective_price
     balance_due = max(0, effective_price - deposit) if use_deposit else 0
@@ -33997,8 +34071,12 @@ def public_submit_registration(slug):
         return jsonify({'ok': True, 'type': 'step_up_hold', 'registration_id': reg_ids[0],
                         'charge_by_date': charge_by, 'amount_held': effective_price})
 
+    gift_desc = f'{p["name"]} — {d.get("child_first_name","")} {d.get("child_last_name","")}'.strip()
     if charge_now == 0:
         reg_ids, group_id = create_grouped_registrations(conn, shared_fields, reg_children, 0, 'confirmed', 'full')
+        if gift and gift_cents:
+            gc_redeem(conn, gift, gift_cents, 0, 'class', reg_ids[0], gift_desc, paid=True)
+            execute(conn, 'UPDATE program_registrations SET gift_cert_code=%s, gift_cert_cents=%s WHERE id=%s', (gift['code'], gift_cents, reg_ids[0]))
         for gid in reg_ids:
             finalize_registration(conn, gid)
         conn.commit()
@@ -34008,6 +34086,10 @@ def public_submit_registration(slug):
     pending_amount = balance_due if use_deposit else 0
     reg_ids, group_id = create_grouped_registrations(conn, shared_fields, reg_children, pending_amount,
         'pending_payment', 'deposit' if use_deposit else 'full')
+    gift_use = None
+    if gift and gift_cents:
+        gift_use = gc_redeem(conn, gift, gift_cents, 0, 'class', reg_ids[0], gift_desc, paid=False)
+        execute(conn, 'UPDATE program_registrations SET gift_cert_code=%s, gift_cert_cents=%s WHERE id=%s', (gift['code'], gift_cents, reg_ids[0]))
     conn.commit()
 
     note = f'{d.get("child_first_name","")} {d.get("child_last_name","")} — {p["name"]}'
@@ -34017,16 +34099,21 @@ def public_submit_registration(slug):
         note += f' x{participant_count} participants'
     if use_deposit:
         note += f' (deposit ${deposit/100:.2f})'
+    if gift_cents:
+        note += f' (gift certificate {_m(gift_cents)})'
     pay_url, link_id, order_id = square_create_payment_link(
         p, reg_ids[0], email, d.get('guardian_name',''), charge_now, note=note)
 
     if not pay_url:
+        if gift_use:
+            gc_release(conn, gift_use, 'payment link failed'); conn.commit()
         conn.close()
         return jsonify({'error': 'Could not create payment link. Please try again.'}), 500
 
     for gid in reg_ids:
         execute(conn, 'UPDATE program_registrations SET square_checkout_id=%s, square_order_id=%s WHERE id=%s',
             (link_id, order_id, gid))
+    gc_attach_order(conn, gift_use, order_id, link_id)
     conn.commit()
     conn.close()
     return jsonify({'ok': True, 'type': 'payment_required', 'payment_url': pay_url,
@@ -34063,6 +34150,11 @@ def square_webhook():
             amount_cents = obj.get('amount_money', {}).get('amount', 0)
             if status == 'COMPLETED' and order_id:
                 conn = get_db()
+                try:
+                    gc_on_payment(conn, order_id)
+                except Exception as _ge:
+                    conn.rollback()
+                    app.logger.warning(f'gift certificate payment handling failed: {_ge}')
                 # Check registrations first — a group registration (siblings) has multiple
                 # rows sharing the same square_order_id/checkout_id, so confirm all of them.
                 regs = fetchall(conn, 'SELECT * FROM program_registrations WHERE square_order_id=%s OR square_checkout_id=%s',
@@ -34392,6 +34484,9 @@ def validate_production_discount(slug):
     dc, dc_table = find_discount_code(conn, code, 'production_id', prod['id'])
     conn.close()
     if not dc:
+        g = _gc_lookup(code)
+        if g:
+            return jsonify(_gc_validate_registration(g, 'production', d, (prod or {}).get('price') or 0))
         return jsonify({'valid': False, 'error': 'Invalid or expired code'})
     if dc.get('max_uses') and (dc.get('uses') or 0) >= dc['max_uses']:
         return jsonify({'valid': False, 'error': 'This code has reached its maximum uses'})
@@ -34570,8 +34665,17 @@ def public_register_production(slug):
     discount_amount = 0
     sibling_discount_amount = 0
     square_discount_id = None
+    gift = None
     if discount_code_used and price > 0:
         dc, dc_table = find_discount_code(conn, discount_code_used, 'production_id', prod['id'])
+        if not dc:
+            gift = gc_find(conn, discount_code_used, lock=True)
+            if gift:
+                why = gc_usable(gift, 'production')
+                if why:
+                    conn.close()
+                    return jsonify({'error': why}), 400
+                dc = None
         if dc and (not dc.get('max_uses') or dc.get('uses', 0) < dc['max_uses']):
             min_spend = dc.get('min_spend') or 0
             if not (min_spend > 0 and basket < min_spend):
@@ -34583,8 +34687,11 @@ def public_register_production(slug):
                     discount_amount = int(basket * dc['discount_value'] / 100) if dc['discount_type'] == 'percent' else min(dc['discount_value'] * participant_count, basket)
                 square_discount_id = dc.get('square_discount_id')
                 execute(conn, f'UPDATE {dc_table} SET uses=uses+1 WHERE id=%s', (dc['id'],))
-        else:
+        elif not gift:
             discount_code_used = ''
+    gift_code_used = discount_code_used if gift else ''
+    if gift:
+        discount_code_used = ''
 
     if prod.get('sibling_discount_enabled') and participant_count >= 2 and price > 0:
         sib_type = prod.get('sibling_discount_type') or 'percent'
@@ -34597,6 +34704,8 @@ def public_register_production(slug):
 
     deposit = prod.get('deposit_amount') or 0
     effective_price = max(0, basket - discount_amount - sibling_discount_amount)
+    gift_cents = gc_cover_amount(gift, effective_price) if gift else 0
+    effective_price -= gift_cents
     use_deposit = deposit > 0 and effective_price > deposit and d.get('payment_type') == 'deposit'
     charge_now = deposit if use_deposit else effective_price
     balance_due = max(0, effective_price - deposit) if use_deposit else 0
@@ -34655,23 +34764,31 @@ def public_register_production(slug):
     reg_status = 'pending_payment' if (price > 0 and charge_now > 0) else 'confirmed'
     reg_ids, group_id = create_grouped_registrations(conn, shared_fields, reg_children, pending_amount,
         reg_status, 'deposit' if use_deposit else 'full')
+    gift_use = None
+    if gift and gift_cents:
+        gift_use = gc_redeem(conn, gift, gift_cents, 0, 'production', reg_ids[0],
+                             f'{prod["name"]} — {d.get("child_first_name","")} {d.get("child_last_name","")}', paid=(charge_now == 0))
+        execute(conn, 'UPDATE program_registrations SET gift_cert_code=%s, gift_cert_cents=%s WHERE id=%s', (gift_code_used, gift_cents, reg_ids[0]))
     conn.commit()
 
     if price == 0 or charge_now == 0:
         for gid in reg_ids:
             finalize_registration(conn, gid)
+        conn.commit()
         conn.close()
         return jsonify({'ok': True, 'type': 'confirmed', 'registration_id': reg_ids[0]})
 
     try:
         note = f'{d.get("child_first_name","")} {d.get("child_last_name","")} — {prod["name"]}'
         if use_deposit: note += ' (Deposit)'
+        if gift_cents: note += f' (gift certificate {_m(gift_cents)})'
         pay_url, link_id, order_id = square_create_payment_link(
             prod, reg_ids[0], guardian_email,
             d.get('guardian_name', ''), charge_now, note=note)
         for gid in reg_ids:
             execute(conn, 'UPDATE program_registrations SET square_checkout_id=%s, square_order_id=%s WHERE id=%s',
                 (link_id, order_id, gid))
+        gc_attach_order(conn, gift_use, order_id, link_id)
         conn.commit(); conn.close()
         return jsonify({'ok': True, 'type': 'payment_required',
                         'payment_url': pay_url, 'registration_id': reg_ids[0], 'use_deposit': use_deposit})
@@ -35087,7 +35204,19 @@ def validate_cart_discount():
     dc = fetchone(conn, "SELECT * FROM cart_discount_codes WHERE UPPER(code)=%s AND active=TRUE", (code,))
     if dc and not benefit_cart_code_usable(conn, dc, 'program_id'):
         dc = None
+    g = None if dc else gc_find(conn, code)
     conn.close()
+    if g:
+        why = gc_usable(g, 'class')
+        if why:
+            return jsonify({'valid': False, 'error': why})
+        if g['kind'] == 'class':
+            # the real amount is worked out per class at checkout
+            cents = min(basket, int(g.get('max_value_cents') or basket))
+        else:
+            cents = gc_cover_amount(g, basket)
+        return jsonify({'valid': True, 'discount_amount': cents, 'final_price': max(0, basket - cents), 'is_gift': True,
+                        'label': gc_checkout_label(g, cents)})
     if not dc:
         return jsonify({'valid': False, 'error': 'Invalid or expired code'})
     if dc.get('max_uses') and (dc.get('uses') or 0) >= dc['max_uses']:
@@ -35208,10 +35337,26 @@ def cart_checkout():
     # Cart-level discount code
     cart_discount_amount = 0
     cart_code_used = ''
+    gift, gift_cents = None, 0
     if cart_code and total_cents > 0:
         cdc = fetchone(conn, "SELECT * FROM cart_discount_codes WHERE UPPER(code)=%s AND active=TRUE", (cart_code,))
         if cdc and not benefit_cart_code_usable(conn, cdc, 'program_id'):
             cdc = None
+        if not cdc:
+            gift = gc_find(conn, cart_code, lock=True)
+            if gift:
+                why = gc_usable(gift, 'class')
+                if not why and gift['kind'] == 'class':
+                    units = []
+                    for it in line_items:
+                        n = max(1, int(it.get('participant_count') or 1))
+                        units += [(int(it.get('price') or 0), int(it.get('effective_price') or 0) // n)] * n
+                    gift_cents, why = gc_cover_class(gift, units)
+                elif not why:
+                    gift_cents = gc_cover_amount(gift, total_cents)
+                if why:
+                    conn.close()
+                    return jsonify({'error': why}), 400
         if cdc and (not cdc.get('max_uses') or cdc.get('uses', 0) < cdc['max_uses']):
             min_spend = cdc.get('min_spend') or 0
             if not (min_spend > 0 and total_cents < min_spend):
@@ -35233,6 +35378,11 @@ def cart_checkout():
                 cart_code_used = cart_code
 
     final_total = max(0, total_cents - cart_discount_amount)
+
+    # A gift certificate comes off the same way a cart code does
+    if gift_cents:
+        cart_discount_amount = gift_cents
+        final_total = max(0, total_cents - gift_cents)
 
     # Apportion cart discount across paid items proportionally
     if cart_discount_amount > 0 and total_cents > 0:
@@ -35311,10 +35461,16 @@ def cart_checkout():
         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'pending')''',
         (cart_order_id, guardian_name, guardian_email, guardian_phone or None,
          _jc.dumps(line_items), cart_code_used or None, cart_discount_amount, final_total))
+    paid_line_items = [it for it in line_items if it['charge_now'] > 0]
+    gift_use = None
+    if gift and gift_cents:
+        execute(conn, 'UPDATE cart_orders SET gift_cert_code=%s, gift_cert_cents=%s, cart_discount_amount=0 WHERE id=%s',
+                (gift['code'], gift_cents, cart_order_id))
+        gift_use = gc_redeem(conn, gift, gift_cents, 0, 'class', cart_order_id,
+                             'Classes: ' + ', '.join(it['program_name'] for it in line_items), paid=not paid_line_items)
     conn.commit()
 
     # If everything is free/waitlisted, no payment needed
-    paid_line_items = [it for it in line_items if it['charge_now'] > 0]
     if not paid_line_items:
         execute(conn, "UPDATE cart_orders SET status='completed' WHERE id=%s", (cart_order_id,))
         conn.commit()
@@ -35357,6 +35513,7 @@ def cart_checkout():
             lnk = data['payment_link']
             execute(conn, 'UPDATE cart_orders SET square_order_id=%s, square_checkout_id=%s WHERE id=%s',
                 (lnk.get('order_id'), lnk.get('id'), cart_order_id))
+            gc_attach_order(conn, gift_use, lnk.get('order_id'), lnk.get('id'))
             conn.commit()
             conn.close()
             return jsonify({'ok': True, 'type': 'payment_required',
@@ -38818,6 +38975,8 @@ def _start_oncall_scheduler():
         # Anything opened at the kiosk but not closed an hour after it should have ended:
         # ELIC events, instructor days, Artistic Partner visits
         # Rental items: reminder the day before they're due back, alerts once overdue
+        scheduler.add_job(gift_hold_watch, CronTrigger(minute=25), id='gift_hold_watch',
+                          max_instances=1, coalesce=True, misfire_grace_time=1800)
         scheduler.add_job(inventory_return_watch, CronTrigger(hour=9, minute=20),
                           id='inventory_return_watch', max_instances=1, coalesce=True, misfire_grace_time=3600)
         scheduler.add_job(not_closed_watch, CronTrigger(minute='10,40'),
@@ -46859,16 +47018,6 @@ def _build_rental_contract_html(conn, req, custom_terms='', poc_name='', poc_ema
         hwtc_sig_line_html = '<div style="margin-top:24px;border-bottom:1px solid #9ca3af;min-height:32px"></div>'
         hwtc_sig_caption_html = '<div style="font-size:12px;color:#6b7280;margin-top:4px">Signature &amp; Date</div>'
 
-    _fb_title = req.get("title", "")
-    _fb_space = req.get("space_name", "")
-    _fb_purpose = req.get("purpose", "")
-    _fallback_rows = f'''<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc;width:35%">Project / Event</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{_fb_title}</td></tr>
-<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Space</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{_fb_space}</td></tr>
-<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Date(s)</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{date_range}</td></tr>
-<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Time</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{time_range}</td></tr>
-<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Purpose / Nature of Activities</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{_fb_purpose}</td></tr>
-{fee_rows}'''
-
     return f'''<!DOCTYPE html><html><head><meta charset="utf-8">
 <style>body{{font-family:Georgia,serif;font-size:14px;line-height:1.6;color:#1a2332;max-width:800px;margin:0 auto;padding:40px}}
 h2{{font-size:20px;border-bottom:2px solid #145466;padding-bottom:8px}}
@@ -46889,7 +47038,12 @@ h3{{font-size:15px;color:#145466}}p{{margin:0 0 12px}}em{{color:#145466}}</style
 <h3 style="color:#0d3d4d;margin-top:20px">{details_heading}</h3>
 <table style="width:100%;border-collapse:collapse;font-size:14px;margin-bottom:16px">
 {category_row}
-{details_rows if details_rows is not None else _fallback_rows}
+{details_rows if details_rows is not None else f'''<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc;width:35%">Project / Event</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("title","")}</td></tr>
+<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Space</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("space_name","")}</td></tr>
+<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Date(s)</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{date_range}</td></tr>
+<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Time</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{time_range}</td></tr>
+<tr><td style="padding:6px 10px;border:1px solid #e5e7eb;font-weight:700;background:#f8fafc">Purpose / Nature of Activities</td><td style="padding:6px 10px;border:1px solid #e5e7eb">{req.get("purpose","")}</td></tr>
+{fee_rows}'''}
 </table>
 {poc_block}
 {terms_html}
@@ -55000,10 +55154,19 @@ def public_ticket_checkout():
     # own abandoned checkouts are retired above, so retrying isn't blocked
     # by their earlier attempt holding the code.
     benefit_code = None
+    gift, gift_cents, gift_tix = None, 0, 0
     promo_code = (d.get('promo_code') or '').strip()
     if promo_code:
         benefit_code, perr = lookup_ticket_code(conn, promo_code)
-        if not perr:
+        if perr or not benefit_code:
+            gift = gc_find(conn, promo_code, lock=True)
+            if gift:
+                benefit_code, perr = None, gc_usable(gift, 'tickets')
+                if not perr and gift['kind'] == 'show':
+                    gift_cents, gift_tix, perr = gc_cover_tickets(gift, groups)
+                elif not perr:
+                    gift_cents = gc_cover_amount(gift, sum(sum(li['price_cents'] for li in g['line_items']) + g['fee_cents'] for g in groups))
+        elif not perr:
             _disc, perr = apply_benefit_code_to_groups(benefit_code, groups)
         if perr:
             conn.close()
@@ -55106,6 +55269,13 @@ def public_ticket_checkout():
         sq_line_items.append(square_line(conn, 'donation', 'Donation', 'Donations', donation_cents,
                                          'Donation — Horizon West Theater Company', 'Added at ticket checkout'))
         grand_total += donation_cents
+    gift_use = None
+    if gift and gift_cents:
+        gift_cents = min(gift_cents, grand_total - donation_cents)
+        grand_total -= gift_cents
+        execute(conn, 'UPDATE ticket_orders SET gift_cert_code=%s, gift_cert_cents=%s WHERE id=%s', (gift['code'], gift_cents, order_ids[0]))
+        gift_use = gc_redeem(conn, gift, gift_cents, gift_tix, 'tickets', cart_id,
+                             'Tickets: ' + ', '.join(sorted(set(g['prod_name'] for g in groups))), paid=(grand_total == 0))
     conn.commit()
 
     if grand_total == 0:
@@ -55124,6 +55294,9 @@ def public_ticket_checkout():
         'pre_populated_data': {'buyer_email': guardian_email},
         'description': (f"Tickets — {groups[0]['prod_name']}" if len(groups) == 1 else "Tickets — multiple performances")[:191],
     }
+    if gift_cents:
+        payload['order']['discounts'] = [{'uid': 'gift', 'name': ('Gift certificate ' + gift['code'])[:255], 'scope': 'ORDER',
+                                          'amount_money': {'amount': gift_cents, 'currency': 'USD'}}]
     # Keep the seats while they're on Square's payment page
     try:
         execute(conn, "UPDATE seat_holds SET expires_at = NOW() + INTERVAL '30 minutes' WHERE session_token=%s", (session_token,))
@@ -55137,6 +55310,7 @@ def public_ticket_checkout():
             lnk = data['payment_link']
             execute(conn, 'UPDATE ticket_orders SET square_order_id=%s, square_checkout_id=%s WHERE cart_id=%s',
                 (lnk.get('order_id'), lnk.get('id'), cart_id))
+            gc_attach_order(conn, gift_use, lnk.get('order_id'), lnk.get('id'))
             if donation_id:
                 execute(conn, 'UPDATE pending_donations SET square_order_id=%s, square_checkout_id=%s WHERE id=%s',
                     (lnk.get('order_id'), lnk.get('id'), donation_id))
@@ -55689,6 +55863,9 @@ def public_ticket_promo_preview():
     conn = get_db()
     try:
         c, err = lookup_ticket_code(conn, d.get('code'))
+        g = gc_find(conn, d.get('code')) if (err or not c) else None
+        if g:
+            c, err = {'gift': g}, None
         if err or not c:
             return jsonify({'valid': False, 'error': err or 'Enter a code'})
         groups = []
@@ -55712,12 +55889,688 @@ def public_ticket_promo_preview():
                 if prod.get('charge_service_fee') and sub else 0
             groups.append(dict(prod, production_id=perf['production_id'], line_items=items, fee_cents=fee))
         before = sum(sum(li['price_cents'] for li in g['line_items']) + g['fee_cents'] for g in groups)
+        if c.get('gift'):
+            gc = c['gift']
+            why = gc_usable(gc, 'tickets')
+            if why:
+                return jsonify({'valid': False, 'error': why})
+            if gc['kind'] == 'show':
+                cents, n, why = gc_cover_tickets(gc, groups)
+                if why:
+                    return jsonify({'valid': False, 'error': why})
+            else:
+                cents, n = gc_cover_amount(gc, before), 0
+            return jsonify({'valid': True, 'code': gc['code'], 'label': gc_checkout_label(gc, cents, n),
+                            'savings_cents': cents, 'is_gift': True})
         disc, err = apply_benefit_code_to_groups(c, groups)
         if err:
             return jsonify({'valid': False, 'error': err})
         after = sum(sum(li['price_cents'] for li in g['line_items']) + g['fee_cents'] for g in groups)
         return jsonify({'valid': True, 'code': c['code'], 'label': c.get('label') or 'Code applied',
                         'savings_cents': before - after})
+    finally:
+        conn.close()
+
+
+# ── Gift certificates ─────────────────────────────────────────────────────
+# Three kinds:
+#   amount  a dollar balance, used over time on classes, show enrollment
+#           and tickets until it runs out
+#   class   one class registration for one person, for a class whose price
+#           is at or under max_value_cents; anything left over is dropped
+#   show    a number of tickets to any show (optionally up to
+#           max_value_cents per ticket), used until they run out
+# They never expire. People buy them online (/gift) or staff make them in
+# Marquee → Gift Certificates (sold in person, donated, comps).
+# To use one, the buyer types the code in the promo code box at checkout.
+# Using one inside a checkout that still needs a card payment "holds" the
+# value; it's settled when Square confirms the payment, or put back if the
+# payment never happens (gift_hold_watch).
+GIFT_KINDS = ('amount', 'class', 'show')
+GIFT_HOLD_HOURS = 24
+GIFT_DEFAULTS = {'online': True, 'amounts': [25, 50, 100], 'custom_min': 10, 'custom_max': 500,
+                 'class_enabled': False, 'class_price_cents': 0, 'class_cap_cents': 0,
+                 'show_enabled': False, 'show_price_cents': 2500, 'show_cap_cents': 0, 'show_max_tickets': 10}
+
+
+def gift_settings(conn):
+    try:
+        s = json.loads(_setting(conn, 'gift_cert_settings') or '{}')
+    except Exception:
+        s = {}
+    return dict(GIFT_DEFAULTS, **{k: v for k, v in s.items() if k in GIFT_DEFAULTS})
+
+
+def _gc_norm(code):
+    return ''.join(ch for ch in (code or '').upper() if ch.isalnum())
+
+
+def _gc_new_code(conn):
+    import secrets as _s
+    while True:
+        raw = ''.join(_s.choice(_CODE_ALPHABET) for _ in range(12))
+        code = 'GIFT-' + raw[:4] + '-' + raw[4:8] + '-' + raw[8:]
+        if not fetchone(conn, 'SELECT 1 AS x FROM gift_certificates WHERE code_norm=%s', (_gc_norm(code),)):
+            return code
+
+
+def gc_find(conn, code, lock=False):
+    n = _gc_norm(code)
+    if len(n) < 8:
+        return None
+    return fetchone(conn, 'SELECT * FROM gift_certificates WHERE code_norm=%s' + (' FOR UPDATE' if lock else ''), (n,))
+
+
+def _m(c):
+    c = int(c or 0)
+    return f'${c // 100:,}' if c % 100 == 0 else f'${c / 100:,.2f}'
+
+
+def gc_describe(c):
+    """What it's good for, in plain words."""
+    k = c.get('kind')
+    if k == 'class':
+        return 'One class' + (f' (up to {_m(c["max_value_cents"])})' if c.get('max_value_cents') else '')
+    if k == 'show':
+        n = int(c.get('tickets_total') or 0)
+        return f'{n} show ticket{"s" if n != 1 else ""}' + (f' (up to {_m(c["max_value_cents"])} each)' if c.get('max_value_cents') else '')
+    return f'{_m(c.get("original_cents"))} gift certificate'
+
+
+def gc_remaining(c):
+    k = c.get('kind')
+    if c.get('status') == 'void':
+        return 'Voided'
+    if c.get('status') == 'pending':
+        return 'Not paid yet'
+    if k == 'class':
+        return 'Used' if c.get('status') == 'used' else 'Good for one class'
+    if k == 'show':
+        n = int(c.get('tickets_left') or 0)
+        return f'{n} ticket{"s" if n != 1 else ""} left' if n else 'Used'
+    return f'{_m(c.get("balance_cents"))} left' if int(c.get('balance_cents') or 0) else 'Used'
+
+
+def gc_usable(c, context):
+    """None if this certificate can be used in this checkout, else why not.
+    context: 'class', 'production' (show enrollment) or 'tickets'."""
+    if not c:
+        return "That code wasn't found. Check for typos."
+    if c['status'] == 'pending':
+        return "That gift certificate hasn't been paid for yet."
+    if c['status'] == 'void':
+        return 'That gift certificate is no longer valid.'
+    if c['status'] == 'used':
+        return 'That gift certificate has already been used.'
+    k = c['kind']
+    if k == 'amount' and int(c.get('balance_cents') or 0) <= 0:
+        return 'That gift certificate has already been used.'
+    if k == 'show' and int(c.get('tickets_left') or 0) <= 0:
+        return 'All the tickets on that gift certificate have been used.'
+    if k == 'class' and context != 'class':
+        return 'That gift certificate is for a class. Use it when you sign up for a class.'
+    if k == 'show' and context != 'tickets':
+        return 'That gift certificate is for show tickets. Use it on the tickets page.'
+    return None
+
+
+def gc_cover_amount(c, total_cents):
+    return max(0, min(int(c.get('balance_cents') or 0), int(total_cents or 0)))
+
+
+def gc_cover_class(c, units):
+    """units: [(list_price_cents, price_after_discounts_cents)] one per
+    person signing up. Covers one person's class if its price is at or
+    under the certificate's limit. Returns (cents, error)."""
+    cap = int(c.get('max_value_cents') or 0)
+    ok = [u for u in units if not cap or int(u[0]) <= cap]
+    if not ok:
+        return 0, f'This gift certificate covers one class up to {_m(cap)}, and this class costs more.'
+    return max(int(u[1]) for u in ok), None
+
+
+def gc_cover_tickets(c, groups):
+    """groups: ticket checkout groups (line_items with price_cents, fee_cents).
+    Covers up to tickets_left tickets (most expensive first) and their share
+    of any service fee. Returns (cents, tickets, error)."""
+    cap = int(c.get('max_value_cents') or 0)
+    items = []
+    for g in groups:
+        sub = sum(int(li['price_cents']) for li in g['line_items']) or 0
+        for li in g['line_items']:
+            p = int(li.get('original_price_cents') or li['price_cents'])
+            if cap and p > cap:
+                continue
+            fee = round(int(g.get('fee_cents') or 0) * int(li['price_cents']) / sub) if sub else 0
+            if int(li['price_cents']) > 0:
+                items.append(int(li['price_cents']) + fee)
+    if not items:
+        return 0, 0, (f'This gift certificate covers tickets up to {_m(cap)} each.' if cap else 'There are no tickets in your cart to use it on.')
+    items.sort(reverse=True)
+    use = items[:int(c.get('tickets_left') or 0)]
+    return sum(use), len(use), None
+
+
+def _gc_take(conn, c, cents, tickets):
+    """Take value off a (locked) certificate row."""
+    if c['kind'] == 'amount':
+        execute(conn, '''UPDATE gift_certificates SET balance_cents=GREATEST(0, balance_cents-%s),
+            status=CASE WHEN balance_cents-%s <= 0 THEN 'used' ELSE status END WHERE id=%s''', (cents, cents, c['id']))
+    elif c['kind'] == 'show':
+        execute(conn, '''UPDATE gift_certificates SET tickets_left=GREATEST(0, tickets_left-%s),
+            status=CASE WHEN tickets_left-%s <= 0 THEN 'used' ELSE status END WHERE id=%s''', (tickets, tickets, c['id']))
+    else:
+        execute(conn, "UPDATE gift_certificates SET status='used' WHERE id=%s", (c['id'],))
+
+
+def _gc_give_back(conn, cert_id, cents, tickets):
+    c = fetchone(conn, 'SELECT * FROM gift_certificates WHERE id=%s FOR UPDATE', (cert_id,))
+    if not c or c['status'] == 'void':
+        return
+    if c['kind'] == 'amount':
+        execute(conn, "UPDATE gift_certificates SET balance_cents=balance_cents+%s, status='active' WHERE id=%s", (cents, cert_id))
+    elif c['kind'] == 'show':
+        execute(conn, "UPDATE gift_certificates SET tickets_left=tickets_left+%s, status='active' WHERE id=%s", (tickets, cert_id))
+    else:
+        execute(conn, "UPDATE gift_certificates SET status='active' WHERE id=%s", (cert_id,))
+
+
+def gc_release(conn, use_id, why='released'):
+    u = fetchone(conn, "SELECT * FROM gift_certificate_uses WHERE id=%s AND status='held'", (use_id,))
+    if not u:
+        return
+    _gc_give_back(conn, u['cert_id'], int(u['cents'] or 0), int(u['tickets'] or 0))
+    execute(conn, "UPDATE gift_certificate_uses SET status='released', settled_at=NOW(), note=%s WHERE id=%s", (why, use_id))
+
+
+def gc_redeem(conn, c, cents, tickets, context, ref_id, description, paid):
+    """Use a certificate in a checkout. paid=True when nothing is left to
+    pay (applied right away); otherwise it's held until Square confirms the
+    payment. Any earlier unpaid checkout holding this certificate is let go
+    first (the buyer backed out and started over). Returns the use id."""
+    for u in fetchall(conn, "SELECT id FROM gift_certificate_uses WHERE cert_id=%s AND status='held'", (c['id'],)) or []:
+        gc_release(conn, u['id'], 'started a new checkout')
+    c = fetchone(conn, 'SELECT * FROM gift_certificates WHERE id=%s FOR UPDATE', (c['id'],))
+    uid = str(uuid.uuid4())
+    _gc_take(conn, c, cents, tickets)
+    execute(conn, '''INSERT INTO gift_certificate_uses (id, cert_id, status, cents, tickets, context, ref_id, description, settled_at)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
+        (uid, c['id'], 'applied' if paid else 'held', cents, tickets, context, ref_id, (description or '')[:300],
+         datetime.now() if paid else None))
+    return uid
+
+
+def gc_attach_order(conn, use_id, order_id, checkout_id=None):
+    if use_id and (order_id or checkout_id):
+        execute(conn, 'UPDATE gift_certificate_uses SET square_order_id=%s, square_checkout_id=%s WHERE id=%s',
+                (order_id, checkout_id, use_id))
+
+
+def gc_on_payment(conn, order_id):
+    """Square says this order was paid: activate a gift certificate that was
+    being bought, and settle any certificate that was used on it."""
+    for c in fetchall(conn, "SELECT * FROM gift_certificates WHERE (square_order_id=%s OR square_checkout_id=%s) AND status='pending'",
+                      (order_id, order_id)) or []:
+        execute(conn, "UPDATE gift_certificates SET status='active', activated_at=NOW() WHERE id=%s", (c['id'],))
+        conn.commit()
+        try:
+            gc_send_email(conn, c['id'], purchase=True)
+        except Exception as e:
+            app.logger.warning(f'gift certificate email failed: {e}')
+    for u in fetchall(conn, "SELECT * FROM gift_certificate_uses WHERE (square_order_id=%s OR square_checkout_id=%s) AND status IN ('held','released')",
+                      (order_id, order_id)) or []:
+        if u['status'] == 'released':
+            # they paid after we'd let the hold go; take it again
+            c = fetchone(conn, 'SELECT * FROM gift_certificates WHERE id=%s FOR UPDATE', (u['cert_id'],))
+            if c:
+                _gc_take(conn, c, int(u['cents'] or 0), int(u['tickets'] or 0))
+        execute(conn, "UPDATE gift_certificate_uses SET status='applied', settled_at=NOW() WHERE id=%s", (u['id'],))
+    conn.commit()
+
+
+def gift_hold_watch():
+    """Hourly: put back certificate value held by checkouts that were never paid."""
+    conn = get_db()
+    try:
+        for u in fetchall(conn, f"SELECT id FROM gift_certificate_uses WHERE status='held' AND created_at < NOW() - INTERVAL '{GIFT_HOLD_HOURS} hours'") or []:
+            gc_release(conn, u['id'], 'checkout was never paid')
+        conn.commit()
+    except Exception as e:
+        app.logger.warning(f'gift hold watch failed: {e}')
+    finally:
+        conn.close()
+
+
+def gc_checkout_label(c, cents, tickets=0):
+    after = dict(c)
+    if c['kind'] == 'amount':
+        after['balance_cents'] = int(c.get('balance_cents') or 0) - cents
+    elif c['kind'] == 'show':
+        after['tickets_left'] = int(c.get('tickets_left') or 0) - tickets
+    else:
+        after['status'] = 'used'
+    lab = f'Gift certificate: {_m(cents)} off'
+    if c['kind'] == 'show':
+        lab = f'Gift certificate: {tickets} ticket{"s" if tickets != 1 else ""} covered'
+    if c['kind'] == 'class':
+        lab = 'Gift certificate: one class covered'
+    left = gc_remaining(after)
+    if left not in ('Used',):
+        lab += f' ({left} after this)'
+    return lab
+
+
+def gc_send_email(conn, cid, to=None, purchase=False):
+    """Email the certificate to the recipient (and a copy/receipt to the buyer)."""
+    from html import escape as E
+    c = fetchone(conn, 'SELECT * FROM gift_certificates WHERE id=%s', (cid,))
+    if not c:
+        return False, 'Not found'
+    url = f'{APP_BASE_URL}/gift/{c["code"]}'
+    rec = (to or c.get('recipient_email') or c.get('purchaser_email') or '').strip()
+    if not rec:
+        return False, 'No email address'
+    first = (c.get('recipient_name') or '').split(' ')[0]
+    from_who = c.get('purchaser_name') or ''
+    how = ('Sign up for a class at hwtco.org and type this code in the promo code box.' if c['kind'] == 'class' else
+           'Get tickets to any HWTC show and type this code in the promo code box.' if c['kind'] == 'show' else
+           'Use it for classes or show tickets: type this code in the promo code box when you check out. '
+           'Whatever you don\'t use stays on it for next time.')
+    body = (f"<p>Hi {E(first) or 'there'},</p>"
+            + (f"<p><b>{E(from_who)}</b> sent you a gift from Horizon West Theater Company!</p>" if from_who and rec != (c.get('purchaser_email') or '') else
+               "<p>Here's your Horizon West Theater Company gift certificate.</p>")
+            + (f"<div style=\"border-left:3px solid #145466;padding:6px 14px;margin:14px 0;color:#374151;font-style:italic\">{E(c['message'])}</div>" if c.get('message') else '')
+            + f"<div style=\"text-align:center;border:2px dashed #145466;border-radius:12px;padding:20px;margin:18px 0\">"
+              f"<div style=\"font-size:13px;color:#6b7280;text-transform:uppercase;letter-spacing:1px\">{E(gc_describe(c))}</div>"
+              f"<div style=\"font-size:26px;font-weight:800;letter-spacing:2px;color:#0d3d4d;margin:8px 0;font-family:monospace\">{E(c['code'])}</div>"
+              f"<div style=\"font-size:13px;color:#6b7280\">Never expires</div></div>"
+            + f"<p>{how}</p>"
+            + f"<p style=\"margin:20px 0\"><a href=\"{url}\" style=\"background:#145466;color:#fff;padding:11px 20px;border-radius:8px;text-decoration:none;font-weight:700\">View or print your certificate</a></p>")
+    ok, err = send_email([rec], 'Your HWTC gift certificate' if not from_who or rec == c.get('purchaser_email') else f'{from_who} sent you an HWTC gift certificate',
+                         build_hwtc_email_html('A gift for you', body), source='gift_certificate')
+    if ok:
+        execute(conn, 'UPDATE gift_certificates SET sent_at=NOW(), sent_to=%s WHERE id=%s', (rec, cid))
+        conn.commit()
+    if purchase and c.get('purchaser_email') and c['purchaser_email'].lower() != rec.lower():
+        try:
+            send_email([c['purchaser_email']], 'Your gift certificate was sent',
+                       build_hwtc_email_html('Thank you!',
+                           f"<p>Thanks for your purchase! We emailed the gift certificate ({E(gc_describe(c))}) to "
+                           f"{E(c.get('recipient_name') or rec)} at {E(rec)}.</p>"
+                           f"<p>Gift code: <b style=\"font-family:monospace\">{E(c['code'])}</b><br>"
+                           f"<a href=\"{url}\">View or print it</a></p>"), source='gift_certificate_receipt')
+        except Exception:
+            pass
+    return ok, err
+
+
+# ── Buying one online ──
+@app.route('/gift', methods=['GET'])
+@app.route('/gift-certificates', methods=['GET'])
+def gift_public_page():
+    resp = send_from_directory('static', 'gift.html')
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+@app.route('/api/public/gift-certificates/options')
+def gift_public_options():
+    conn = get_db()
+    try:
+        s = gift_settings(conn)
+    finally:
+        conn.close()
+    return jsonify(s)
+
+
+@app.route('/api/public/gift-certificates/buy', methods=['POST'])
+def gift_public_buy():
+    d = request.json or {}
+    conn = get_db()
+    try:
+        s = gift_settings(conn)
+        if not s.get('online'):
+            return jsonify({'error': "Gift certificates aren't sold online right now. Please contact us."}), 400
+        kind = d.get('kind')
+        pname = (d.get('purchaser_name') or '').strip()[:120]
+        pemail = (d.get('purchaser_email') or '').strip().lower()[:200]
+        to_me = bool(d.get('to_me'))
+        rname = pname if to_me else (d.get('recipient_name') or '').strip()[:120]
+        remail = pemail if to_me else (d.get('recipient_email') or '').strip().lower()[:200]
+        if not pname or '@' not in pemail:
+            return jsonify({'error': 'Please enter your name and email.'}), 400
+        if not to_me and (not rname or '@' not in remail):
+            return jsonify({'error': "Please enter who it's for and their email."}), 400
+        tickets = cap = 0
+        if kind == 'amount':
+            try:
+                price = int(round(float(d.get('amount') or 0) * 100))
+            except Exception:
+                price = 0
+            if price < int(s['custom_min']) * 100 or price > int(s['custom_max']) * 100:
+                return jsonify({'error': f"Choose an amount from ${s['custom_min']} to ${s['custom_max']}."}), 400
+            value = price
+        elif kind == 'class' and s.get('class_enabled') and int(s.get('class_price_cents') or 0) > 0:
+            price, value, cap = int(s['class_price_cents']), 0, int(s['class_cap_cents'])
+        elif kind == 'show' and s.get('show_enabled') and int(s.get('show_price_cents') or 0) > 0:
+            tickets = max(1, min(int(s.get('show_max_tickets') or 10), int(d.get('tickets') or 1)))
+            price, value, cap = int(s['show_price_cents']) * tickets, 0, int(s.get('show_cap_cents') or 0)
+        else:
+            return jsonify({'error': 'Pick what kind of gift certificate you want.'}), 400
+        cid = str(uuid.uuid4())
+        code = _gc_new_code(conn)
+        execute(conn, '''INSERT INTO gift_certificates (id, code, code_norm, kind, original_cents, balance_cents, max_value_cents,
+            tickets_total, tickets_left, status, purchaser_name, purchaser_email, recipient_name, recipient_email, message,
+            source, paid_how, price_cents) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'pending',%s,%s,%s,%s,%s,'online','square',%s)''',
+            (cid, code, _gc_norm(code), kind, value, value, cap, tickets, tickets, pname, pemail, rname, remail,
+             (d.get('message') or '').strip()[:600], price))
+        conn.commit()
+        c = fetchone(conn, 'SELECT * FROM gift_certificates WHERE id=%s', (cid,))
+        payload = {
+            'idempotency_key': uuid.uuid4().hex,
+            'order': {'location_id': SQUARE_LOCATION_ID, 'reference_id': cid[:40], 'metadata': {'rolecall': 'gift_certificate'},
+                      'line_items': [square_line(conn, 'gift_certificate', 'Gift Certificate', 'Gift Certificates', price,
+                                                 'Gift Certificate — ' + gc_describe(c), 'For ' + (rname or pname))]},
+            'checkout_options': {'redirect_url': f'{APP_BASE_URL}/gift?thanks={cid}', 'ask_for_shipping_address': False},
+            'pre_populated_data': {'buyer_email': pemail},
+            'description': 'HWTC Gift Certificate',
+        }
+        r = square_payment_link_with_fallback(payload, conn)
+        data = r.json()
+        if r.status_code == 200 and data.get('payment_link'):
+            lnk = data['payment_link']
+            execute(conn, 'UPDATE gift_certificates SET square_order_id=%s, square_checkout_id=%s WHERE id=%s',
+                    (lnk.get('order_id'), lnk.get('id'), cid))
+            conn.commit()
+            return jsonify({'ok': True, 'payment_url': lnk.get('url'), 'id': cid})
+        app.logger.error(f'gift certificate payment link failed: {r.text[:300]}')
+        return jsonify({'error': 'Could not start the payment. Please try again.'}), 500
+    finally:
+        conn.close()
+
+
+@app.route('/api/public/gift-certificates/order/<cid>')
+def gift_public_order(cid):
+    """For the thank-you page after paying."""
+    conn = get_db()
+    try:
+        c = fetchone(conn, 'SELECT * FROM gift_certificates WHERE id=%s', (cid,))
+        if not c:
+            return jsonify({'error': 'Not found'}), 404
+        out = {'status': c['status'], 'describe': gc_describe(c), 'recipient_name': c.get('recipient_name') or '',
+               'recipient_email': c.get('recipient_email') or '', 'to_me': (c.get('recipient_email') or '') == (c.get('purchaser_email') or '')}
+        if c['status'] != 'pending':
+            out['code'] = c['code']
+        return jsonify(out)
+    finally:
+        conn.close()
+
+
+@app.route('/api/public/gift-certificates/check', methods=['POST'])
+def gift_public_check():
+    """Balance check."""
+    conn = get_db()
+    try:
+        c = gc_find(conn, (request.json or {}).get('code'))
+        if not c or c['status'] == 'pending':
+            return jsonify({'error': "That code wasn't found. Check for typos."}), 404
+        return jsonify({'code': c['code'], 'describe': gc_describe(c), 'remaining': gc_remaining(c), 'status': c['status']})
+    finally:
+        conn.close()
+
+
+@app.route('/gift/<code>')
+def gift_certificate_page(code):
+    """The printable certificate."""
+    from html import escape as E
+    conn = get_db()
+    try:
+        c = gc_find(conn, code)
+    finally:
+        conn.close()
+    if not c or c['status'] == 'pending':
+        return '<!DOCTYPE html><html><body style="font-family:sans-serif;text-align:center;padding:60px">Gift certificate not found.</body></html>', 404
+    big = (_m(c['original_cents']) if c['kind'] == 'amount' else 'One Class' if c['kind'] == 'class'
+           else f"{int(c.get('tickets_total') or 0)} Show Ticket{'s' if int(c.get('tickets_total') or 0) != 1 else ''}")
+    fine = ('Redeemable toward classes and performance tickets.' if c['kind'] == 'amount' else
+            (f"Redeemable for one class registration{' valued up to ' + _m(c['max_value_cents']) if c.get('max_value_cents') else ''}." if c['kind'] == 'class' else
+             f"Redeemable for tickets to any Horizon West Theater Company performance{' valued up to ' + _m(c['max_value_cents']) + ' each' if c.get('max_value_cents') else ''}."))
+    state = gc_remaining(c)
+    return f'''<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HWTC Gift Certificate</title>
+<link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700;800&family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+body{{margin:0;background:#eef4f5;font-family:Inter,-apple-system,sans-serif;color:#0d3d4d}}
+.wrap{{max-width:760px;margin:30px auto;padding:0 16px}}
+.cert{{background:#fff;border-radius:18px;box-shadow:0 8px 30px rgba(13,61,77,.12);padding:14px}}
+.inner{{border:2px solid #145466;border-radius:12px;padding:34px 28px;text-align:center;background:linear-gradient(180deg,#fff 0%,#f4fafb 100%)}}
+.logo{{height:84px;max-width:70%;display:block;margin:0 auto 10px}}
+.org{{font-size:12px;letter-spacing:3px;text-transform:uppercase;color:#4b7a86;font-weight:700}}
+h1{{font-family:'Playfair Display',Georgia,serif;font-size:38px;margin:8px 0 4px}}
+.big{{font-family:'Playfair Display',Georgia,serif;font-size:52px;color:#145466;margin:18px 0 6px}}
+.fine{{font-size:14px;color:#4b5563}}
+.to{{margin:22px auto 0;max-width:460px;font-size:15px;line-height:1.6}}
+.msg{{font-style:italic;color:#374151;margin-top:8px}}
+.code{{display:inline-block;margin-top:24px;padding:12px 20px;border:2px dashed #145466;border-radius:10px;font-family:ui-monospace,Menlo,monospace;font-size:24px;font-weight:700;letter-spacing:2px}}
+.how{{font-size:12.5px;color:#6b7280;margin-top:14px;line-height:1.5}}
+.state{{display:inline-block;margin-top:14px;font-size:12px;font-weight:700;padding:4px 12px;border-radius:999px;background:{'#dcfce7;color:#166534' if c['status'] == 'active' else '#f3f4f6;color:#6b7280'}}}
+.bar{{text-align:center;margin:16px 0}}
+.bar button{{background:#145466;color:#fff;border:none;border-radius:8px;padding:10px 18px;font-weight:700;font-size:14px;cursor:pointer}}
+@media(max-width:560px){{h1{{font-size:28px}}.big{{font-size:38px}}.code{{font-size:17px;letter-spacing:1px}}.inner{{padding:24px 14px}}}}
+@media print{{body{{background:#fff}}.bar,.state{{display:none}}.cert{{box-shadow:none}}.wrap{{margin:0 auto}}}}
+</style></head><body><div class="wrap">
+<div class="cert"><div class="inner">
+<img src="/static/images/hwtc_logo_teal.png" alt="Horizon West Theater Company" class="logo">
+<div class="org">Horizon West Theater Company</div>
+<h1>Gift Certificate</h1>
+<div class="big">{E(big)}</div>
+<div class="fine">{E(fine)} No expiration date.</div>
+{f'<div class="to">For <b>{E(c["recipient_name"])}</b>' + (f' from <b>{E(c["purchaser_name"])}</b>' if c.get('purchaser_name') and c.get('purchaser_name') != c.get('recipient_name') else '') + '</div>' if c.get('recipient_name') else ''}
+{f'<div class="to msg">&ldquo;{E(c["message"])}&rdquo;</div>' if c.get('message') else ''}
+<div class="code">{E(c['code'])}</div>
+<div class="how">To redeem, enter this code in the promo code box at checkout when registering for a class or purchasing tickets at hwtco.org.</div>
+<div class="state">{E(state)}</div>
+</div></div>
+<div class="bar"><button onclick="window.print()">Print</button></div>
+</div></body></html>'''
+
+
+# ── Staff: Marquee → Gift Certificates ──
+@app.route('/api/marquee/gift-certificates', methods=['GET'])
+def gift_staff_list():
+    err = require_permission('marquee', 'view')
+    if err: return err
+    conn = get_db()
+    try:
+        rows = fetchall(conn, '''SELECT g.*, (SELECT COUNT(*) FROM gift_certificate_uses u WHERE u.cert_id=g.id AND u.status IN ('applied','held')) AS use_count
+            FROM gift_certificates g WHERE g.status <> 'pending' OR g.created_at > NOW() - INTERVAL '2 days'
+            ORDER BY g.created_at DESC''') or []
+        out = []
+        owed = 0
+        for r in rows:
+            r = dict(r)
+            r['describe'] = gc_describe(r)
+            r['remaining'] = gc_remaining(r)
+            out.append(r)
+            if r['status'] == 'active' and r['kind'] == 'amount':
+                owed += int(r.get('balance_cents') or 0)
+        open_class = sum(1 for r in out if r['status'] == 'active' and r['kind'] == 'class')
+        open_tix = sum(int(r.get('tickets_left') or 0) for r in out if r['status'] == 'active' and r['kind'] == 'show')
+        return jsonify({'certificates': out, 'settings': gift_settings(conn),
+                        'totals': {'balance_cents': owed, 'open_class': open_class, 'open_tickets': open_tix}})
+    finally:
+        conn.close()
+
+
+@app.route('/api/marquee/gift-certificates', methods=['POST'])
+def gift_staff_create():
+    err = require_permission('marquee', 'edit')
+    if err: return err
+    d = request.json or {}
+    kind = d.get('kind')
+    if kind not in GIFT_KINDS:
+        return jsonify({'error': 'Pick a kind'}), 400
+    cents = lambda k: int(round(float(d.get(k) or 0) * 100))
+    value = cents('amount') if kind == 'amount' else 0
+    tickets = max(1, int(d.get('tickets') or 1)) if kind == 'show' else 0
+    cap = cents('cap') if kind != 'amount' else 0
+    if kind == 'amount' and value <= 0:
+        return jsonify({'error': 'Enter an amount'}), 400
+    if kind == 'class' and cap <= 0:
+        return jsonify({'error': "Enter the most a class can cost to use it"}), 400
+    paid_how = d.get('paid_how') if d.get('paid_how') in ('cash', 'check', 'card', 'donated', 'comp', 'other') else 'other'
+    conn = get_db()
+    try:
+        cid = str(uuid.uuid4())
+        code = _gc_new_code(conn)
+        me = fetchone(conn, 'SELECT name FROM users WHERE id=%s', (session.get('user_id'),)) or {}
+        execute(conn, '''INSERT INTO gift_certificates (id, code, code_norm, kind, original_cents, balance_cents, max_value_cents,
+            tickets_total, tickets_left, status, purchaser_name, purchaser_email, recipient_name, recipient_email, message,
+            source, paid_how, price_cents, notes, created_by, activated_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'active',%s,%s,%s,%s,%s,'staff',%s,%s,%s,%s,NOW())''',
+            (cid, code, _gc_norm(code), kind, value, value, cap, tickets, tickets,
+             (d.get('purchaser_name') or '').strip()[:120], (d.get('purchaser_email') or '').strip().lower()[:200],
+             (d.get('recipient_name') or '').strip()[:120], (d.get('recipient_email') or '').strip().lower()[:200],
+             (d.get('message') or '').strip()[:600], paid_how, cents('price'), (d.get('notes') or '').strip()[:1000],
+             me.get('name') or session.get('user_name') or ''))
+        conn.commit()
+        sent = None
+        if d.get('send_email') and (d.get('recipient_email') or '').strip():
+            sent, e = gc_send_email(conn, cid)
+        return jsonify({'ok': True, 'id': cid, 'code': code, 'emailed': sent})
+    finally:
+        conn.close()
+
+
+@app.route('/api/marquee/gift-certificates/<cid>', methods=['GET', 'PUT'])
+def gift_staff_one(cid):
+    err = require_permission('marquee', 'view' if request.method == 'GET' else 'edit')
+    if err: return err
+    conn = get_db()
+    try:
+        c = fetchone(conn, 'SELECT * FROM gift_certificates WHERE id=%s', (cid,))
+        if not c:
+            return jsonify({'error': 'Not found'}), 404
+        if request.method == 'PUT':
+            d = request.json or {}
+            for f, n in (('recipient_name', 120), ('recipient_email', 200), ('purchaser_name', 120), ('purchaser_email', 200), ('message', 600), ('notes', 1000)):
+                if f in d:
+                    execute(conn, f'UPDATE gift_certificates SET {f}=%s WHERE id=%s', ((d.get(f) or '').strip()[:n], cid))
+            conn.commit()
+            return jsonify({'ok': True})
+        c = dict(c)
+        c['describe'] = gc_describe(c)
+        c['remaining'] = gc_remaining(c)
+        c['uses'] = fetchall(conn, '''SELECT * FROM gift_certificate_uses WHERE cert_id=%s ORDER BY created_at DESC''', (cid,)) or []
+        return jsonify(c)
+    finally:
+        conn.close()
+
+
+@app.route('/api/marquee/gift-certificates/<cid>/send', methods=['POST'])
+def gift_staff_send(cid):
+    err = require_permission('marquee', 'edit')
+    if err: return err
+    d = request.json or {}
+    conn = get_db()
+    try:
+        if (d.get('email') or '').strip():
+            execute(conn, "UPDATE gift_certificates SET recipient_email=%s WHERE id=%s AND COALESCE(recipient_email,'')=''",
+                    (d['email'].strip().lower(), cid))
+            conn.commit()
+        ok, e = gc_send_email(conn, cid, to=(d.get('email') or '').strip() or None)
+        return jsonify({'ok': True}) if ok else (jsonify({'error': e or 'Email failed'}), 400)
+    finally:
+        conn.close()
+
+
+@app.route('/api/marquee/gift-certificates/<cid>/adjust', methods=['POST'])
+def gift_staff_adjust(cid):
+    """Use some by hand (e.g. at the concessions table) or add value back
+    (e.g. a class was refunded). cents/tickets: negative uses, positive adds."""
+    err = require_permission('marquee', 'edit')
+    if err: return err
+    d = request.json or {}
+    conn = get_db()
+    try:
+        c = fetchone(conn, 'SELECT * FROM gift_certificates WHERE id=%s FOR UPDATE', (cid,))
+        if not c or c['status'] in ('void', 'pending'):
+            return jsonify({'error': "This certificate can't be changed."}), 400
+        note = (d.get('note') or '').strip()[:300]
+        me = fetchone(conn, 'SELECT name FROM users WHERE id=%s', (session.get('user_id'),)) or {}
+        if c['kind'] == 'amount':
+            delta = int(round(float(d.get('amount') or 0) * 100))
+            if not delta:
+                return jsonify({'error': 'Enter an amount'}), 400
+            if delta < 0 and -delta > int(c['balance_cents'] or 0):
+                return jsonify({'error': f"Only {_m(c['balance_cents'])} is left on it."}), 400
+            execute(conn, '''UPDATE gift_certificates SET balance_cents=balance_cents+%s,
+                status=CASE WHEN balance_cents+%s <= 0 THEN 'used' ELSE 'active' END WHERE id=%s''', (delta, delta, cid))
+            cents_used, tix_used = -delta, 0
+        elif c['kind'] == 'show':
+            delta = int(d.get('tickets') or 0)
+            if not delta:
+                return jsonify({'error': 'Enter a number of tickets'}), 400
+            if delta < 0 and -delta > int(c['tickets_left'] or 0):
+                return jsonify({'error': f"Only {c['tickets_left']} tickets are left on it."}), 400
+            execute(conn, '''UPDATE gift_certificates SET tickets_left=tickets_left+%s,
+                status=CASE WHEN tickets_left+%s <= 0 THEN 'used' ELSE 'active' END WHERE id=%s''', (delta, delta, cid))
+            cents_used, tix_used = 0, -delta
+        else:
+            use = d.get('mark') == 'used'
+            execute(conn, 'UPDATE gift_certificates SET status=%s WHERE id=%s', ('used' if use else 'active', cid))
+            cents_used, tix_used = 0, 0
+        execute(conn, '''INSERT INTO gift_certificate_uses (id, cert_id, status, cents, tickets, context, description, settled_at, by_name)
+            VALUES (%s,%s,'adjust',%s,%s,'staff',%s,NOW(),%s)''',
+            (str(uuid.uuid4()), cid, cents_used, tix_used, note or ('Used by hand' if (cents_used > 0 or tix_used > 0 or d.get('mark') == 'used') else 'Added back'),
+             me.get('name') or ''))
+        conn.commit()
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
+@app.route('/api/marquee/gift-certificates/<cid>/void', methods=['POST'])
+def gift_staff_void(cid):
+    err = require_permission('marquee', 'edit')
+    if err: return err
+    d = request.json or {}
+    conn = get_db()
+    try:
+        me = fetchone(conn, 'SELECT name FROM users WHERE id=%s', (session.get('user_id'),)) or {}
+        for u in fetchall(conn, "SELECT id FROM gift_certificate_uses WHERE cert_id=%s AND status='held'", (cid,)) or []:
+            gc_release(conn, u['id'], 'certificate voided')
+        execute(conn, "UPDATE gift_certificates SET status='void', voided_at=NOW(), voided_by=%s, void_reason=%s WHERE id=%s",
+                (me.get('name') or '', (d.get('reason') or '').strip()[:300], cid))
+        conn.commit()
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
+@app.route('/api/marquee/gift-settings', methods=['PUT'])
+def gift_staff_settings():
+    err = require_permission('marquee', 'edit')
+    if err: return err
+    d = request.json or {}
+    conn = get_db()
+    try:
+        s = gift_settings(conn)
+        for k, v in d.items():
+            if k not in GIFT_DEFAULTS:
+                continue
+            if isinstance(GIFT_DEFAULTS[k], bool):
+                s[k] = bool(v)
+            elif k == 'amounts':
+                s[k] = sorted({int(float(x)) for x in (v or []) if str(x).strip() and float(x) > 0})[:6]
+            else:
+                try:
+                    s[k] = max(0, int(v))
+                except Exception:
+                    pass
+        _set_setting(conn, 'gift_cert_settings', json.dumps(s))
+        conn.commit()
+        return jsonify({'ok': True, 'settings': s})
     finally:
         conn.close()
 

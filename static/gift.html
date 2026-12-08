@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gift Certificates – Horizon West Theater Company</title>
+<meta name="description" content="Give the gift of live theater. Redeemable toward classes and performance tickets at Horizon West Theater Company, with no expiration date.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700;800&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+:root{--teal:#145466;--teal-dark:#0d3d4d;--teal-light:#e6f1f3;--bg:#f4f8f9;--border:#d6e2e5;--muted:#5b6b70;--text:#14262b;--gold:#c8962e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);font-family:Inter,-apple-system,Segoe UI,sans-serif;color:var(--text)}
+.hero{background:var(--teal-dark);color:#fff;text-align:center;padding:38px 16px 64px}
+.hero img{height:72px;max-width:80%;display:block;margin:0 auto 6px}
+.hero .org{font-size:12px;letter-spacing:3px;text-transform:uppercase;color:#9cc5cf;font-weight:700}
+.hero h1{font-family:'Playfair Display',Georgia,serif;font-size:36px;margin:12px 0 6px}
+.hero p{margin:0 auto;max-width:520px;color:#cfe3e8;font-size:15px;line-height:1.5}
+.wrap{max-width:640px;margin:-40px auto 40px;padding:0 16px}
+.card{background:#fff;border-radius:16px;box-shadow:0 6px 24px rgba(13,61,77,.10);padding:24px;margin-bottom:18px}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.6px;color:var(--teal-dark);margin:0 0 12px;font-weight:800}
+.kinds{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:20px}
+.kind{border:2px solid var(--border);border-radius:12px;padding:14px;cursor:pointer;text-align:left;background:#fff;font-family:inherit;color:inherit}
+.kind b{display:block;font-size:15px;margin-bottom:3px}
+.kind span{font-size:12.5px;color:var(--muted);line-height:1.4}
+.kind.on{border-color:var(--teal);background:var(--teal-light)}
+.amts{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.amt{border:2px solid var(--border);background:#fff;border-radius:10px;padding:10px 16px;font-weight:700;font-size:15px;cursor:pointer;font-family:inherit}
+.amt.on{border-color:var(--teal);background:var(--teal-light);color:var(--teal-dark)}
+label{display:block;font-size:12px;font-weight:700;color:var(--muted);margin:12px 0 4px}
+input,textarea,select{width:100%;padding:11px 12px;border:1.5px solid var(--border);border-radius:10px;font-family:inherit;font-size:15px;background:#fff}
+input:focus,textarea:focus{outline:2px solid var(--teal);border-color:var(--teal)}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@media(max-width:520px){.row{grid-template-columns:1fr}.hero h1{font-size:28px}}
+.check{display:flex;align-items:center;gap:8px;font-size:14px;margin:14px 0 4px;cursor:pointer}
+.check input{width:auto}
+.btn{display:block;width:100%;background:var(--teal);color:#fff;border:none;border-radius:12px;padding:15px;font-size:16px;font-weight:800;cursor:pointer;margin-top:18px;font-family:inherit}
+.btn:disabled{opacity:.6;cursor:default}
+.total{display:flex;justify-content:space-between;align-items:baseline;margin-top:18px;padding-top:14px;border-top:1px solid var(--border);font-size:15px}
+.total b{font-size:22px;color:var(--teal-dark)}
+.err{color:#b91c1c;font-size:13.5px;margin-top:10px;min-height:1em}
+.note{font-size:12.5px;color:var(--muted);line-height:1.5;margin-top:6px}
+.ok{text-align:center}
+.ok .code{display:inline-block;margin:14px 0;padding:12px 18px;border:2px dashed var(--teal);border-radius:10px;font-family:ui-monospace,Menlo,monospace;font-size:20px;font-weight:800;letter-spacing:2px;color:var(--teal-dark)}
+.bal{display:flex;gap:8px}
+.bal input{flex:1}
+.bal button{background:#fff;color:var(--teal);border:2px solid var(--teal);border-radius:10px;padding:0 16px;font-weight:700;cursor:pointer;font-family:inherit}
+.how li{margin-bottom:6px;font-size:14px;line-height:1.5}
+.hide{display:none}
+</style>
+</head>
+<body>
+<div class="hero">
+  <img src="/email-logo.png" alt="Horizon West Theater Company">
+  <h1>Gift Certificates</h1>
+  <p>Give the gift of live theater. Redeemable toward classes and performance tickets at Horizon West Theater Company, with no expiration date.</p>
+</div>
+<div class="wrap">
+
+  <div class="card ok hide" id="thanks"></div>
+
+  <div class="card" id="buy">
+    <h2>Choose a gift</h2>
+    <div class="kinds" id="kinds"></div>
+
+    <div id="k-amount" class="hide">
+      <div class="amts" id="amts"></div>
+      <label for="amt-other">Or another amount</label>
+      <input id="amt-other" type="number" min="1" step="1" inputmode="numeric" placeholder="$" oninput="pickAmount(null)">
+      <div class="note">Redeemable toward classes and performance tickets. Any unused balance remains on the certificate for future use.</div>
+    </div>
+    <div id="k-class" class="hide"><div class="note" id="class-note"></div></div>
+    <div id="k-show" class="hide">
+      <label for="tix">How many tickets?</label>
+      <select id="tix" onchange="refresh()"></select>
+      <div class="note" id="show-note"></div>
+    </div>
+
+    <h2 style="margin-top:24px">Who's it for?</h2>
+    <label class="check"><input type="checkbox" id="to-me" onchange="refresh()"> It's for me</label>
+    <div id="rec">
+      <div class="row">
+        <div><label for="r-name">Their name</label><input id="r-name" autocomplete="off"></div>
+        <div><label for="r-email">Their email</label><input id="r-email" type="email" autocomplete="off"></div>
+      </div>
+      <div class="note">We'll email it to them as soon as you pay. You'll get a copy too, so you can print it instead.</div>
+      <label for="msg">A note (optional)</label>
+      <textarea id="msg" rows="2" maxlength="600" placeholder="Happy birthday! Break a leg."></textarea>
+    </div>
+
+    <h2 style="margin-top:24px">Your info</h2>
+    <div class="row">
+      <div><label for="p-name">Your name</label><input id="p-name" autocomplete="name"></div>
+      <div><label for="p-email">Your email</label><input id="p-email" type="email" autocomplete="email"></div>
+    </div>
+
+    <div class="total"><span>Total</span><b id="total">$0</b></div>
+    <div class="err" id="err"></div>
+    <button class="btn" id="pay" onclick="buy()">Continue to payment</button>
+  </div>
+
+  <div class="card">
+    <h2>Have one? Check what's left</h2>
+    <div class="bal"><input id="bal-code" placeholder="GIFT-XXXX-XXXX-XXXX" autocapitalize="characters"><button onclick="checkBal()">Check</button></div>
+    <div id="bal-out" class="note" style="font-size:14px"></div>
+    <h2 style="margin-top:22px">How to use it</h2>
+    <ul class="how">
+      <li>Sign up for a class or get show tickets at hwtco.org.</li>
+      <li>Type your gift code in the <b>promo code</b> box at checkout.</li>
+      <li>If it doesn't cover everything, you pay the rest by card.</li>
+    </ul>
+  </div>
+</div>
+<script>
+var S = null, kind = null, amount = null
+function $(id){ return document.getElementById(id) }
+function money(c){ c = Math.round(c||0); return '$' + (c % 100 ? (c/100).toFixed(2) : (c/100).toLocaleString()) }
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c] }) }
+async function api(u, b){
+  try {
+    var r = await fetch(u, b ? {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(b)} : {})
+    return await r.json()
+  } catch(e){ return {error: 'Something went wrong. Please try again.'} }
+}
+function pickKind(k){
+  kind = k
+  document.querySelectorAll('.kind').forEach(function(b){ b.classList.toggle('on', b.dataset.k === k) })
+  ;['amount','class','show'].forEach(function(x){ $('k-'+x).classList.toggle('hide', x !== k) })
+  refresh()
+}
+function pickAmount(a){
+  amount = a
+  if(a !== null) $('amt-other').value = ''
+  document.querySelectorAll('.amt').forEach(function(b){ b.classList.toggle('on', +b.dataset.a === a) })
+  refresh()
+}
+function totalCents(){
+  if(kind === 'amount'){ var v = amount !== null ? amount : parseFloat($('amt-other').value); return v > 0 ? Math.round(v*100) : 0 }
+  if(kind === 'class') return S.class_price_cents
+  if(kind === 'show') return S.show_price_cents * (+$('tix').value || 1)
+  return 0
+}
+function refresh(){
+  $('rec').classList.toggle('hide', $('to-me').checked)
+  $('total').textContent = money(totalCents())
+}
+async function init(){
+  var q = new URLSearchParams(location.search)
+  if(q.get('thanks')) showThanks(q.get('thanks'), 0)
+  S = await api('/api/public/gift-certificates/options')
+  if(!S || S.error || !S.online){
+    $('buy').innerHTML = '<h2>Gift certificates</h2><p style="font-size:14px">Gift certificates aren’t sold online right now. Please contact us and we’ll set one up for you.</p>'
+    return
+  }
+  var k = [['amount','Any amount','A balance redeemable toward classes and performances']]
+  if(S.class_enabled && S.class_price_cents) k.push(['class','One class', money(S.class_price_cents) + ' · one class' + (S.class_cap_cents ? ' up to ' + money(S.class_cap_cents) : '')])
+  if(S.show_enabled && S.show_price_cents) k.push(['show','Show tickets', money(S.show_price_cents) + ' per ticket · any show'])
+  $('kinds').innerHTML = k.map(function(x){ return '<button class="kind" data-k="'+x[0]+'" onclick="pickKind(\''+x[0]+'\')"><b>'+x[1]+'</b><span>'+esc(x[2])+'</span></button>' }).join('')
+  $('amts').innerHTML = (S.amounts||[]).map(function(a){ return '<button class="amt" data-a="'+a+'" onclick="pickAmount('+a+')">$'+a+'</button>' }).join('')
+  $('amt-other').min = S.custom_min; $('amt-other').max = S.custom_max
+  $('class-note').innerHTML = 'Good for one class registration' + (S.class_cap_cents ? ' for a class that costs up to <b>' + money(S.class_cap_cents) + '</b>' : '') + '. It covers one person for one class.'
+  var opts = ''; for(var i=1;i<=(S.show_max_tickets||10);i++) opts += '<option value="'+i+'">'+i+' ticket'+(i>1?'s':'')+'</option>'
+  $('tix').innerHTML = opts; $('tix').value = '2'
+  $('show-note').innerHTML = 'Good for tickets to any HWTC show' + (S.show_cap_cents ? ', up to ' + money(S.show_cap_cents) + ' a ticket' : '') + '. They can use them all at once or over time.'
+  pickKind('amount'); if((S.amounts||[]).length) pickAmount(S.amounts[Math.min(1, S.amounts.length-1)])
+}
+async function buy(){
+  $('err').textContent = ''
+  var me = $('to-me').checked
+  var body = {kind: kind, amount: totalCents()/100, tickets: +$('tix').value || 1, to_me: me,
+    recipient_name: $('r-name').value.trim(), recipient_email: $('r-email').value.trim(), message: $('msg').value.trim(),
+    purchaser_name: $('p-name').value.trim(), purchaser_email: $('p-email').value.trim()}
+  if(kind === 'amount' && !(body.amount >= S.custom_min && body.amount <= S.custom_max)){ $('err').textContent = 'Choose an amount from $'+S.custom_min+' to $'+S.custom_max+'.'; return }
+  if(!me && (!body.recipient_name || body.recipient_email.indexOf('@') < 1)){ $('err').textContent = 'Add who it’s for and their email, or check “It’s for me”.'; return }
+  if(!body.purchaser_name || body.purchaser_email.indexOf('@') < 1){ $('err').textContent = 'Add your name and email.'; return }
+  $('pay').disabled = true; $('pay').textContent = 'One moment…'
+  var r = await api('/api/public/gift-certificates/buy', body)
+  if(r && r.payment_url){ location.href = r.payment_url; return }
+  $('err').textContent = (r && r.error) || 'Something went wrong. Please try again.'
+  $('pay').disabled = false; $('pay').textContent = 'Continue to payment'
+}
+async function showThanks(id, n){
+  $('thanks').classList.remove('hide')
+  var r = await api('/api/public/gift-certificates/order/' + encodeURIComponent(id))
+  if(!r || r.error){ $('thanks').innerHTML = '<p>We couldn’t find that order.</p>'; return }
+  if(r.status === 'pending'){
+    $('thanks').innerHTML = '<h2>Thank you!</h2><p style="font-size:14px">We’re confirming your payment…</p>'
+    if(n < 20) setTimeout(function(){ showThanks(id, n+1) }, 3000)
+    else $('thanks').innerHTML = '<h2>Thank you!</h2><p style="font-size:14px">Your payment is still going through. We’ll email the gift certificate as soon as it does.</p>'
+    return
+  }
+  $('thanks').innerHTML = '<h2>Thank you!</h2><div style="font-size:15px">' + esc(r.describe) + '</div><div class="code">' + esc(r.code) + '</div>'
+    + '<p style="font-size:14px;line-height:1.5">' + (r.to_me ? 'We emailed it to you.' : 'We emailed it to <b>' + esc(r.recipient_name) + '</b> at ' + esc(r.recipient_email) + ', and sent you a copy.') + '</p>'
+    + '<a href="/gift/' + encodeURIComponent(r.code) + '" style="color:var(--teal);font-weight:700">View or print it</a>'
+  $('buy').classList.add('hide')
+}
+async function checkBal(){
+  var c = $('bal-code').value.trim(); if(!c) return
+  var r = await api('/api/public/gift-certificates/check', {code: c})
+  $('bal-out').innerHTML = (r && !r.error) ? '<b>' + esc(r.describe) + '</b> · ' + esc(r.remaining) : '<span style="color:#b91c1c">' + esc((r && r.error) || 'Not found') + '</span>'
+}
+init()
+</script>
+</body>
+</html>

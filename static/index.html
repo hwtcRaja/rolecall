@@ -1881,6 +1881,7 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
       <button class="marquee-tab" data-tab="registrations" style="padding:6px 16px;font-size:13px;font-weight:500;border-radius:8px;border:none;background:transparent;color:var(--text-muted);cursor:pointer">Registrations</button>
       <button class="marquee-tab" data-tab="orders" style="padding:6px 16px;font-size:13px;font-weight:500;border-radius:8px;border:none;background:transparent;color:var(--text-muted);cursor:pointer">Orders</button>
       <button class="marquee-tab" data-tab="discounts" style="padding:6px 16px;font-size:13px;font-weight:500;border-radius:8px;border:none;background:transparent;color:var(--text-muted);cursor:pointer">Promotions</button>
+      <button class="marquee-tab" data-tab="gifts" style="padding:6px 16px;font-size:13px;font-weight:500;border-radius:8px;border:none;background:transparent;color:var(--text-muted);cursor:pointer">Gift Certificates</button>
       <button class="marquee-tab" data-tab="donations" style="padding:6px 16px;font-size:13px;font-weight:500;border-radius:8px;border:none;background:transparent;color:var(--text-muted);cursor:pointer">Donations</button>
     </div>
     <div id="marquee-tab-dashboard"></div>
@@ -1892,6 +1893,7 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
     <div id="marquee-tab-orders" style="display:none"></div>
     <div id="marquee-tab-registrations" style="display:none"></div>
     <div id="marquee-tab-discounts" style="display:none"></div>
+    <div id="marquee-tab-gifts" style="display:none"></div>
     <div id="marquee-tab-donations" style="display:none"></div>
   </div>
 </section>
@@ -38516,6 +38518,7 @@ async function renderMarqueeTab(tab, filterValue){
   else if(tab==='registrations') await renderMarqueeRegistrations(el, filterValue)
   else if(tab==='orders') await renderMarqueeOrders(el)
   else if(tab==='discounts') await renderMarqueeDiscounts(el)
+  else if(tab==='gifts') await renderMarqueeGifts(el)
   else if(tab==='donations') await renderMarqueeDonations(el)
 }
 
@@ -40027,6 +40030,195 @@ async function toggleTicketPromo(id, on){
 async function deleteTicketPromo(id){
   if(!confirm('Delete this code? If it has been used it will be turned off instead, so order history stays intact.')) return
   await api('/api/marquee/ticket-promo-codes/'+id,'DELETE'); renderMarqueeTab('discounts')
+}
+
+// ── Marquee → Gift Certificates ──
+var _gcData = null, _gcFilter = 'open'
+async function renderMarqueeGifts(el){
+  var d = await api('/api/marquee/gift-certificates')
+  if(!d || d.error){ el.innerHTML = '<div class="card" style="padding:20px">'+escHtml((d&&d.error)||'Could not load')+'</div>'; return }
+  _gcData = d
+  var t = d.totals || {}, edit = canEdit('marquee')
+  var pill = function(k, label){ var on = _gcFilter===k; return '<span onclick="_gcFilter=\''+k+'\';renderMarqueeTab(\'gifts\')" style="padding:5px 12px;border-radius:20px;font-size:12px;font-weight:700;cursor:pointer;border:1.5px solid '+(on?'var(--teal)':'var(--border)')+';background:'+(on?'var(--teal-light,#e6f1f3)':'var(--surface)')+';color:'+(on?'var(--teal-dark)':'var(--text-muted)')+'">'+label+'</span>' }
+  var stat = function(v, l){ return '<div style="flex:1;min-width:140px;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:14px 16px"><div style="font-size:20px;font-weight:800;color:var(--teal-dark)">'+v+'</div><div style="font-size:12px;color:var(--text-muted)">'+l+'</div></div>' }
+  el.innerHTML = '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">'
+      + stat(_money(t.balance_cents||0), 'Unused dollar balances')
+      + stat(t.open_class||0, 'Unused class certificates')
+      + stat(t.open_tickets||0, 'Unused show tickets')
+    + '</div>'
+    + '<div class="card" style="margin-bottom:16px"><div class="card-header" style="padding:14px 20px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">'
+    + '<div><div style="font-size:14px;font-weight:700;color:#0d3d4d">Gift Certificates</div>'
+    + '<div style="font-size:12px;color:var(--text-muted);margin-top:2px">People buy them at <a href="/gift" target="_blank">rolecall.hwtco.org/gift</a> and use them by typing the code in the promo code box at checkout.</div></div>'
+    + '<div style="display:flex;gap:6px">' + (edit ? '<button class="btn btn-secondary btn-sm" onclick="openGiftSettings()">Online sales</button><button class="btn btn-primary btn-sm" onclick="openGiftCreate()">+ Make one</button>' : '') + '</div></div>'
+    + '<div style="padding:12px 20px 0;display:flex;gap:6px;flex-wrap:wrap;align-items:center">' + pill('open','Has value left') + pill('used','Used up') + pill('all','All')
+    + '<input id="gc-search" placeholder="Search name, email or code" oninput="renderMarqueeGiftList()" style="margin-left:auto;padding:6px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-size:13px;min-width:200px;font-family:inherit"/></div>'
+    + '<div id="gc-list" style="padding:10px 20px 16px"></div></div>'
+  renderMarqueeGiftList()
+}
+function renderMarqueeGiftList(){
+  var el = document.getElementById('gc-list'); if(!el || !_gcData) return
+  var q = ((document.getElementById('gc-search')||{}).value||'').trim().toLowerCase()
+  var rows = (_gcData.certificates||[]).filter(function(c){
+    if(_gcFilter==='open' && c.status!=='active' && c.status!=='pending') return false
+    if(_gcFilter==='used' && c.status!=='used' && c.status!=='void') return false
+    if(q && [c.code,c.recipient_name,c.recipient_email,c.purchaser_name,c.purchaser_email].join(' ').toLowerCase().indexOf(q)<0) return false
+    return true
+  })
+  if(!rows.length){ el.innerHTML = '<div style="font-size:13px;color:var(--text-muted);padding:14px 0">Nothing here.</div>'; return }
+  var badge = function(c){
+    var m = {active:['#dcfce7','#166534'], used:['#f3f4f6','#6b7280'], void:['#fee2e2','#991b1b'], pending:['#fef3c7','#92400e']}[c.status]||['#f3f4f6','#6b7280']
+    return '<span style="font-size:11px;font-weight:700;padding:2px 9px;border-radius:999px;background:'+m[0]+';color:'+m[1]+';white-space:nowrap">'+escHtml(c.status==='active'?c.remaining:c.status==='pending'?'Not paid yet':c.status==='void'?'Voided':'Used')+'</span>'
+  }
+  el.innerHTML = rows.map(function(c){
+    var who = c.recipient_name || c.purchaser_name || ''
+    var from = c.purchaser_name && c.purchaser_name !== c.recipient_name ? ' · from '+escHtml(c.purchaser_name) : ''
+    var src = c.source==='online' ? 'Bought online' : ({cash:'Sold (cash)',check:'Sold (check)',card:'Sold (card)',donated:'Donated',comp:'Comp',other:'Made by staff'}[c.paid_how]||'Made by staff')
+    return '<div onclick="openGiftDetail(\''+c.id+'\')" style="display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--border);cursor:pointer;flex-wrap:wrap">'
+      + '<div style="flex:1;min-width:200px"><div style="font-size:13.5px;font-weight:700">'+escHtml(c.describe)+(who?' <span style="font-weight:500;color:var(--text-muted)">for '+escHtml(who)+'</span>':'')+'</div>'
+      + '<div style="font-size:12px;color:var(--text-muted);margin-top:2px"><code style="font-size:11.5px">'+escHtml(c.code)+'</code>'+from+' · '+escHtml(src)+' · '+escHtml(formatDate(String(c.created_at||'').slice(0,10)))+'</div></div>'
+      + badge(c) + '</div>'
+  }).join('')
+}
+function _gcInp(id, ph, type, val){ return '<input id="'+id+'" type="'+(type||'text')+'" placeholder="'+(ph||'')+'" value="'+escHtml(val==null?'':String(val))+'" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box"/>' }
+function _gcLbl(t){ return '<div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin:12px 0 4px">'+t+'</div>' }
+function openGiftCreate(){
+  var s = (_gcData||{}).settings || {}
+  showAdHocModal('gc-create', 'Make a gift certificate',
+    _gcLbl('What is it?')
+    + '<select id="gcc-kind" onchange="gcKindChanged()" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-size:13px;font-family:inherit">'
+    + '<option value="amount">Dollar amount</option><option value="class">One class</option><option value="show">Show tickets</option></select>'
+    + '<div id="gcc-amount">'+_gcLbl('Amount ($)')+_gcInp('gcc-amt','50','number')+'</div>'
+    + '<div id="gcc-tix" style="display:none">'+_gcLbl('Number of tickets')+_gcInp('gcc-tickets','2','number',2)+'</div>'
+    + '<div id="gcc-capw" style="display:none">'+_gcLbl('<span id="gcc-cap-lbl">Good for a class costing up to ($)</span>')+_gcInp('gcc-cap','','number')+'</div>'
+    + _gcLbl('Who is it for?')
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'+_gcInp('gcc-rname','Name')+_gcInp('gcc-remail','Email (optional)','email')+'</div>'
+    + _gcLbl('From (optional)')
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'+_gcInp('gcc-pname','Name')+_gcInp('gcc-pemail','Email','email')+'</div>'
+    + _gcLbl('Note on the certificate (optional)')+_gcInp('gcc-msg','e.g. Thank you for volunteering!')
+    + _gcLbl('How was it paid for?')
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><select id="gcc-how" onchange="document.getElementById(\'gcc-pricew\').style.display=[\'donated\',\'comp\'].indexOf(this.value)>=0?\'none\':\'\'" style="padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-size:13px;font-family:inherit">'
+    + '<option value="cash">Sold — cash</option><option value="check">Sold — check</option><option value="card">Sold — card (Square reader)</option><option value="donated">Donated (raffle, auction)</option><option value="comp">Comp / thank-you</option><option value="other">Other</option></select>'
+    + '<div id="gcc-pricew">'+_gcInp('gcc-price','Amount paid ($)','number')+'</div></div>'
+    + _gcLbl('Staff note (optional)')+_gcInp('gcc-notes','e.g. Silent auction, spring gala')
+    + '<label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-top:12px;cursor:pointer"><input type="checkbox" id="gcc-send" checked/> Email it to them now (if there\'s an email)</label>'
+    + '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px"><button class="btn btn-secondary" onclick="closeAdHocModal(\'gc-create\')">Cancel</button><button class="btn btn-primary" onclick="saveGiftCreate()">Make it</button></div>', 520)
+  window._gcDefaults = s
+}
+function gcKindChanged(){
+  var k = document.getElementById('gcc-kind').value, s = window._gcDefaults || {}
+  document.getElementById('gcc-amount').style.display = k==='amount'?'':'none'
+  document.getElementById('gcc-tix').style.display = k==='show'?'':'none'
+  document.getElementById('gcc-capw').style.display = k==='amount'?'none':''
+  document.getElementById('gcc-cap-lbl').textContent = k==='class' ? 'Good for a class costing up to ($)' : 'Up to this much per ticket ($, blank for any)'
+  var cap = document.getElementById('gcc-cap')
+  if(!cap.value){ var v = k==='class' ? s.class_cap_cents : s.show_cap_cents; if(v) cap.value = (v/100) }
+}
+async function saveGiftCreate(){
+  var v = function(id){ return ((document.getElementById(id)||{}).value||'').trim() }
+  var body = {kind: v('gcc-kind'), amount: v('gcc-amt'), tickets: v('gcc-tickets'), cap: v('gcc-cap'),
+    recipient_name: v('gcc-rname'), recipient_email: v('gcc-remail'), purchaser_name: v('gcc-pname'), purchaser_email: v('gcc-pemail'),
+    message: v('gcc-msg'), paid_how: v('gcc-how'), price: ['donated','comp'].indexOf(v('gcc-how'))>=0 ? 0 : v('gcc-price'),
+    notes: v('gcc-notes'), send_email: document.getElementById('gcc-send').checked}
+  var r = await api('/api/marquee/gift-certificates','POST', body)
+  if(!r || r.error){ toast((r&&r.error)||'Error','error'); return }
+  closeAdHocModal('gc-create')
+  toast(r.emailed ? 'Made and emailed' : 'Made — code '+r.code, 'success')
+  await renderMarqueeTab('gifts')
+  openGiftDetail(r.id)
+}
+async function openGiftDetail(id){
+  var c = await api('/api/marquee/gift-certificates/'+id)
+  if(!c || c.error){ toast((c&&c.error)||'Error','error'); return }
+  var edit = canEdit('marquee') && c.status !== 'void' && c.status !== 'pending'
+  var row = function(l, v){ return v ? '<div style="display:flex;gap:10px;font-size:13px;padding:5px 0;border-bottom:1px solid var(--border)"><span style="width:110px;flex-shrink:0;color:var(--text-muted)">'+l+'</span><span>'+v+'</span></div>' : '' }
+  var useLine = function(u){
+    var what = u.cents ? _money(u.cents) : u.tickets ? u.tickets+' ticket'+(u.tickets>1?'s':'') : (c.kind==='class' ? 'the class' : '')
+    var st = {held:'<span style="color:#92400e">waiting on payment</span>', released:'<span style="color:var(--text-muted)">not used (checkout abandoned)</span>', applied:'', adjust:''}[u.status]||''
+    var verb = u.status==='adjust' ? ((u.cents<0||u.tickets<0||/added back/i.test(u.description||'')) ? 'Added back' : 'Used by hand') : 'Used'
+    if(u.status==='adjust' && (u.cents<0 || u.tickets<0)) what = u.cents ? _money(-u.cents) : (-u.tickets)+' ticket'+(-u.tickets>1?'s':'')
+    return '<div style="font-size:12.5px;padding:6px 0;border-bottom:1px solid var(--border)"><b>'+verb+(what?' '+escHtml(what):'')+'</b> '+(u.description?'· '+escHtml(u.description)+' ':'')+st
+      +'<div style="color:var(--text-muted);font-size:11.5px">'+escHtml(String(u.created_at||'').slice(0,16).replace('T',' '))+(u.by_name?' · '+escHtml(u.by_name):'')+'</div></div>'
+  }
+  var adjust = ''
+  if(edit){
+    if(c.kind==='class') adjust = c.status==='used'
+      ? '<button class="btn btn-secondary btn-sm" onclick="gcAdjust(\''+c.id+'\',{mark:\'active\'})">Make usable again</button>'
+      : '<button class="btn btn-secondary btn-sm" onclick="gcAdjust(\''+c.id+'\',{mark:\'used\'})">Mark used</button>'
+    else adjust = '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><input id="gcd-n" type="number" placeholder="'+(c.kind==='show'?'Tickets':'$')+'" style="width:90px;padding:7px 9px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-size:13px"/>'
+      + '<input id="gcd-note" placeholder="Note (e.g. used at concessions)" style="flex:1;min-width:140px;padding:7px 9px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-size:13px"/>'
+      + '<button class="btn btn-secondary btn-sm" onclick="gcAdjustN(\''+c.id+'\',\''+c.kind+'\',-1)">Use</button><button class="btn btn-secondary btn-sm" onclick="gcAdjustN(\''+c.id+'\',\''+c.kind+'\',1)">Add back</button></div>'
+  }
+  showAdHocModal('gc-detail', c.describe,
+    '<div style="text-align:center;margin-bottom:14px"><div style="font-family:monospace;font-size:20px;font-weight:800;letter-spacing:2px;color:var(--teal-dark)">'+escHtml(c.code)+'</div>'
+    + '<div style="font-size:13px;color:var(--text-muted);margin-top:4px">'+escHtml(c.status==='void'?'Voided'+(c.void_reason?' — '+c.void_reason:''):c.remaining)+'</div></div>'
+    + row('For', escHtml(c.recipient_name||'')+(c.recipient_email?' &lt;'+escHtml(c.recipient_email)+'&gt;':''))
+    + row('From', escHtml(c.purchaser_name||'')+(c.purchaser_email?' &lt;'+escHtml(c.purchaser_email)+'&gt;':''))
+    + row('Note', escHtml(c.message||''))
+    + row('Paid', c.source==='online' ? 'Online by card, '+_money(c.price_cents) : escHtml(({cash:'Cash',check:'Check',card:'Card',donated:'Donated',comp:'Comp',other:'Other'}[c.paid_how]||''))+(c.price_cents?', '+_money(c.price_cents):''))
+    + row('Made', escHtml(String(c.created_at||'').slice(0,10))+(c.created_by?' by '+escHtml(c.created_by):''))
+    + row('Emailed', c.sent_at ? escHtml(String(c.sent_at).slice(0,10))+' to '+escHtml(c.sent_to||'') : '')
+    + row('Staff note', escHtml(c.notes||''))
+    + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin:14px 0">'
+    + '<a class="btn btn-secondary btn-sm" href="/gift/'+encodeURIComponent(c.code)+'" target="_blank">View / print</a>'
+    + (edit ? '<button class="btn btn-secondary btn-sm" onclick="gcSend(\''+c.id+'\',\''+escHtml(c.recipient_email||'')+'\')">Email it'+(c.sent_at?' again':'')+'</button>' : '')
+    + (edit ? '<button class="btn btn-secondary btn-sm" style="color:#991b1b" onclick="gcVoid(\''+c.id+'\')">Void</button>' : '')
+    + '</div>'
+    + (adjust ? _gcLbl(c.kind==='class'?'Change':'Use some by hand, or add some back') + adjust : '')
+    + _gcLbl('History') + ((c.uses||[]).length ? c.uses.map(useLine).join('') : '<div style="font-size:12.5px;color:var(--text-muted)">Not used yet.</div>'), 520)
+}
+async function gcAdjust(id, body){
+  var r = await api('/api/marquee/gift-certificates/'+id+'/adjust','POST', body)
+  if(!r || r.error){ toast((r&&r.error)||'Error','error'); return }
+  toast('Updated','success'); await renderMarqueeTab('gifts'); openGiftDetail(id)
+}
+function gcAdjustN(id, kind, sign){
+  var n = parseFloat((document.getElementById('gcd-n')||{}).value)
+  if(!(n > 0)){ toast('Enter '+(kind==='show'?'a number of tickets':'an amount'),'error'); return }
+  var note = ((document.getElementById('gcd-note')||{}).value||'').trim()
+  gcAdjust(id, kind==='show' ? {tickets: sign*Math.round(n), note: note} : {amount: sign*n, note: note})
+}
+async function gcSend(id, email){
+  var to = prompt('Email it to:', email || '')
+  if(!to) return
+  var r = await api('/api/marquee/gift-certificates/'+id+'/send','POST',{email: to})
+  if(!r || r.error){ toast((r&&r.error)||'Error','error'); return }
+  toast('Sent','success'); openGiftDetail(id)
+}
+async function gcVoid(id){
+  var why = prompt('Void this gift certificate? It will stop working. Reason:')
+  if(why === null) return
+  var r = await api('/api/marquee/gift-certificates/'+id+'/void','POST',{reason: why})
+  if(!r || r.error){ toast((r&&r.error)||'Error','error'); return }
+  toast('Voided','success'); closeAdHocModal('gc-detail'); renderMarqueeTab('gifts')
+}
+function openGiftSettings(){
+  var s = (_gcData||{}).settings || {}
+  var d = function(c){ return c ? (c/100) : '' }
+  var chk = function(id, on, label){ return '<label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-top:12px;cursor:pointer;font-weight:700"><input type="checkbox" id="'+id+'"'+(on?' checked':'')+'/> '+label+'</label>' }
+  showAdHocModal('gc-settings', 'Selling gift certificates online',
+    chk('gcs-online', s.online, 'Sell gift certificates at /gift')
+    + '<div style="font-size:12px;color:var(--text-muted);margin-top:2px">Staff can always make them here, whether or not this is on.</div>'
+    + '<div style="border-top:1px solid var(--border);margin-top:14px;padding-top:4px">'
+    + _gcLbl('Dollar amounts to show ($, separated by commas)') + _gcInp('gcs-amts','25, 50, 100','text',(s.amounts||[]).join(', '))
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><div>'+_gcLbl('Smallest other amount ($)')+_gcInp('gcs-min','10','number',s.custom_min)+'</div><div>'+_gcLbl('Largest ($)')+_gcInp('gcs-max','500','number',s.custom_max)+'</div></div></div>'
+    + '<div style="border-top:1px solid var(--border);margin-top:14px">' + chk('gcs-class', s.class_enabled, 'Sell "one class" certificates')
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><div>'+_gcLbl('Price ($)')+_gcInp('gcs-cprice','','number',d(s.class_price_cents))+'</div><div>'+_gcLbl('For a class up to ($)')+_gcInp('gcs-ccap','','number',d(s.class_cap_cents))+'</div></div>'
+    + '<div style="font-size:12px;color:var(--text-muted);margin-top:4px">Covers one person for one class that costs up to this. If the class costs less, the difference isn\'t kept.</div></div>'
+    + '<div style="border-top:1px solid var(--border);margin-top:14px">' + chk('gcs-show', s.show_enabled, 'Sell show ticket certificates')
+    + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px"><div>'+_gcLbl('Price per ticket ($)')+_gcInp('gcs-sprice','','number',d(s.show_price_cents))+'</div><div>'+_gcLbl('Ticket up to ($)')+_gcInp('gcs-scap','Any','number',d(s.show_cap_cents))+'</div><div>'+_gcLbl('Most tickets')+_gcInp('gcs-smax','10','number',s.show_max_tickets)+'</div></div>'
+    + '<div style="font-size:12px;color:var(--text-muted);margin-top:4px">Leave "Ticket up to" blank so it covers any ticket.</div></div>'
+    + '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px"><button class="btn btn-secondary" onclick="closeAdHocModal(\'gc-settings\')">Cancel</button><button class="btn btn-primary" onclick="saveGiftSettings()">Save</button></div>', 520)
+}
+async function saveGiftSettings(){
+  var v = function(id){ return ((document.getElementById(id)||{}).value||'').trim() }
+  var c = function(id){ var n = parseFloat(v(id)); return n > 0 ? Math.round(n*100) : 0 }
+  var r = await api('/api/marquee/gift-settings','PUT',{
+    online: document.getElementById('gcs-online').checked, amounts: v('gcs-amts').split(/[,\s]+/).filter(Boolean),
+    custom_min: v('gcs-min'), custom_max: v('gcs-max'),
+    class_enabled: document.getElementById('gcs-class').checked, class_price_cents: c('gcs-cprice'), class_cap_cents: c('gcs-ccap'),
+    show_enabled: document.getElementById('gcs-show').checked, show_price_cents: c('gcs-sprice'), show_cap_cents: c('gcs-scap'), show_max_tickets: v('gcs-smax')})
+  if(!r || r.error){ toast((r&&r.error)||'Error','error'); return }
+  toast('Saved','success'); closeAdHocModal('gc-settings'); renderMarqueeTab('gifts')
 }
 
 async function renderMarqueeDiscounts(el){

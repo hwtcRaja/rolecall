@@ -32558,6 +32558,28 @@ def get_refund_requests():
     conn.close()
     return jsonify(rows)
 
+@app.route('/api/refund-requests/badge')
+def get_refund_requests_badge():
+    """Sidebar badge count for Refund Requests: new requests (Pending tab)
+    plus requests the board has fully signed off on that still need to be
+    processed through Square (Ready to Process tab, same test as
+    rrCanProcess in the front end). Requests waiting on the President or
+    Treasurer aren't counted — staff can't move those along."""
+    err = require_permission('refund_requests', 'view')
+    if err: return err
+    conn = get_db()
+    try:
+        row = fetchone(conn, """SELECT
+                COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END),0) AS pending,
+                COALESCE(SUM(CASE WHEN status='approved'
+                                   AND COALESCE(president_approved_by,'')<>''
+                                   AND COALESCE(treasurer_approved_by,'')<>''
+                                   AND COALESCE(square_order_id,'')<>'' THEN 1 ELSE 0 END),0) AS ready
+            FROM refund_requests""") or {}
+        return jsonify({'pending': int(row.get('pending') or 0), 'ready': int(row.get('ready') or 0)})
+    finally:
+        conn.close()
+
 @app.route('/api/orders/search', methods=['GET'])
 def search_orders_for_refund():
     """Unified search across everywhere a Square payment could have come

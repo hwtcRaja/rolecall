@@ -38017,6 +38017,12 @@ function rrStatusMeta(status){
    denied:{c:'#991b1b',bg:'#fee2e2',l:'Denied'}, processed:{c:'#1e40af',bg:'#dbeafe',l:'Processed'}}[status]
    || {c:'#6b7280',bg:'#f3f4f6',l:status||'Unknown'}
 }
+function rrBoardFlagText(r){
+  // requires_board_approval is set for any regular refund over $1,000 AND for every ticket refund
+  // (board approves all ticket refunds), so only say 'Over $1,000' when the amount actually is
+  if(!r || !r.requires_board_approval) return ''
+  return (parseInt(r.refund_amount_cents,10)||0) > 100000 ? 'Over $1,000' : 'Board approval required'
+}
 var RR_TYPE_LABELS = {refund:'Cash Refund', credit:'Account Credit', transfer:'Spot Transfer', find_replacement:'Help Find Replacement', ticket_exchange:'Ticket Exchange (another date)', ticket_refund:'Ticket Refund (needs Board approval)'}
 
 async function loadRefundRequestsPage(){
@@ -38064,7 +38070,7 @@ async function renderRefundRequestsList(){
      + '<div style="font-weight:700;font-size:14px">'+escHtml(r.participant_name||r.requester_name||'Unknown')+'</div>'
      + '<div style="font-size:12.5px;color:var(--text-muted);margin-top:1px">'+escHtml(r.program_name||'')+'</div>'
      + '<div style="font-size:11.5px;color:#9ca3af;margin-top:3px">'+escHtml(r.ref_number)+' · '+(RR_TYPE_LABELS[r.request_type]||r.request_type)+(r.requester_email?' · '+escHtml(r.requester_email):'')+'</div>'
-     + (r.requires_board_approval?'<div style="font-size:11px;color:#b45309;font-weight:700;margin-top:4px"> Over $1,000</div>':'')
+     + (rrBoardFlagText(r)?'<div style="font-size:11px;color:#b45309;font-weight:700;margin-top:4px"> '+rrBoardFlagText(r)+'</div>':'')
      + '<div style="font-size:11px;font-weight:600;margin-top:4px;color:'+(r.status==='processed'?'#9ca3af':(rrCanProcess(r)?'#166534':'#b45309'))+'">'
      + (r.status==='processed'?' Processed':(rrCanProcess(r)?' Ready to process':(r.status!=='approved'?' Not yet started':' Needs '+(!r.president_approved_by&&!r.treasurer_approved_by?'President + Treasurer':!r.president_approved_by?'President':'Treasurer')+' sign-off')))
      + '</div>'
@@ -38283,7 +38289,7 @@ async function openRefundRequestDetail(rid){
    + '</div>'
    + (rr.reason_detail?'<div style="margin-bottom:14px"><div style="color:var(--text-muted);font-size:11px;text-transform:uppercase;font-weight:700;margin-bottom:3px">Reason</div><div style="font-size:13px;background:var(--bg);padding:10px 12px;border-radius:8px">'+escHtml(rr.reason_detail)+'</div></div>':'')
    + (rr.request_type==='find_replacement' && (rr.replacement_name||rr.replacement_email)?'<div style="margin-bottom:14px;font-size:13px"><div style="color:var(--text-muted);font-size:11px;text-transform:uppercase;font-weight:700">Suggested Replacement</div>'+escHtml(rr.replacement_name||'')+' '+escHtml(rr.replacement_email||'')+'</div>':'')
-   + (rr.requires_board_approval?'<div style="margin-bottom:10px;padding:10px 12px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:12.5px;color:#92400e;font-weight:600"> Over $1,000</div>':'')
+   + (rrBoardFlagText(rr)?'<div style="margin-bottom:10px;padding:10px 12px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:12.5px;color:#92400e;font-weight:600"> '+rrBoardFlagText(rr)+'</div>':'')
    + '<div id="rr-detail-order-section" style="margin-bottom:14px"></div>'
    + '<div class="form-row">' + rrAmountControlHtml('rr-detail', rrParseAmountPaid(rr.amount_paid)) + '</div>'
    + '<div class="form-group"><label>Internal Notes</label><textarea id="rr-detail-notes" rows="3" style="width:100%;padding:9px 12px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;resize:none;box-sizing:border-box">'+escHtml(rr.admin_notes||'')+'</textarea></div>'

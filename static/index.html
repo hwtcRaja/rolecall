@@ -725,7 +725,7 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
         <div class="nav-item" onclick="navTo('talent',this)"><span class="nav-icon" id="ni-talent"></span>Talent Database</div>
         <div class="nav-section">Box Office &amp; Patrons</div>
         <div class="nav-item" onclick="navTo('marquee',this)"><span class="nav-icon" id="ni-marquee"></span>Marquee</div>
-        <div class="nav-item" onclick="navTo('refund-requests',this)" style="padding-left:28px"><span class="nav-icon" id="ni-refund-requests"></span>Refund Requests</div>
+        <div class="nav-item" onclick="navTo('refund-requests',this)" style="padding-left:28px"><span class="nav-icon" id="ni-refund-requests"></span>Refund Requests<span class="nav-badge" id="refund-req-badge" style="display:none">0</span></div>
         <div class="nav-item" onclick="navTo('patrons',this)"><span class="nav-icon" id="ni-patrons"></span>Patrons</div>
         <div class="nav-section">Education &amp; Programming</div>
         <div class="nav-item" onclick="navTo('youth',this)"><span class="nav-icon" id="ni-youth"></span>Participants</div>
@@ -4853,6 +4853,10 @@ async function loginSuccess(user){
  refreshInboxNavBadge()
  if(canView('proposals')) refreshProposalsNavBadge()
  if(!window._inboxBadgeTimer) window._inboxBadgeTimer = setInterval(refreshInboxNavBadge, 120000)
+ if(canView('refund_requests')){
+  refreshRefundRequestsNavBadge()
+  if(!window._rrBadgeTimer) window._rrBadgeTimer = setInterval(refreshRefundRequestsNavBadge, 120000)
+ }
  // Deep-link support — a link like #refund-requests (used in email
  // notifications) should actually land there instead of always dumping
  // everyone on the dashboard regardless of what URL they followed.
@@ -9624,6 +9628,21 @@ function onInboxSearchInput(){
 
 // Sidebar badge: number of Open tickets (with unread in the tooltip),
 // loaded at login and every 2 minutes, not just when the Inbox is opened
+// Refund Requests badge: requests staff need to act on — new (Pending tab)
+// plus fully signed off by the board and ready to send through Square
+// (Ready to Process tab). Requests waiting on the President/Treasurer
+// aren't counted, since staff can't move those along.
+async function refreshRefundRequestsNavBadge(){
+ var badge = document.getElementById('refund-req-badge'); if(!badge) return
+ try{
+  var r = await api('/api/refund-requests/badge')
+  if(!r || r.error) return
+  var n = (r.pending||0) + (r.ready||0)
+  badge.textContent = n
+  badge.title = (r.pending||0)+' new · '+(r.ready||0)+' ready to process'
+  badge.style.display = n ? '' : 'none'
+ }catch(e){}
+}
 async function refreshProposalsNavBadge(){
   try{ var d = await api('/api/proposals'); if(d && !d.error){ _prop.list = d.proposals; _prop.meta = d; updateProposalsBadge() } }catch(e){}
 }
@@ -38026,6 +38045,7 @@ function rrBoardFlagText(r){
 var RR_TYPE_LABELS = {refund:'Cash Refund', credit:'Account Credit', transfer:'Spot Transfer', find_replacement:'Help Find Replacement', ticket_exchange:'Ticket Exchange (another date)', ticket_refund:'Ticket Refund (needs Board approval)'}
 
 async function loadRefundRequestsPage(){
+ refreshRefundRequestsNavBadge()
  var newBtn = document.getElementById('rr-new-btn')
  if(newBtn) newBtn.style.display = canEdit('refund_requests') ? '' : 'none'
  var tabs = document.getElementById('rr-status-tabs')

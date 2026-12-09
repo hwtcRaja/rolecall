@@ -4419,7 +4419,18 @@ def _refund_request_email_details_html(rr):
     if rr.get('request_type') == 'find_replacement' and (rr.get('replacement_name') or rr.get('replacement_email')):
         replacement_block = (f'<div style="font-size:13.5px;color:#374151;margin:0 0 14px">'
             f'<strong>Suggested Replacement:</strong> {rr.get("replacement_name","")} {rr.get("replacement_email","")}</div>')
-    return rows + reason_block + replacement_block
+    # Staff's Internal Notes from the request — the board signs off from
+    # these emails, so they need the staff context too. This helper is only
+    # used for the President/Treasurer emails, never anything sent to the
+    # requester, so internal notes stay internal.
+    notes_block = ''
+    notes = (rr.get('admin_notes') or '').strip()
+    if notes:
+        notes_html = _html_esc(notes).replace('\n', '<br>')
+        notes_block = (f'<div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:12px 14px;margin:0 0 14px;font-size:13.5px;color:#374151">'
+            f'<div style="font-weight:700;margin-bottom:4px;color:#92400e">Internal Notes (staff only)</div>'
+            f'<div>{notes_html}</div></div>')
+    return rows + reason_block + replacement_block + notes_block
 
 
 def notify_reviewer_ready_to_process(conn, refund_request_id):

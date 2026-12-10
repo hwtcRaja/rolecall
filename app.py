@@ -1375,6 +1375,14 @@ def init_db():
         # compatibility with anything still reading those directly; this is
         # the field that actually supports more than one date/time.
         "ALTER TABLE audition_settings ADD COLUMN IF NOT EXISTS audition_dates TEXT DEFAULT '[]'",
+        "ALTER TABLE audition_slots ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open'",
+        # what kind of audition the slot is for (general, dancers only, callbacks…);
+        # blank = take it from the audition date it falls in
+        "ALTER TABLE audition_slots ADD COLUMN IF NOT EXISTS audition_kind TEXT DEFAULT ''",
+        # virtual auditions: several videos/links per person, and a deadline
+        "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS media TEXT DEFAULT '[]'",
+        "ALTER TABLE audition_settings ADD COLUMN IF NOT EXISTS virtual_deadline TEXT",
+        "ALTER TABLE audition_slots ADD COLUMN IF NOT EXISTS audition_label TEXT DEFAULT ''",
         # Rehearsal schedule is no longer a manually-typed external URL —
         # it's an auto-generated link to a live overview of this show's
         # actual scheduled events, so it can't go stale. This just tracks
@@ -36149,13 +36157,6 @@ def run_migrations_manual():
         "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS approval_history TEXT DEFAULT '[]'",
         "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS denial_reason TEXT DEFAULT ''",
         "ALTER TABLE audition_slots ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open'",
-        # what kind of audition the slot is for (general, dancers only, callbacks…);
-        # blank = take it from the audition date it falls in
-        "ALTER TABLE audition_slots ADD COLUMN IF NOT EXISTS audition_kind TEXT DEFAULT ''",
-        # virtual auditions: several videos/links per person, and a deadline
-        "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS media TEXT DEFAULT '[]'",
-        "ALTER TABLE audition_settings ADD COLUMN IF NOT EXISTS virtual_deadline TEXT",
-        "ALTER TABLE audition_slots ADD COLUMN IF NOT EXISTS audition_label TEXT DEFAULT ''",
         "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS slot_id TEXT",
         "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS audition_type TEXT DEFAULT 'virtual'",
         "UPDATE audition_settings SET context_type='production' WHERE context_type IS NULL",

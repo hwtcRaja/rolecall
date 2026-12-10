@@ -72,6 +72,12 @@ textarea{resize:vertical}
 .date-pill{padding:9px 14px;border:1.5px solid #d6d3ce;border-radius:20px;font-size:12.5px;font-weight:700;cursor:pointer;background:#fff;color:#57534e}
 .date-pill.active{border-color:#145466;background:#145466;color:#fff}
 .slot-btn.selected{border-color:#145466;background:#145466;color:#fff}
+.date-pill.two{display:flex;flex-direction:column;align-items:center;line-height:1.2;border-radius:14px;padding:7px 14px}
+.date-pill-sub{font-size:10.5px;font-weight:600;opacity:.75;margin-top:2px}
+.slot-group + .slot-group{margin-top:14px}
+.slot-group-h{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:7px}
+.slot-group-h .aud-kind{margin-bottom:0}
+.slot-group-note{font-size:12px;color:#78716c}
 .slot-btn.full{opacity:0.4;cursor:not-allowed;text-decoration:line-through}
 .btn-primary{width:100%;padding:14px;background:#145466;color:#fff;border:none;border-radius:10px;font-size:15px;font-weight:700;cursor:pointer;font-family:inherit}
 .btn-primary:disabled{opacity:0.6;cursor:default}
@@ -95,6 +101,39 @@ textarea{resize:vertical}
 .sched-date{font-size:11px;font-weight:700;color:#145466;text-transform:uppercase;letter-spacing:0.4px}
 .sched-name{font-size:14.5px;font-weight:700;margin-top:2px}
 .sched-meta{font-size:12.5px;color:#78716c;margin-top:2px}
+.modal-box.wide{max-width:760px;max-height:90vh}
+.sched-tabs{display:flex;gap:6px;padding:12px 20px 0}
+.sched-tab{flex:0 0 auto;padding:6px 14px;border:1.5px solid #d6d3ce;border-radius:20px;background:#fff;font-family:inherit;font-size:12.5px;font-weight:700;color:#57534e;cursor:pointer}
+.sched-tab.active{border-color:#145466;background:#145466;color:#fff}
+.cal-head{display:flex;align-items:center;justify-content:space-between;padding:12px 20px 8px}
+.cal-title{font-size:16px;font-weight:800;color:#1c1917}
+.cal-nav{width:34px;height:34px;border-radius:50%;border:1.5px solid #d6d3ce;background:#fff;font-size:16px;font-weight:700;color:#145466;cursor:pointer;font-family:inherit}
+.cal-nav:disabled{opacity:.3;cursor:default}
+.cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;padding:0 20px}
+.cal-dow{font-size:10.5px;font-weight:800;color:#a8a29e;text-transform:uppercase;text-align:center;padding:2px 0 4px}
+.cal-day{min-height:78px;border:1px solid #f0eee9;border-radius:8px;padding:4px 5px;background:#fff;cursor:default;overflow:hidden;font-family:inherit;text-align:left;display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;width:100%;min-width:0}
+.cal-num{align-self:flex-start}
+.cal-day.out{background:#faf9f7;border-color:transparent}
+.cal-day.has{cursor:pointer;border-color:#cfe3e8;background:#f4fafb}
+.cal-day.sel{outline:2px solid #145466;outline-offset:-1px}
+.cal-day.today .cal-num{background:#145466;color:#fff}
+.cal-num{display:inline-block;min-width:20px;height:20px;line-height:20px;text-align:center;border-radius:10px;font-size:11.5px;font-weight:700;color:#57534e}
+.cal-day.out .cal-num{color:#d6d3ce}
+.cal-ev{display:block;font-size:10.5px;line-height:1.25;background:#145466;color:#fff;border-radius:4px;padding:2px 4px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cal-ev.alt{background:#c2410c}
+.cal-more{font-size:10px;color:#78716c;margin-top:2px;font-weight:700}
+.cal-dots{display:none;gap:3px;margin-top:5px;justify-content:center}
+.cal-dot{width:6px;height:6px;border-radius:50%;background:#145466}
+.cal-detail{padding:12px 20px 4px}
+.cal-detail-h{font-size:12px;font-weight:800;color:#145466;text-transform:uppercase;letter-spacing:.4px;margin-bottom:4px}
+.cal-legend{font-size:11.5px;color:#78716c;padding:8px 20px 0}
+@media(max-width:560px){
+  .cal-grid{gap:3px;padding:0 12px}.cal-head{padding:12px 12px 8px}.cal-detail{padding:12px 12px 4px}
+  .cal-day{min-height:48px;text-align:center;padding:4px 2px;align-items:center}
+  .cal-num{align-self:center}
+  .cal-ev,.cal-more{display:none}
+  .cal-dots{display:flex}
+}
 </style>
 </head>
 <body>
@@ -150,13 +189,19 @@ function fmtEventDate(d){
   catch(e){ return d }
 }
 
+// Rehearsal schedule: a month calendar (default) or a list. Tap/click a day
+// on the calendar to see that day's rehearsals underneath.
+var SCHED = {events: [], byDate: {}, months: [], idx: 0, sel: null, view: 'month'}
+
+function _ymd(d){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0') }
+
 async function openScheduleModal(){
   var existing = document.getElementById('schedule-modal-overlay')
   if(existing) existing.remove()
   var overlay = document.createElement('div')
   overlay.id = 'schedule-modal-overlay'
   overlay.className = 'modal-overlay'
-  overlay.innerHTML = `<div class="modal-box">
+  overlay.innerHTML = `<div class="modal-box wide">
     <div class="modal-hdr"><h3>Rehearsal Schedule</h3><button class="modal-close" onclick="document.getElementById('schedule-modal-overlay').remove()">×</button></div>
     <div class="modal-notice">This schedule reflects what's currently planned and is subject to change.</div>
     <div class="modal-body" id="schedule-modal-body"><div class="empty-msg" style="padding:30px 20px">Loading…</div></div>
@@ -184,13 +229,79 @@ async function openScheduleModal(){
     body.innerHTML = '<div class="empty-msg" style="padding:30px 20px">No rehearsals scheduled yet — check back soon.</div>'
     return
   }
-  body.innerHTML = events.map(function(e){
-    return '<div class="sched-event">'
-      + '<div class="sched-date">'+fmtEventDate(e.event_date)+'</div>'
-      + '<div class="sched-name">'+escH(e.name||'Rehearsal')+'</div>'
-      + '<div class="sched-meta">'+(e.start_time?fmtTimeRange(e.start_time, e.end_time):'')+(e.location?((e.start_time?' \u00b7 ':'')+escH(e.location)):'')+'</div>'
-      + '</div>'
-  }).join('')
+  SCHED = {events: events, byDate: {}, months: [], idx: 0, sel: null, view: SCHED.view || 'month'}
+  events.forEach(function(e){
+    var k = String(e.event_date).slice(0,10)
+    ;(SCHED.byDate[k] = SCHED.byDate[k] || []).push(e)
+    var m = k.slice(0,7)
+    if(SCHED.months.indexOf(m) < 0) SCHED.months.push(m)
+  })
+  SCHED.months.sort()
+  // every month from the first rehearsal to the last, so empty months in between still show
+  var first = SCHED.months[0], last = SCHED.months[SCHED.months.length-1], all = []
+  var y = +first.slice(0,4), mo = +first.slice(5,7)
+  while(true){ var key = y+'-'+String(mo).padStart(2,'0'); all.push(key); if(key === last || all.length > 36) break; mo++; if(mo > 12){ mo = 1; y++ } }
+  SCHED.months = all
+  renderSchedule()
+}
+
+function setSchedView(v){ SCHED.view = v; renderSchedule() }
+function schedMonth(step){ SCHED.idx = Math.max(0, Math.min(SCHED.months.length-1, SCHED.idx+step)); SCHED.sel = null; renderSchedule() }
+function schedPick(k){ SCHED.sel = (SCHED.sel === k ? null : k); renderSchedule(); var d = document.getElementById('cal-detail'); if(d && SCHED.sel) d.scrollIntoView({behavior:'smooth', block:'nearest'}) }
+
+function schedEventHtml(e, showDate){
+  return '<div class="sched-event">'
+    + (showDate ? '<div class="sched-date">'+fmtEventDate(e.event_date)+'</div>' : '')
+    + '<div class="sched-name">'+escH(e.name||'Rehearsal')+'</div>'
+    + '<div class="sched-meta">'+(e.start_time?fmtTimeRange(e.start_time, e.end_time):'')+(e.location?((e.start_time?' · ':'')+escH(e.location)):'')+'</div>'
+    + (e.description ? '<div class="sched-meta" style="white-space:pre-wrap">'+escH(e.description)+'</div>' : '')
+    + '</div>'
+}
+
+function renderSchedule(){
+  var body = document.getElementById('schedule-modal-body'); if(!body) return
+  var tabs = '<div class="sched-tabs"><button class="sched-tab'+(SCHED.view==='month'?' active':'')+'" onclick="setSchedView(\'month\')">Month</button>'
+    + '<button class="sched-tab'+(SCHED.view==='list'?' active':'')+'" onclick="setSchedView(\'list\')">List</button></div>'
+  if(SCHED.view === 'list'){
+    body.innerHTML = tabs + '<div style="margin-top:6px">' + SCHED.events.map(function(e){ return schedEventHtml(e, true) }).join('') + '</div>'
+    return
+  }
+  var mk = SCHED.months[SCHED.idx], y = +mk.slice(0,4), m = +mk.slice(5,7) - 1
+  var firstDay = new Date(y, m, 1), start = new Date(y, m, 1 - firstDay.getDay())
+  var lastDay = new Date(y, m + 1, 0)
+  var weeks = Math.ceil((firstDay.getDay() + lastDay.getDate()) / 7)
+  var today = _ymd(new Date())
+  var count = 0
+  var cells = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(function(d){ return '<div class="cal-dow">'+d+'</div>' }).join('')
+  for(var i = 0; i < weeks * 7; i++){
+    var d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i)
+    var k = _ymd(d), inMonth = d.getMonth() === m, evs = inMonth ? (SCHED.byDate[k] || []) : []
+    if(inMonth) count += evs.length
+    var cls = 'cal-day' + (inMonth ? '' : ' out') + (evs.length ? ' has' : '') + (k === today ? ' today' : '') + (SCHED.sel === k ? ' sel' : '')
+    var inner = '<span class="cal-num">'+d.getDate()+'</span>'
+    if(evs.length){
+      inner += evs.slice(0, 2).map(function(e){
+        var t = e.start_time ? fmtTimeRange(e.start_time).replace(':00','').replace(' ','').toLowerCase() + ' ' : ''
+        return '<span class="cal-ev" title="'+escH((e.name||'Rehearsal')+(e.start_time?' · '+fmtTimeRange(e.start_time, e.end_time):''))+'">'+escH(t + (e.name||'Rehearsal'))+'</span>'
+      }).join('')
+      if(evs.length > 2) inner += '<div class="cal-more">+'+(evs.length-2)+' more</div>'
+      inner += '<div class="cal-dots">'+evs.slice(0,3).map(function(){ return '<span class="cal-dot"></span>' }).join('')+'</div>'
+    }
+    cells += evs.length ? '<button type="button" class="'+cls+'" onclick="schedPick(\''+k+'\')">'+inner+'</button>' : '<div class="'+cls+'">'+inner+'</div>'
+  }
+  var title = firstDay.toLocaleDateString('en-US', {month:'long', year:'numeric'})
+  var detail = ''
+  if(SCHED.sel && SCHED.byDate[SCHED.sel]){
+    detail = '<div class="cal-detail" id="cal-detail"><div class="cal-detail-h">'+fmtEventDate(SCHED.sel)+'</div></div>'
+      + SCHED.byDate[SCHED.sel].map(function(e){ return schedEventHtml(e, false) }).join('')
+  } else {
+    detail = '<div class="cal-legend">'+(count ? count+' rehearsal'+(count===1?'':'s')+' this month. Tap a day to see the details.' : 'No rehearsals this month.')+'</div>'
+  }
+  body.innerHTML = tabs
+    + '<div class="cal-head"><button class="cal-nav" onclick="schedMonth(-1)" '+(SCHED.idx===0?'disabled':'')+' aria-label="Previous month">‹</button>'
+    + '<div class="cal-title">'+title+'</div>'
+    + '<button class="cal-nav" onclick="schedMonth(1)" '+(SCHED.idx>=SCHED.months.length-1?'disabled':'')+' aria-label="Next month">›</button></div>'
+    + '<div class="cal-grid">'+cells+'</div>' + detail
 }
 
 async function boot(){
@@ -479,10 +590,16 @@ function dateGroupedSlotPickerHtml(){
   })
   var html = '<div class="hint" style="margin-bottom:10px">Pick a date, then a time.</div>'
   html += '<div class="date-pill-row" id="date-pill-row">'
+  // Slots can be for different kinds of audition (general, dancers only,
+  // callbacks…). Show them when any slot isn't a plain general audition.
+  window._SLOT_SHOW_KINDS = (SETTINGS.slots||[]).some(function(sl){ return sl.kind_label && sl.kind !== 'general' })
   html += order.map(function(d, i){
     var dObj = new Date(d+'T12:00:00')
     var label = dObj.toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric'})
-    return `<div class="date-pill${i===0?' active':''}" data-date="${d}" onclick="selectAuditionDate('${d}')">${label}</div>`
+    var kinds = []
+    byDate[d].forEach(function(sl){ if(sl.kind_label && kinds.indexOf(sl.kind_label) < 0) kinds.push(sl.kind_label) })
+    var sub = window._SLOT_SHOW_KINDS && kinds.length ? '<span class="date-pill-sub">'+escH(kinds.join(' · '))+'</span>' : ''
+    return `<div class="date-pill${i===0?' active':''}${sub?' two':''}" data-date="${d}" onclick="selectAuditionDate('${d}')">${label}${sub}</div>`
   }).join('')
   html += '</div><div class="slot-grid" id="slot-grid" style="margin-top:10px"></div>'
   // Stash for selectAuditionDate to use
@@ -495,10 +612,27 @@ function selectAuditionDate(date){
   document.querySelectorAll('.date-pill').forEach(function(el){ el.classList.toggle('active', el.dataset.date===date) })
   var grid = document.getElementById('slot-grid')
   var slots = (window._SLOT_BY_DATE||{})[date] || []
-  grid.innerHTML = slots.map(function(sl){
+  var btn = function(sl){
     var full = (sl.booked_count||0) >= (sl.capacity||1)
-    return `<div class="slot-btn${full?' full':''}" data-slot="${sl.id}" onclick="${full?'':'selectSlot(this.dataset.slot)'}">${escH(sl.start_time)}${sl.end_time?' – '+escH(sl.end_time):''}</div>`
-  }).join('') || '<div class="hint">No times available this date.</div>'
+    return `<div class="slot-btn${full?' full':''}${sl.id===SELECTED_SLOT?' selected':''}" data-slot="${sl.id}" onclick="${full?'':'selectSlot(this.dataset.slot)'}">${escH(fmtTimeRange(sl.start_time, sl.end_time))}</div>`
+  }
+  if(!slots.length){ grid.innerHTML = '<div class="hint">No times available this date.</div>'; return }
+  if(!window._SLOT_SHOW_KINDS){ grid.className = 'slot-grid'; grid.innerHTML = slots.map(btn).join(''); return }
+  // grouped by audition type, with any note from the matching audition date
+  var groups = [], byKind = {}
+  slots.forEach(function(sl){
+    var k = sl.kind_label || 'Auditions'
+    if(!byKind[k]){ byKind[k] = {label: k, kind: sl.kind || '', slots: []}; groups.push(byKind[k]) }
+    byKind[k].slots.push(sl)
+  })
+  var notes = {}
+  ;(SETTINGS.audition_dates||[]).forEach(function(ad){ if(ad.date === date && ad.note && ad.label) notes[ad.label] = ad.note })
+  grid.className = ''
+  grid.innerHTML = groups.map(function(g){
+    return '<div class="slot-group"><div class="slot-group-h"><span class="aud-kind k-'+escH(g.kind)+'">'+escH(g.label)+'</span>'
+      + (notes[g.label] ? '<span class="slot-group-note">'+escH(notes[g.label])+'</span>' : '') + '</div>'
+      + '<div class="slot-grid">' + g.slots.map(btn).join('') + '</div></div>'
+  }).join('')
 }
 
 function setAuditionMode(mode){

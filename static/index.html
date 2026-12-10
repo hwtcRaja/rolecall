@@ -15625,7 +15625,7 @@ function openAuditionSettingsModal(contextType, contextId, containerId, startTab
    return `<div style="display:flex;align-items:center;justify-content:space-between;padding:7px 10px;background:var(--surface);border:1px solid var(--border);border-radius:8px;margin-bottom:5px;font-size:12px">
    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;flex:1">
    <input type="checkbox" class="aud-slot-cb" value="${s.id}" style="accent-color:var(--teal)">
-   <span><span style="font-weight:700">${escHtml(s.slot_date||'')} ${s.start_time?s.start_time+(s.end_time?' – '+s.end_time:''):''}</span><span style="color:var(--text-muted);margin-left:8px">${booked}/${cap} booked</span>${s.location?`<span style="color:var(--text-muted);margin-left:8px">${escHtml(s.location)}</span>`:''}</span>
+   <span>${s.kind_label?`<span style="font-size:10.5px;font-weight:800;text-transform:uppercase;letter-spacing:.3px;padding:1px 7px;border-radius:999px;margin-right:6px;${audKindStyle(s.kind)}" title="${s.kind_from==='date'?'From the audition date it falls in':'Set on this slot'}">${escHtml(s.kind_label)}</span>`:''}<span style="font-weight:700">${escHtml(formatDate(s.slot_date||''))} ${s.start_time?fmtTime(s.start_time)+(s.end_time?' – '+fmtTime(s.end_time):''):''}</span><span style="color:var(--text-muted);margin-left:8px">${booked}/${cap} booked</span>${s.location?`<span style="color:var(--text-muted);margin-left:8px">${escHtml(s.location)}</span>`:''}</span>
    </label>
    <button onclick="deleteAudSlot('${s.id}','${contextType}','${contextId}','${containerId}')" style="background:none;border:none;color:var(--text-muted);cursor:pointer;font-size:16px;padding:0 4px">×</button>
    </div>`
@@ -15633,6 +15633,7 @@ function openAuditionSettingsModal(contextType, contextId, containerId, startTab
  <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap">
  <button type="button" class="btn btn-secondary btn-sm" onclick="openAddAudSlotForm('${contextType}','${contextId}','${containerId}')" style="font-size:12px">+ Add Slot</button>
  <button type="button" class="btn btn-secondary btn-sm" id="aud-gen-slots-btn" onclick="toggleAudGenForm()" style="font-size:12px">Generate Slots</button>
+ ${(settings.slots||[]).length?`<button type="button" class="btn btn-secondary btn-sm" onclick="openAudSlotKindBulk('${contextType}','${contextId}','${containerId}')">Set Type for Selected</button>`:''}
  ${(settings.slots||[]).length?`<button type="button" class="btn btn-secondary btn-sm" style="color:#991b1b" onclick="deleteSelectedAudSlots('${contextType}','${contextId}','${containerId}')" id="aud-slots-bulk-delete-btn">Delete Selected</button>`:''}
  </div>
  <div id="aud-gen-form" style="display:none;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:8px">
@@ -15651,6 +15652,7 @@ function openAuditionSettingsModal(contextType, contextId, containerId, startTab
  ${['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'].map(function(d){ return '<label style="display:flex;align-items:center;gap:3px;font-size:11px;background:var(--surface);border:1px solid var(--border-md);padding:5px 8px;border-radius:20px;cursor:pointer"><input type="checkbox" class="ag-day-cb" value="'+d+'" checked style="accent-color:var(--teal)">'+d.slice(0,3)+'</label>' }).join('')}
  </div>
  </div>
+ <div style="margin-bottom:8px"><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:3px">Audition type</label>${audSlotKindPicker('ag')}</div>
  <div style="margin-bottom:8px"><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:3px">Location (optional)</label><input type="text" id="ag-location" placeholder="Studio, room, etc." style="width:100%;padding:7px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-size:12px;font-family:inherit;box-sizing:border-box"/></div>
  <button type="button" class="btn btn-primary btn-sm" id="ag-submit-btn" onclick="generateAudSlots('${contextType}','${contextId}','${containerId}')" style="font-size:12px">Generate</button>
  <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('aud-gen-form').style.display='none'" style="font-size:12px;margin-left:6px">Cancel</button>
@@ -15984,20 +15986,60 @@ async function deleteAudSlot(sid, contextType, contextId, containerId){
  else toast('Error','error')
 }
 
-async function openAddAudSlotForm(contextType, contextId, containerId){
- var date = prompt('Slot date (YYYY-MM-DD):')
- if(!date) return
- var start = prompt('Start time (HH:MM, 24h):')
- if(!start) return
- var end = prompt('End time (HH:MM, 24h):')
- if(!end) return
- var location = prompt('Location (optional):') || ''
- var res = await api('/api/auditions/slots/create','POST',{
-   context_type:contextType, context_id:contextId,
-   slot_date:date, start_time:start, end_time:end,
-   location:location, capacity:1, slot_type:'in_person'
- })
- if(res&&res.ok){ toast('Slot added','success'); openAuditionSettingsModal(contextType, contextId, containerId, 'slots') }
+// Audition type on slots: blank means "match the audition date it falls in"
+function audKindStyle(k){
+ return ({callbacks:'background:#fef3c7;color:#92400e', dance:'background:#ede9fe;color:#5b21b6', vocal:'background:#fce7f3;color:#9d174d'})[k] || 'background:var(--teal-50,#e6f1f3);color:var(--teal-dark)'
+}
+function audSlotKindPicker(prefix, cur, curLabel){
+ var st = 'width:100%;padding:7px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-size:12px;font-family:inherit;box-sizing:border-box'
+ return '<div style="display:flex;gap:6px;flex-wrap:wrap"><select id="'+prefix+'-kind" onchange="document.getElementById(\''+prefix+'-kind-other\').style.display=this.value===\'other\'?\'\':\'none\'" style="'+st+';flex:1;min-width:160px">'
+  + '<option value="">Match the audition dates</option>'
+  + AUD_DATE_KINDS.map(function(k){ return '<option value="'+k[0]+'"'+(cur===k[0]?' selected':'')+'>'+k[1]+'</option>' }).join('')
+  + '</select><input type="text" id="'+prefix+'-kind-other" maxlength="60" placeholder="e.g. Kids Ensemble" value="'+escHtml(curLabel||'')+'" style="'+st+';flex:1;min-width:140px;'+(cur==='other'?'':'display:none')+'"/></div>'
+}
+function audSlotKindValue(prefix){
+ var k = (document.getElementById(prefix+'-kind')||{}).value || ''
+ return {audition_kind: k, audition_label: k==='other' ? ((document.getElementById(prefix+'-kind-other')||{}).value||'').trim() : ''}
+}
+function openAddAudSlotForm(contextType, contextId, containerId){
+ var inp = 'width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-size:13px;font-family:inherit;box-sizing:border-box'
+ var lbl = function(t){ return '<div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin:10px 0 3px">'+t+'</div>' }
+ showAdHocModal('aud-add-slot', 'Add an audition slot',
+   lbl('Audition type') + audSlotKindPicker('as')
+   + '<div style="display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(0,1fr);gap:8px">'
+   + '<div>'+lbl('Date')+'<input type="date" id="as-date" style="'+inp+'"/></div>'
+   + '<div>'+lbl('Start')+'<input type="time" id="as-start" style="'+inp+'"/></div>'
+   + '<div>'+lbl('End')+'<input type="time" id="as-end" style="'+inp+'"/></div></div>'
+   + '<div style="display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:8px">'
+   + '<div>'+lbl('Location (optional)')+'<input type="text" id="as-loc" placeholder="Studio, room, etc." style="'+inp+'"/></div>'
+   + '<div>'+lbl('Capacity')+'<input type="number" id="as-cap" value="1" min="1" max="50" style="'+inp+'"/></div></div>'
+   + '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px"><button class="btn btn-secondary" onclick="closeAdHocModal(\'aud-add-slot\')">Cancel</button>'
+   + '<button class="btn btn-primary" onclick="saveAddAudSlot(\''+contextType+'\',\''+contextId+'\',\''+containerId+'\')">Add Slot</button></div>', 460)
+}
+async function saveAddAudSlot(contextType, contextId, containerId){
+ var v = function(id){ return ((document.getElementById(id)||{}).value||'').trim() }
+ if(!v('as-date') || !v('as-start')){ toast('Pick a date and start time','error'); return }
+ var res = await api('/api/auditions/slots/create','POST', Object.assign({
+   context_type:contextType, context_id:contextId, slot_date:v('as-date'), start_time:v('as-start'), end_time:v('as-end'),
+   location:v('as-loc'), capacity:parseInt(v('as-cap')||'1')||1, slot_type:'in_person'}, audSlotKindValue('as')))
+ if(res&&res.ok){ closeAdHocModal('aud-add-slot'); toast('Slot added','success'); openAuditionSettingsModal(contextType, contextId, containerId, 'slots') }
+ else toast((res&&res.error)||'Error','error')
+}
+function openAudSlotKindBulk(contextType, contextId, containerId){
+ var ids = Array.from(document.querySelectorAll('.aud-slot-cb:checked')).map(function(cb){ return cb.value })
+ if(!ids.length){ toast('Select at least one slot','error'); return }
+ window._audKindBulkIds = ids
+ showAdHocModal('aud-kind-bulk', 'Set audition type for '+ids.length+' slot'+(ids.length===1?'':'s'),
+   audSlotKindPicker('akb')
+   + '<div style="font-size:12px;color:var(--text-muted);margin-top:8px">"Match the audition dates" uses the type of the audition date and time each slot falls in.</div>'
+   + '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px"><button class="btn btn-secondary" onclick="closeAdHocModal(\'aud-kind-bulk\')">Cancel</button>'
+   + '<button class="btn btn-primary" onclick="saveAudSlotKindBulk(\''+contextType+'\',\''+contextId+'\',\''+containerId+'\')">Save</button></div>', 420)
+}
+async function saveAudSlotKindBulk(contextType, contextId, containerId){
+ var body = Object.assign({slot_ids: window._audKindBulkIds||[]}, audSlotKindValue('akb'))
+ if(body.audition_kind==='other' && !body.audition_label){ toast('Type a name for it','error'); return }
+ var res = await api('/api/auditions/slots/bulk-kind','POST', body)
+ if(res&&res.ok){ closeAdHocModal('aud-kind-bulk'); toast('Updated','success'); openAuditionSettingsModal(contextType, contextId, containerId, 'slots') }
  else toast((res&&res.error)||'Error','error')
 }
 
@@ -16015,7 +16057,7 @@ async function generateAudSlots(contextType, contextId, containerId){
    gap_minutes:parseInt((document.getElementById('ag-gap')||{}).value||5),
    location:(document.getElementById('ag-location')||{}).value||'',
    capacity:parseInt((document.getElementById('ag-capacity')||{}).value||1), slot_type:'in_person',
-   days_of_week: checkedDays,
+   days_of_week: checkedDays, ...audSlotKindValue('ag'),
  })
  if(btn){ btn.disabled=false; btn.textContent='Generate' }
  if(res&&res.ok){

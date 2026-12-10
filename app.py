@@ -4419,18 +4419,7 @@ def _refund_request_email_details_html(rr):
     if rr.get('request_type') == 'find_replacement' and (rr.get('replacement_name') or rr.get('replacement_email')):
         replacement_block = (f'<div style="font-size:13.5px;color:#374151;margin:0 0 14px">'
             f'<strong>Suggested Replacement:</strong> {rr.get("replacement_name","")} {rr.get("replacement_email","")}</div>')
-    # Staff's Internal Notes from the request — the board signs off from
-    # these emails, so they need the staff context too. This helper is only
-    # used for the President/Treasurer emails, never anything sent to the
-    # requester, so internal notes stay internal.
-    notes_block = ''
-    notes = (rr.get('admin_notes') or '').strip()
-    if notes:
-        notes_html = _html_esc(notes).replace('\n', '<br>')
-        notes_block = (f'<div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:12px 14px;margin:0 0 14px;font-size:13.5px;color:#374151">'
-            f'<div style="font-weight:700;margin-bottom:4px;color:#92400e">Internal Notes (staff only)</div>'
-            f'<div>{notes_html}</div></div>')
-    return rows + reason_block + replacement_block + notes_block
+    return rows + reason_block + replacement_block
 
 
 def notify_reviewer_ready_to_process(conn, refund_request_id):
@@ -5161,6 +5150,117 @@ def fetchone(conn, sql, params=()):
 def execute(conn, sql, params=()):
     with conn.cursor() as c:
         c.execute(sql, params)
+
+# ── Audition posting: date types and formatted text ──
+AUD_DATE_KINDS = {'general': 'General Auditions', 'dance': 'Dancers Only', 'vocal': 'Singers Only',
+                  'callbacks': 'Callbacks', 'other': ''}
+
+
+def _aud_clean_dates(rows):
+    """Each audition date can say what kind it is (general, dancers only,
+    callbacks…) and carry a short note. 'label' is what people see."""
+    out = []
+    for a in rows or []:
+        if not isinstance(a, dict) or not a.get('date'):
+            continue
+        kind = a.get('kind') if a.get('kind') in AUD_DATE_KINDS else 'general'
+        custom = (a.get('custom_label') or '').strip()[:60]
+        if kind == 'other' and not custom:
+            kind = 'general'
+        out.append({'date': a.get('date'), 'start_time': a.get('start_time') or None, 'end_time': a.get('end_time') or None,
+                    'kind': kind, 'custom_label': custom if kind == 'other' else '',
+                    'label': custom if kind == 'other' else AUD_DATE_KINDS[kind],
+                    'note': (a.get('note') or '').strip()[:200]})
+    return out
+
+
+_RICH_TAGS = {'p', 'br', 'b', 'strong', 'i', 'em', 'u', 'ul', 'ol', 'li', 'h3', 'h4', 'a', 'blockquote', 'div', 'span'}
+_RICH_VOID = {'br'}
+
+
+def sanitize_rich_html(text):
+    """Formatted text typed in RoleCall's text editor (bold, italics, lists,
+    headings, links) cleaned down to a safe set of tags. Plain text from
+    before the editor existed comes back as HTML with its line breaks."""
+    from html import escape as E
+    from html.parser import HTMLParser
+    if not text:
+        return ''
+    if '<' not in text:
+        return '<p>' + E(text.strip()).replace('\n\n', '</p><p>').replace('\n', '<br>') + '</p>'
+
+    class P(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.out, self.stack, self.skip = [], [], 0
+
+        def handle_starttag(self, tag, attrs):
+            if tag in ('script', 'style', 'iframe', 'object', 'noscript'):
+                self.skip += 1
+                return
+            if self.skip or tag not in _RICH_TAGS:
+                return
+            t = {'b': 'strong', 'i': 'em', 'div': 'p'}.get(tag, tag)
+            if t == 'span':
+                return
+            if t == 'a':
+                href = (dict(attrs).get('href') or '').strip()
+                if not href.lower().startswith(('http://', 'https://', 'mailto:', 'tel:')):
+                    if '.' in href and ' ' not in href and not href.lower().startswith(('javascript', 'data', 'vbscript')):
+                        href = 'https://' + href
+                    else:
+                        self.stack.append(None)
+                        return
+                self.out.append(f'<a href="{E(href)}" target="_blank" rel="noopener">')
+            else:
+                self.out.append(f'<{t}>')
+            if t not in _RICH_VOID:
+                self.stack.append(t)
+
+        def handle_startendtag(self, tag, attrs):
+            if tag == 'br' and not self.skip:
+                self.out.append('<br>')
+
+        def handle_endtag(self, tag):
+            if tag in ('script', 'style', 'iframe', 'object', 'noscript'):
+                self.skip = max(0, self.skip - 1)
+                return
+            if self.skip or tag not in _RICH_TAGS or tag in _RICH_VOID or tag == 'span':
+                return
+            t = {'b': 'strong', 'i': 'em', 'div': 'p'}.get(tag, tag)
+            # close back to the matching open tag
+            for i in range(len(self.stack) - 1, -1, -1):
+                if self.stack[i] == t or (self.stack[i] is None and t == 'a'):
+                    for x in reversed(self.stack[i:]):
+                        if x:
+                            self.out.append(f'</{x}>')
+                    del self.stack[i:]
+                    return
+
+        def handle_data(self, data):
+            if not self.skip:
+                self.out.append(E(data))
+
+    p = P()
+    p.feed(text)
+    p.close()
+    for x in reversed(p.stack):
+        if x:
+            p.out.append(f'</{x}>')
+    html = ''.join(p.out)
+    html = html.replace('<p></p>', '').replace('<p><br></p>', '<p>&nbsp;</p>')
+    return html.strip()
+
+
+def rich_html_to_text(html):
+    """Plain-text version (for previews and texts)."""
+    import re
+    from html import unescape
+    t = re.sub(r'(?i)<br\s*/?>|</p>|</li>|</h[34]>', '\n', html or '')
+    t = re.sub(r'(?i)<li>', '• ', t)
+    return unescape(re.sub(r'<[^>]+>', '', t)).strip()
+
+
 
 def maybe_auto_reveal_cast_list(conn, context_type, context_id, row):
     """If a cast list is queued (Publish was clicked while a countdown was
@@ -10184,6 +10284,11 @@ def get_audition_settings(context_type, context_id):
     if not row['audition_dates'] and row.get('audition_date'):
         row['audition_dates'] = [{'date': row.get('audition_date'), 'start_time': row.get('audition_time'),
             'end_time': row.get('audition_time_end')}]
+    row['audition_dates'] = _aud_clean_dates(row['audition_dates'])
+    # Description and instructions are formatted text (HTML from the editor);
+    # *_html is always safe to drop into a page, older plain text included.
+    row['description_html'] = sanitize_rich_html(row.get('description') or '')
+    row['instructions_html'] = sanitize_rich_html(row.get('instructions') or '')
     row['slots'] = slots
     row['materials'] = materials
     row['context_name'] = ctx_name
@@ -10254,7 +10359,7 @@ def save_audition_settings(context_type, context_id):
     roles_json = json.dumps(d.get('roles') or [])
     is_open  = bool(d.get('is_open', False))
     title    = (d.get('title') or '').strip() or None
-    desc     = (d.get('description') or '').strip() or None
+    desc     = sanitize_rich_html((d.get('description') or '').strip()) or None
     # Multiple audition dates: audition_dates is the list of {date,
     # start_time, end_time} entries; the old singular audition_date/
     # audition_time/audition_time_end are kept in sync with the earliest
@@ -10262,7 +10367,7 @@ def save_audition_settings(context_type, context_id):
     # audition page) keeps showing a correct date rather than breaking.
     aud_dates_list = d.get('audition_dates')
     if aud_dates_list is not None:
-        aud_dates_list = [a for a in aud_dates_list if a.get('date')]
+        aud_dates_list = _aud_clean_dates(aud_dates_list)
         aud_dates_list.sort(key=lambda a: (a.get('date') or '', a.get('start_time') or ''))
         aud_dates_json = json.dumps(aud_dates_list)
         first = aud_dates_list[0] if aud_dates_list else {}
@@ -10278,7 +10383,7 @@ def save_audition_settings(context_type, context_id):
         aud_dates_json = json.dumps([{'date': aud_date, 'start_time': aud_time,
             'end_time': d.get('audition_time_end') or None}]) if aud_date else '[]'
     location = (d.get('location') or '').strip() or None
-    instructions = (d.get('instructions') or '').strip() or None
+    instructions = sanitize_rich_html((d.get('instructions') or '').strip()) or None
     email_sub    = (d.get('email_submissions') or '').strip() or None
     allow_video  = bool(d.get('allow_video_link', True))
     allow_resume = bool(d.get('allow_resume_link', True))
@@ -32568,28 +32673,6 @@ def get_refund_requests():
         rows = fetchall(conn, 'SELECT * FROM refund_requests ORDER BY created_at DESC') or []
     conn.close()
     return jsonify(rows)
-
-@app.route('/api/refund-requests/badge')
-def get_refund_requests_badge():
-    """Sidebar badge count for Refund Requests: new requests (Pending tab)
-    plus requests the board has fully signed off on that still need to be
-    processed through Square (Ready to Process tab, same test as
-    rrCanProcess in the front end). Requests waiting on the President or
-    Treasurer aren't counted — staff can't move those along."""
-    err = require_permission('refund_requests', 'view')
-    if err: return err
-    conn = get_db()
-    try:
-        row = fetchone(conn, """SELECT
-                COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END),0) AS pending,
-                COALESCE(SUM(CASE WHEN status='approved'
-                                   AND COALESCE(president_approved_by,'')<>''
-                                   AND COALESCE(treasurer_approved_by,'')<>''
-                                   AND COALESCE(square_order_id,'')<>'' THEN 1 ELSE 0 END),0) AS ready
-            FROM refund_requests""") or {}
-        return jsonify({'pending': int(row.get('pending') or 0), 'ready': int(row.get('ready') or 0)})
-    finally:
-        conn.close()
 
 @app.route('/api/orders/search', methods=['GET'])
 def search_orders_for_refund():

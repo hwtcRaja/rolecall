@@ -14749,8 +14749,9 @@ function renderAuditionList(submissions, contextId, filterStatus){
  return filtered.map(s=>{
  const [bg,col] = AUDITION_STATUS_COLORS[s.status]||AUDITION_STATUS_COLORS.pending
  const links = [
- s.video_url ? `<a href="${escHtml(s.video_url)}" target="_blank" class="btn btn-secondary btn-sm"> Video</a>`: '',
- s.video_clip_url ? `<a href="${escHtml(s.video_clip_url)}" target="_blank" class="btn btn-secondary btn-sm"> Video Clip</a>`: '',
+ (!audMediaList(s).length && s.video_url) ? `<a href="${escHtml(s.video_url)}" target="_blank" class="btn btn-secondary btn-sm"> Video</a>`: '',
+ ...audMediaLinks(s, 'btn'),
+ (!audMediaList(s).length && s.video_clip_url) ? `<a href="${escHtml(s.video_clip_url)}" target="_blank" class="btn btn-secondary btn-sm"> Video Clip</a>`: '',
  s.resume_url ? `<a href="${escHtml(s.resume_url)}" target="_blank" class="btn btn-secondary btn-sm"> Resume</a>`: '',
  s.resume_file_url ? `<a href="${escHtml(s.resume_file_url)}" target="_blank" class="btn btn-secondary btn-sm"> Resume (uploaded)</a>`: '',
  s.headshot_url? `<a href="${escHtml(s.headshot_url)}" target="_blank" class="btn btn-secondary btn-sm"> Headshot</a>`: '',
@@ -15249,8 +15250,9 @@ async function openTalentProfile(pid, fromContext){
  const links = a => [
    a.headshot_file_url||a.headshot_url ? '<a href="'+escHtml(a.headshot_file_url||a.headshot_url)+'" target="_blank">Headshot</a>' : '',
    a.resume_file_url||a.resume_url ? '<a href="'+escHtml(a.resume_file_url||a.resume_url)+'" target="_blank">Resume</a>' : '',
+   ...(audMediaList(a).length ? audMediaLinks(a, 'text') : [
    a.video_url ? '<a href="'+escHtml(a.video_url)+'" target="_blank">Video</a>' : '',
-   a.video_clip_url ? '<a href="'+escHtml(a.video_clip_url)+'" target="_blank">Clip</a>' : '',
+   a.video_clip_url ? '<a href="'+escHtml(a.video_clip_url)+'" target="_blank">Clip</a>' : '']),
   ].filter(Boolean).join(' · ')
  const body =
   '<div style="display:flex;gap:14px;align-items:center;margin-bottom:14px">'
@@ -15503,6 +15505,11 @@ function openAuditionSettingsModal(contextType, contextId, containerId, startTab
  <button type="button" class="btn btn-secondary btn-sm" onclick="addAudDateRow()" style="font-size:12px">+ Add Another Date</button>
  </div>
  <div class="form-group">
+ <label>Virtual Audition Deadline <span style="font-weight:400;color:var(--text-muted)">(optional)</span></label>
+ <input type="datetime-local" id="aud-s-virtual-deadline" value="${escHtml((settings.virtual_deadline||'').slice(0,16))}" style="max-width:260px"/>
+ <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">After this, people can't send in new virtual auditions or change their videos. In-person slots aren't affected. Leave blank for no deadline.</div>
+ </div>
+ <div class="form-group">
  <label>Audition Location Name</label>
  <input type="text" id="aud-s-location-name" value="${escHtml(settings.location_name||'')}" placeholder="e.g. HWTC Studio"/>
  </div>
@@ -15746,6 +15753,17 @@ function rteValue(id){
 let _audDatesRows = []
 
 var AUD_DATE_KINDS = [['general','General Auditions'],['dance','Dancers Only'],['vocal','Singers Only'],['callbacks','Callbacks'],['other','Other…']]
+// Virtual audition videos on a submission (several files/links with labels)
+function audMediaList(s){ try{ var m = typeof s.media === 'string' ? JSON.parse(s.media||'[]') : (s.media||[]); return Array.isArray(m) ? m : [] }catch(e){ return [] } }
+function audMediaLinks(s, style){
+ return audMediaList(s).map(function(m, i){
+  var lab = m.label || (m.type === 'file' ? 'Video ' : 'Video link ') + (i+1)
+  return style === 'btn'
+   ? '<a href="'+escHtml(m.url)+'" target="_blank" class="btn btn-secondary btn-sm">'+(m.type==='file'?'▶ ':'')+escHtml(lab)+'</a>'
+   : '<a href="'+escHtml(m.url)+'" target="_blank">'+escHtml(lab)+'</a>'
+ })
+}
+
 function renderAudDateRows(){
  const wrap = document.getElementById('aud-s-dates-list')
  if(!wrap) return
@@ -15914,6 +15932,7 @@ async function saveAuditionSettings(contextType, contextId, containerId){
    ask_roles: !!document.getElementById('aud-s-ask-roles')?.checked,
    roles,
    instructions: rteValue('aud-s-instructions'),
+   virtual_deadline: (document.getElementById('aud-s-virtual-deadline')||{}).value||'',
    email_submissions: document.getElementById('aud-s-email')?.value.trim()||'',
    allow_video_link: !!document.getElementById('aud-s-video')?.checked,
    allow_resume_link: !!document.getElementById('aud-s-resume')?.checked,

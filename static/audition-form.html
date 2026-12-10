@@ -78,6 +78,21 @@ textarea{resize:vertical}
 .date-pill.two{display:flex;flex-direction:column;align-items:center;line-height:1.2;border-radius:14px;padding:7px 14px}
 .date-pill-sub{font-size:10.5px;font-weight:600;opacity:.75;margin-top:2px}
 .slot-group + .slot-group{margin-top:14px}
+.deadline-box{display:inline-block;margin-bottom:10px;padding:6px 12px;border-radius:8px;background:#fef3c7;color:#92400e;font-size:12.5px;font-weight:700}
+.deadline-box.closed{background:#fee2e2;color:#991b1b}
+.media-list{display:flex;flex-direction:column;gap:8px}
+.media-list:empty{display:none}
+.media-item{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1.5px solid #e7e2d9;border-radius:10px;background:#faf9f7}
+.media-icon{width:28px;height:28px;border-radius:50%;background:#e6f1f3;color:#145466;display:flex;align-items:center;justify-content:center;font-size:12px;flex-shrink:0;margin-top:3px}
+.media-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
+.media-main input{padding:8px 10px;font-size:13.5px}
+.media-label{font-weight:600}
+.media-what{font-size:12.5px;color:#57534e;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.media-what a{color:#145466;font-weight:600}
+.media-x{background:none;border:none;font-size:20px;line-height:1;color:#a8a29e;cursor:pointer;padding:2px 4px}
+.media-add{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.media-add-btn{flex:1;min-width:170px;padding:11px;border:1.5px dashed #c9c4bb;border-radius:9px;background:#fff;font-family:inherit;font-size:13px;font-weight:700;color:#145466;cursor:pointer}
+.media-add-btn:hover{background:#f0f8fa;border-color:#145466}
 .slot-group-h{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:7px}
 .slot-group-h .aud-kind{margin-bottom:0}
 .slot-group-note{font-size:12px;color:#78716c}
@@ -156,6 +171,10 @@ var CONTEXT_ID = IS_SLUG_URL ? pathParts[1] : pathParts[2]
 var SETTINGS = null
 var SELECTED_SLOT = null
 var UPLOADED = { resume: null, headshot: null, video_clip: null }
+// Virtual audition videos: several uploaded files and/or links, each with an
+// optional label ("Song", "Monologue"…)
+var MEDIA = []
+var MAX_MEDIA = 6
 // Self-service manage/edit state — set once someone looks up an existing
 // submission with their access code. EDIT_PASSPHRASE authorizes the PUT/
 // withdraw calls; the backend re-checks it against the submission itself,
@@ -406,6 +425,7 @@ function render(){
   var metaRows = [
     ['Director', s.director],
     ['Audition Date' + (s.audition_dates && s.audition_dates.length>1 ? 's' : ''), audDateValue],
+    ['Virtual Deadline', s.virtual_deadline_label ? (s.virtual_closed ? 'Closed ' : '') + s.virtual_deadline_label : ''],
     ['Location', s.location_name],
     ['Address', s.location_address],
     ['Performance', s.performance_dates],
@@ -447,7 +467,7 @@ function render(){
     html += `<div class="card"><h2>How Would You Like to Audition?</h2>
       <div class="toggle-row" style="margin-top:10px">
         <div class="toggle-btn" id="mode-tab-inperson" onclick="setAuditionMode('inperson')">In-Person — Pick a Time</div>
-        <div class="toggle-btn" id="mode-tab-virtual" onclick="setAuditionMode('virtual')">Virtual — Submit a Video</div>
+        <div class="toggle-btn" id="mode-tab-virtual" onclick="setAuditionMode('virtual')">Virtual — Submit a Video${s.virtual_closed?' <span style="display:block;font-size:10.5px;font-weight:600;opacity:.8">Closed</span>':''}</div>
       </div>
       <div id="mode-area-inperson" style="display:none;margin-top:14px"></div>
       <div id="mode-area-virtual" style="display:none;margin-top:14px"></div>
@@ -456,6 +476,9 @@ function render(){
 
   // Main form
   html += '<div class="card"><h2>Submit Your Audition</h2><div style="display:flex;flex-direction:column">'
+  if(hasVideo && !hasSlots && s.virtual_closed && !EDIT_MODE){
+    html += '<div class="deadline-box closed" style="margin-bottom:16px">Virtual auditions closed on '+escH(s.virtual_deadline_label)+'.</div>'
+  }
   html += `
     <div class="form-group"><label>Your Name *</label><input type="text" id="f-name"/></div>
     <div class="form-group"><label>Email (for confirmation)</label><input type="email" id="f-email"/></div>`
@@ -553,6 +576,10 @@ function render(){
   </div></div>`
 
   document.getElementById('app').innerHTML = html
+  renderMedia()
+  if(hasVideo && !hasSlots && s.virtual_closed && !EDIT_MODE){
+    var sb = document.getElementById('submit-btn'); if(sb){ sb.disabled = true; sb.textContent = 'Virtual auditions are closed' }
+  }
   // If both in-person and virtual are options, default to in-person
   // (booking a real time is usually the stronger preference) but leave it
   // an explicit, visible choice either way.
@@ -572,16 +599,76 @@ function selectSlot(id){
 }
 
 function auditionVideoFieldHtml(){
-  return `<div class="form-group"><label>Audition Video</label>
-      <div class="toggle-row">
-        <div class="toggle-btn active" id="vid-tab-clip" onclick="setVidMode('clip')">Upload a Short Clip</div>
-        <div class="toggle-btn" id="vid-tab-link" onclick="setVidMode('link')">Link to Full Video</div>
-      </div>
-      <div id="vid-clip-area"><input type="file" id="f-video-file" accept=".mp4,.mov,.webm" style="display:none" onchange="handleFileUpload('video_clip', this)"/>
-        <div class="file-drop" id="drop-video_clip" onclick="document.getElementById('f-video-file').click()">Click to upload a short clip (MP4/MOV/WEBM, up to 15MB)</div>
-        <div class="hint">For a longer performance, use "Link to Full Video" instead.</div></div>
-      <div id="vid-link-area" style="display:none"><input type="url" id="f-video-link" placeholder="YouTube, Google Drive, Vimeo…"/></div>
+  var s = SETTINGS
+  var dl = s.virtual_deadline_label
+    ? '<div class="deadline-box'+(s.virtual_closed?' closed':'')+'">'+(s.virtual_closed ? 'Virtual auditions closed on ' : 'Due by ')+escH(s.virtual_deadline_label)+'</div>' : ''
+  if(s.virtual_closed && !EDIT_MODE){
+    return '<div class="form-group"><label>Audition Videos</label>'+dl+'</div>'
+  }
+  var locked = s.virtual_closed && EDIT_MODE
+  return `<div class="form-group"><label>Audition Videos</label>
+      ${dl}
+      <div class="hint" style="margin:0 0 10px">${locked ? "The deadline has passed, so your videos can't be changed." : 'Add up to '+MAX_MEDIA+': upload short clips (up to 15MB each) or paste links to longer videos (YouTube, Google Drive, Vimeo…). Give each one a label so we know what it is.'}</div>
+      <div id="media-list" class="media-list"></div>
+      ${locked ? '' : `<div class="media-add" id="media-add">
+        <input type="file" id="f-media-files" accept=".mp4,.mov,.webm,.m4v,.mp3,.m4a,.wav" multiple style="display:none" onchange="uploadMediaFiles(this)"/>
+        <button type="button" class="media-add-btn" onclick="document.getElementById('f-media-files').click()">+ Upload video or audio</button>
+        <button type="button" class="media-add-btn" onclick="addMediaLink()">+ Add a link</button>
+      </div>`}
+      <div class="status-msg error" id="media-status" style="text-align:left"></div>
     </div>`
+}
+
+function renderMedia(){
+  var el = document.getElementById('media-list'); if(!el) return
+  var locked = SETTINGS.virtual_closed && EDIT_MODE
+  el.innerHTML = MEDIA.map(function(m, i){
+    var what = m.type === 'file'
+      ? '<a href="'+escH(m.url)+'" target="_blank">'+escH(m.filename || 'Uploaded file')+'</a>'
+      : (locked ? '<a href="'+escH(m.url)+'" target="_blank">'+escH(m.url)+'</a>'
+                : '<input type="url" value="'+escH(m.url)+'" placeholder="Paste a link (YouTube, Google Drive, Vimeo…)" oninput="MEDIA['+i+'].url=this.value.trim()"/>')
+    return '<div class="media-item">'
+      + '<div class="media-icon">'+(m.type === 'file' ? '▶' : '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>')+'</div>'
+      + '<div class="media-main">'
+      +   '<input type="text" class="media-label" value="'+escH(m.label||'')+'" maxlength="60" placeholder="Label (e.g. Song, Monologue, Dance)" oninput="MEDIA['+i+'].label=this.value" '+(locked?'disabled':'')+'/>'
+      +   '<div class="media-what">'+what+'</div>'
+      + '</div>'
+      + (locked ? '' : '<button type="button" class="media-x" title="Remove" onclick="MEDIA.splice('+i+',1);renderMedia()">×</button>')
+      + '</div>'
+  }).join('')
+  var add = document.getElementById('media-add')
+  if(add) add.style.display = MEDIA.length >= MAX_MEDIA ? 'none' : ''
+}
+
+function addMediaLink(){
+  if(MEDIA.length >= MAX_MEDIA) return
+  MEDIA.push({type:'link', url:'', label:''})
+  renderMedia()
+  var inputs = document.querySelectorAll('#media-list input[type=url]'); if(inputs.length) inputs[inputs.length-1].focus()
+}
+
+async function uploadMediaFiles(inputEl){
+  var files = Array.from(inputEl.files || [])
+  inputEl.value = ''
+  var st = document.getElementById('media-status'); st.textContent = ''
+  var room = MAX_MEDIA - MEDIA.length
+  if(files.length > room){ st.textContent = 'You can add up to '+MAX_MEDIA+' videos. Only the first '+room+' will be uploaded.'; files = files.slice(0, room) }
+  for(var i = 0; i < files.length; i++){
+    var f = files[i]
+    if(f.size > 15*1024*1024){ st.textContent = '"'+f.name+'" is over 15MB. Upload it to YouTube or Google Drive and add the link instead.'; continue }
+    var holder = {type:'file', url:'', label:'', filename: f.name + ' (uploading…)', uploading: true}
+    MEDIA.push(holder); renderMedia()
+    try{
+      var fd = new FormData(); fd.append('file', f); fd.append('kind', 'media')
+      var d = await (await fetch('/api/auditions/submit-file', {method:'POST', body: fd})).json()
+      if(!d.ok) throw new Error(d.error || 'Upload failed')
+      holder.url = d.url; holder.filename = d.filename; delete holder.uploading
+    } catch(e){
+      MEDIA.splice(MEDIA.indexOf(holder), 1)
+      st.textContent = '"'+f.name+'": '+(e.message || 'Upload failed')
+    }
+    renderMedia()
+  }
 }
 
 function dateGroupedSlotPickerHtml(){
@@ -651,15 +738,19 @@ function setAuditionMode(mode){
       ipArea.innerHTML = dateGroupedSlotPickerHtml()
       if((window._SLOT_DATE_ORDER||[]).length) selectAuditionDate(window._SLOT_DATE_ORDER[0])
     }
-    // Switching to in-person clears any video selection, since only one mode applies
-    var linkEl = document.getElementById('f-video-link'); if(linkEl) linkEl.value = ''
-    UPLOADED.video_clip = null
   } else {
     if(!vArea.dataset.built){
       vArea.dataset.built = '1'
       vArea.innerHTML = auditionVideoFieldHtml()
+      renderMedia()
     }
     SELECTED_SLOT = null
+    document.querySelectorAll('.slot-btn.selected').forEach(function(el){ el.classList.remove('selected') })
+  }
+  var sb = document.getElementById('submit-btn')
+  if(sb && !EDIT_MODE){
+    var shut = mode === 'virtual' && SETTINGS.virtual_closed
+    sb.disabled = shut; sb.textContent = shut ? 'Virtual auditions are closed' : 'Submit Audition'
   }
 }
 
@@ -723,8 +814,9 @@ function collectAuditionFormPayload(){
     submitter_name: name,
     submitter_email: document.getElementById('f-email')?.value.trim()||null,
     roles_requested: rolesRequested,
-    video_url: document.getElementById('f-video-link')?.value.trim()||null,
-    video_clip_url: UPLOADED.video_clip,
+    video_url: null,
+    video_clip_url: null,
+    media: SELECTED_SLOT ? [] : MEDIA.filter(function(m){ return m.url && !m.uploading }).map(function(m){ return {type:m.type, url:m.url, label:(m.label||'').trim(), filename:m.filename||''} }),
     resume_url: document.getElementById('f-resume-link')?.value.trim()||null,
     resume_file_url: UPLOADED.resume,
     headshot_url: document.getElementById('f-headshot-link')?.value.trim()||null,
@@ -753,6 +845,7 @@ function collectAuditionFormPayload(){
 
 async function submitAudition(){
   var statusEl = document.getElementById('submit-status')
+  if(MEDIA.some(function(m){ return m.uploading })){ statusEl.textContent = 'Please wait for your videos to finish uploading.'; statusEl.className = 'status-msg error'; return }
   var payload = collectAuditionFormPayload()
   if(!payload.submitter_name){ statusEl.textContent = 'Please enter your name.'; statusEl.className = 'status-msg error'; return }
   payload.context_type = CONTEXT_TYPE
@@ -896,6 +989,7 @@ function exitEditMode(){
   EDIT_PASSPHRASE = null
   EDIT_SUBMISSION = null
   UPLOADED = { resume: null, headshot: null, video_clip: null }
+  MEDIA = []
   SELECTED_SLOT = null
   render()
 }
@@ -960,9 +1054,8 @@ function prefillFormFromSubmission(sub){
   } else if(document.getElementById('mode-tab-virtual')){
     setAuditionMode('virtual')
   }
-  setVal('f-video-link', sub.video_url)
-  if(sub.video_clip_url && document.getElementById('vid-tab-clip')) setVidMode('clip')
-  else if(sub.video_url && document.getElementById('vid-tab-link')) setVidMode('link')
+  MEDIA = (sub.media || []).map(function(m){ return {type:m.type, url:m.url, label:m.label||'', filename:m.filename||''} })
+  renderMedia()
 
   // Already-uploaded files — show as on-file (with an actual preview/link,
   // not just a claim) without requiring a re-upload; carried forward in
@@ -975,7 +1068,6 @@ function prefillFormFromSubmission(sub){
   }
   markUploaded('resume', sub.resume_file_url)
   markUploaded('headshot', sub.headshot_file_url)
-  markUploaded('video_clip', sub.video_clip_url)
 }
 
 async function saveAuditionEdits(){

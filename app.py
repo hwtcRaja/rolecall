@@ -10319,6 +10319,9 @@ def get_audition_settings(context_type, context_id):
     slots = aud_label_slots([dict(x) for x in slots], row['audition_dates'])
     # Description and instructions are formatted text (HTML from the editor);
     # *_html is always safe to drop into a page, older plain text included.
+    _dl, _passed, _lab = _aud_virtual_deadline(row)
+    row['virtual_deadline_label'] = _lab
+    row['virtual_closed'] = _passed
     row['description_html'] = sanitize_rich_html(row.get('description') or '')
     row['instructions_html'] = sanitize_rich_html(row.get('instructions') or '')
     row['slots'] = slots
@@ -10441,6 +10444,7 @@ def save_audition_settings(context_type, context_id):
     ask_roles = bool(d.get('ask_roles', True))
     # Cast list reveal countdown — a datetime-local string like
     # "2026-05-16T19:00", or None/'' to clear it.
+    virtual_deadline = (d.get('virtual_deadline') or '').strip()[:16] or None
     reveal_raw = d.get('cast_list_reveal_at')
     reveal_at = (reveal_raw or '').strip() or None
     if existing:
@@ -10477,6 +10481,8 @@ def save_audition_settings(context_type, context_id):
              collect_age,collect_pron,collect_phone_,collect_heard,custom_q_json,
              location_name,location_address,director,performance_dates,performance_location,rehearsal_schedule_url,
              aud_time_end,show_rehearsal,ask_roles,aud_dates_json))
+    if 'virtual_deadline' in d:
+        execute(conn, 'UPDATE audition_settings SET virtual_deadline=%s WHERE context_id=%s AND context_type=%s', (virtual_deadline, context_id, context_type))
     conn.commit(); conn.close()
     return jsonify({'ok': True})
 
@@ -10606,7 +10612,7 @@ def talent_detail(pid):
         subs = fetchall(conn, '''SELECT s.id, s.context_type, s.context_id, s.submitted_at, s.status, s.cast_role,
                 s.cast_title, COALESCE(s.roles_requested,'[]') AS roles_requested, s.role_requested, s.admin_notes,
                 s.notes, s.audition_type, s.headshot_url, s.headshot_file_url, s.resume_url, s.resume_file_url,
-                s.video_url, s.video_clip_url, s.crew_interest, COALESCE(s.crew_roles_requested,'[]') AS crew_roles_requested,
+                s.video_url, s.video_clip_url, COALESCE(s.media,'[]') AS media, s.crew_interest, COALESCE(s.crew_roles_requested,'[]') AS crew_roles_requested,
                 sl.slot_date, c.queue_number, c.status AS checkin_status
             FROM audition_submissions s
             LEFT JOIN audition_slots sl ON sl.id=s.slot_id
@@ -10720,7 +10726,7 @@ def get_audition_submissions(context_type, context_id):
             COALESCE(s.cast_role, '') as cast_role,
             COALESCE(s.audition_type, 'virtual') as audition_type,
             s.slot_id, s.birthday, s.is_minor, s.pronouns, s.phone, s.how_heard,
-            s.resume_file_url, s.headshot_file_url, s.video_clip_url,
+            s.resume_file_url, s.headshot_file_url, s.video_clip_url, COALESCE(s.media, '[]') AS media,
             s.crew_interest, COALESCE(s.crew_roles_requested, '[]') as crew_roles_requested, s.crew_experience,
             s.submitter_passphrase, COALESCE(s.custom_answers, '{}') as custom_answers,
             s.talent_person_id,
@@ -12649,7 +12655,48 @@ AUDITION_SUBMIT_FILE_TYPES = {
     'resume': {'pdf','doc','docx'},
     'headshot': {'png','jpg','jpeg'},
     'video_clip': {'mp4','mov','webm'},
+    # one of several videos/recordings on a virtual audition
+    'media': {'mp4','mov','webm','m4v','mp3','m4a','wav'},
 }
+AUDITION_MAX_MEDIA = 6
+
+
+def _aud_clean_media(items):
+    """Virtual audition videos: a list of uploaded files and/or links, each
+    with an optional label like "Song" or "Monologue"."""
+    out = []
+    for m in (items or [])[:AUDITION_MAX_MEDIA]:
+        if not isinstance(m, dict):
+            continue
+        url = (m.get('url') or '').strip()
+        if not url or len(url) > 1000:
+            continue
+        t = 'file' if m.get('type') == 'file' else 'link'
+        if t == 'link' and not url.lower().startswith(('http://', 'https://')):
+            import re as _re
+            if _re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*:', url) or ' ' in url or '.' not in url:
+                continue   # not a web link
+            url = 'https://' + url
+        if t == 'file' and not (url.startswith('/static/') or url.startswith('https://')):
+            continue
+        out.append({'type': t, 'url': url, 'label': (m.get('label') or '').strip()[:60],
+                    'filename': (m.get('filename') or '').strip()[:200]})
+    return out
+
+
+def _aud_virtual_deadline(settings):
+    """(deadline datetime or None, passed?, label) in Eastern time."""
+    raw = (settings or {}).get('virtual_deadline') or ''
+    if not raw:
+        return None, False, ''
+    try:
+        dl = datetime.fromisoformat(str(raw)[:16])
+    except Exception:
+        return None, False, ''
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo('America/New_York')).replace(tzinfo=None)
+    lab = dl.strftime('%A, %B ') + str(dl.day) + ' at ' + dl.strftime('%I:%M %p').lstrip('0')
+    return dl, now > dl, lab
 AUDITION_SUBMIT_FILE_MAX_BYTES = 15 * 1024 * 1024
 
 @app.route('/api/auditions/submit-file', methods=['POST'])
@@ -12721,6 +12768,21 @@ def submit_audition():
             return jsonify({'error': 'This slot is now full. Please choose another time.'}), 400
         audition_type = 'in_person'
 
+    media = _aud_clean_media(d.get('media'))
+    if audition_type != 'in_person':
+        _dl, _passed, _lab = _aud_virtual_deadline(settings)
+        if _passed:
+            conn.close()
+            return jsonify({'error': f'Virtual auditions closed on {_lab}.' + (' You can still book an in-person time.' if settings.get('allow_slots') else '')}), 400
+    # the first file/link also fills the older single video fields, so
+    # anything that still reads those keeps working
+    if media and not (d.get('video_clip_url') or '').strip():
+        f1 = next((m for m in media if m['type'] == 'file'), None)
+        if f1: d['video_clip_url'] = f1['url']
+    if media and not (d.get('video_url') or '').strip():
+        l1 = next((m for m in media if m['type'] == 'link'), None)
+        if l1: d['video_url'] = l1['url']
+
     passphrase  = (d.get('passphrase') or '').strip()
     family      = fetchone(conn, 'SELECT * FROM families WHERE passphrase=%s', (passphrase,)) if passphrase else None
     family_id   = family['id'] if family else None
@@ -12764,6 +12826,7 @@ def submit_audition():
         (d.get('how_heard') or '').strip() or None,
         json.dumps(d.get('custom_answers') or {}),
     ))
+    execute(conn, 'UPDATE audition_submissions SET media=%s WHERE id=%s', (json.dumps(media), sid))
     conn.commit()
     try:
         link_submission_to_talent(conn, {'id': sid, 'submitter_name': name,
@@ -12969,6 +13032,12 @@ def get_my_audition_submission():
     except Exception: sub['crew_roles_requested'] = []
     try: sub['custom_answers'] = json.loads(sub.get('custom_answers') or '{}')
     except Exception: sub['custom_answers'] = {}
+    try: sub['media'] = json.loads(sub.get('media') or '[]')
+    except Exception: sub['media'] = []
+    # older submissions only have the single video fields
+    if not sub['media']:
+        if sub.get('video_clip_url'): sub['media'].append({'type': 'file', 'url': sub['video_clip_url'], 'label': '', 'filename': ''})
+        if sub.get('video_url'): sub['media'].append({'type': 'link', 'url': sub['video_url'], 'label': '', 'filename': ''})
     if not sub.get('cast_role'): sub['cast_role'] = ''
     resp = jsonify(sub)
     resp.headers['Cache-Control'] = 'no-store'
@@ -13017,6 +13086,30 @@ def update_my_audition_submission():
         return jsonify({'error': 'Name is required'}), 400
     old_slot_id = sub.get('slot_id')
     new_slot_id = (d.get('slot_id') or '').strip() or None
+    media = _aud_clean_media(d.get('media'))
+    try:
+        old_media = json.loads(sub.get('media') or '[]')
+    except Exception:
+        old_media = []
+    if not new_slot_id:
+        st = fetchone(conn, 'SELECT * FROM audition_settings WHERE context_id=%s AND context_type=%s',
+                      (sub['context_id'], sub['context_type'])) or {}
+        _dl, _passed, _lab = _aud_virtual_deadline(st)
+        old_urls = [m.get('url') for m in _aud_clean_media(old_media)] or \
+            [u for u in (sub.get('video_clip_url'), sub.get('video_url')) if u]
+        new_urls = [m['url'] for m in media] or \
+            [u for u in ((d.get('video_clip_url') or '').strip(), (d.get('video_url') or '').strip()) if u]
+        same = sorted(old_urls) == sorted(new_urls)
+        if _passed and not same:
+            conn.close()
+            return jsonify({'error': f"Virtual auditions closed on {_lab}, so your videos can't be changed now. Everything else can still be updated."}), 400
+    if media and not (d.get('video_clip_url') or '').strip():
+        f1 = next((m for m in media if m['type'] == 'file'), None)
+        if f1: d['video_clip_url'] = f1['url']
+    if media and not (d.get('video_url') or '').strip():
+        l1 = next((m for m in media if m['type'] == 'link'), None)
+        if l1: d['video_url'] = l1['url']
+    execute(conn, 'UPDATE audition_submissions SET media=%s WHERE id=%s', (json.dumps(media), sub['id']))
     execute(conn, """UPDATE audition_submissions SET
         submitter_name=%s, submitter_email=%s, role_requested=%s, roles_requested=%s, video_url=%s,
         resume_url=%s, headshot_url=%s, notes=%s, resume_file_url=%s,
@@ -36059,6 +36152,9 @@ def run_migrations_manual():
         # what kind of audition the slot is for (general, dancers only, callbacks…);
         # blank = take it from the audition date it falls in
         "ALTER TABLE audition_slots ADD COLUMN IF NOT EXISTS audition_kind TEXT DEFAULT ''",
+        # virtual auditions: several videos/links per person, and a deadline
+        "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS media TEXT DEFAULT '[]'",
+        "ALTER TABLE audition_settings ADD COLUMN IF NOT EXISTS virtual_deadline TEXT",
         "ALTER TABLE audition_slots ADD COLUMN IF NOT EXISTS audition_label TEXT DEFAULT ''",
         "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS slot_id TEXT",
         "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS audition_type TEXT DEFAULT 'virtual'",

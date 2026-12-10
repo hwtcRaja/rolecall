@@ -5252,6 +5252,37 @@ def sanitize_rich_html(text):
     return html.strip()
 
 
+def _aud_slot_kind_in(d):
+    """(kind, label) for a slot from a create/generate/update request.
+    Blank kind means 'match the audition date it falls in'."""
+    k = d.get('audition_kind') or ''
+    if k not in AUD_DATE_KINDS:
+        return '', ''
+    if k == 'other':
+        lab = (d.get('audition_label') or '').strip()[:60]
+        return ('other', lab) if lab else ('', '')
+    return k, AUD_DATE_KINDS[k]
+
+
+def aud_label_slots(slots, dates):
+    """Give each slot kind/kind_label: its own type if one was picked,
+    otherwise the type of the audition date (and time window) it falls in."""
+    dates = _aud_clean_dates(dates)
+    for sl in slots or []:
+        k, lab = sl.get('audition_kind') or '', sl.get('audition_label') or ''
+        if k:
+            sl['kind'], sl['kind_label'], sl['kind_from'] = k, (lab or AUD_DATE_KINDS.get(k, '')), 'slot'
+            continue
+        same = [a for a in dates if a['date'] == str(sl.get('slot_date') or '')[:10]]
+        st = str(sl.get('start_time') or '')[:5]
+        hit = [a for a in same if (not a.get('start_time') or a['start_time'] <= st) and (not a.get('end_time') or st < a['end_time'])]
+        pick = hit[0] if hit else (same[0] if len(same) == 1 else None)
+        sl['kind'] = pick['kind'] if pick else ''
+        sl['kind_label'] = pick['label'] if pick else ''
+        sl['kind_from'] = 'date' if pick else ''
+    return slots
+
+
 def rich_html_to_text(html):
     """Plain-text version (for previews and texts)."""
     import re
@@ -10285,6 +10316,7 @@ def get_audition_settings(context_type, context_id):
         row['audition_dates'] = [{'date': row.get('audition_date'), 'start_time': row.get('audition_time'),
             'end_time': row.get('audition_time_end')}]
     row['audition_dates'] = _aud_clean_dates(row['audition_dates'])
+    slots = aud_label_slots([dict(x) for x in slots], row['audition_dates'])
     # Description and instructions are formatted text (HTML from the editor);
     # *_html is always safe to drop into a page, older plain text included.
     row['description_html'] = sanitize_rich_html(row.get('description') or '')
@@ -12387,10 +12419,14 @@ def create_audition_slot_v2():
     d = request.json or {}
     conn = get_db()
     sid = str(_uas.uuid4())
+    if not (d.get('slot_date') or '').strip() or not (d.get('start_time') or '').strip():
+        conn.close()
+        return jsonify({'error': 'Pick a date and start time'}), 400
+    _k, _lab = _aud_slot_kind_in(d)
     execute(conn, '''INSERT INTO audition_slots
         (id, context_type, context_id, slot_date, start_time, end_time,
-         slot_type, location, capacity, sort_order, status)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'open')''',
+         slot_type, location, capacity, sort_order, status, audition_kind, audition_label)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'open',%s,%s)''',
         (sid,
          d.get('context_type', 'program'),
          d.get('context_id', ''),
@@ -12400,7 +12436,7 @@ def create_audition_slot_v2():
          d.get('slot_type', 'in_person'),
          (d.get('location') or '').strip() or None,
          int(d.get('capacity') or 1),
-         int(d.get('sort_order') or 0)))
+         int(d.get('sort_order') or 0), _k, _lab))
     conn.commit(); conn.close()
     return jsonify({'ok': True, 'id': sid})
 
@@ -12427,6 +12463,7 @@ def generate_audition_slots():
     slot_type = d.get('slot_type', 'in_person')
     location = (d.get('location') or '').strip()
     days_of_week = d.get('days_of_week') or []
+    gen_kind, gen_label = _aud_slot_kind_in(d)
     if not start_date or not open_time or not close_time:
         return jsonify({'error': 'start_date, open_time and close_time required'}), 400
     DAY_MAP = {'Monday':0,'Tuesday':1,'Wednesday':2,'Thursday':3,'Friday':4,'Saturday':5,'Sunday':6}
@@ -12451,19 +12488,36 @@ def generate_audition_slots():
                 s_end = slot_start + slot_td
                 execute(conn, '''INSERT INTO audition_slots
                     (id, context_type, context_id, slot_date, start_time, end_time,
-                     slot_type, location, capacity, sort_order, status)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'open')''',
+                     slot_type, location, capacity, sort_order, status, audition_kind, audition_label)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'open',%s,%s)''',
                     (str(_uasg.uuid4()), context_type, context_id,
                      cur.isoformat(),
                      slot_start.strftime('%H:%M'), s_end.strftime('%H:%M'),
                      slot_type, location or None,
-                     capacity, sort_order))
+                     capacity, sort_order, gen_kind, gen_label))
                 sort_order += 1
                 created += 1
                 slot_start = s_end + gap_td
         cur += _dtasg.timedelta(days=1)
     conn.commit(); conn.close()
     return jsonify({'ok': True, 'created': created})
+
+
+@app.route('/api/auditions/slots/bulk-kind', methods=['POST'])
+def bulk_kind_audition_slots():
+    """Set the audition type on a group of slots (blank = match the dates)."""
+    err = require_auth()
+    if err: return err
+    d = request.json or {}
+    ids = [x for x in (d.get('slot_ids') or []) if x]
+    if not ids:
+        return jsonify({'error': 'Select at least one slot'}), 400
+    k, lab = _aud_slot_kind_in(d)
+    conn = get_db()
+    ph = ','.join(['%s'] * len(ids))
+    execute(conn, f'UPDATE audition_slots SET audition_kind=%s, audition_label=%s WHERE id IN ({ph})', tuple([k, lab] + ids))
+    conn.commit(); conn.close()
+    return jsonify({'ok': True, 'updated': len(ids)})
 
 
 @app.route('/api/auditions/slots/<sid>', methods=['DELETE'])
@@ -36002,6 +36056,10 @@ def run_migrations_manual():
         "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS approval_history TEXT DEFAULT '[]'",
         "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS denial_reason TEXT DEFAULT ''",
         "ALTER TABLE audition_slots ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'open'",
+        # what kind of audition the slot is for (general, dancers only, callbacks…);
+        # blank = take it from the audition date it falls in
+        "ALTER TABLE audition_slots ADD COLUMN IF NOT EXISTS audition_kind TEXT DEFAULT ''",
+        "ALTER TABLE audition_slots ADD COLUMN IF NOT EXISTS audition_label TEXT DEFAULT ''",
         "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS slot_id TEXT",
         "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS audition_type TEXT DEFAULT 'virtual'",
         "UPDATE audition_settings SET context_type='production' WHERE context_type IS NULL",

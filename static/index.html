@@ -664,6 +664,7 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
 .rte-sep{width:1px;height:18px;background:var(--border-md);margin:0 4px}
 .rte-body{padding:10px 12px;font-size:13.5px;line-height:1.55;outline:none;overflow-y:auto;max-height:340px}
 .rte-body:empty:before{content:attr(data-placeholder);color:var(--text-muted)}
+.rte-body hr,.aud-rich hr{border:none;border-top:1.5px solid var(--border-md);margin:12px 0}
 .rte-body p{margin:0 0 8px}.rte-body h3{font-size:15px;margin:10px 0 6px}.rte-body ul,.rte-body ol{margin:0 0 8px;padding-left:22px}.rte-body a{color:var(--teal-dark)}
 .aud-rich p{margin:0 0 8px}.aud-rich h3{font-size:15px;margin:10px 0 6px}.aud-rich ul,.aud-rich ol{margin:0 0 8px;padding-left:22px}
 </style>
@@ -15700,6 +15701,7 @@ function rteHtml(id, html, placeholder, minH){
     +   b('insertUnorderedList','<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="9" y1="6" x2="20" y2="6"/><line x1="9" y1="12" x2="20" y2="12"/><line x1="9" y1="18" x2="20" y2="18"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/></svg>','Bulleted list')
     +   b('insertOrderedList','<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="10" y1="6" x2="20" y2="6"/><line x1="10" y1="12" x2="20" y2="12"/><line x1="10" y1="18" x2="20" y2="18"/><text x="2" y="8" font-size="7" fill="currentColor" stroke="none">1</text><text x="2" y="14" font-size="7" fill="currentColor" stroke="none">2</text><text x="2" y="20" font-size="7" fill="currentColor" stroke="none">3</text></svg>','Numbered list')
     +   '<span class="rte-sep"></span>'
+    +   b('insertHorizontalRule','<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="3" y1="12" x2="21" y2="12"/></svg>','Divider line')
     +   b('link','<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>','Add a link')
     +   b('removeFormat','<span style="text-decoration:line-through">T</span>','Clear formatting')
     + '</div>'
@@ -15722,7 +15724,7 @@ function rteCmd(id, cmd, arg){
     var cur = (document.queryCommandValue('formatBlock')||'').toLowerCase()
     document.execCommand('formatBlock', false, cur === arg ? 'p' : arg); return
   }
-  document.execCommand(cmd, false, arg || null)
+  if(arg) document.execCommand(cmd, false, arg); else document.execCommand(cmd)
 }
 function rtePaste(e){
   // keep pasted text clean (no fonts/colors from Word or Google Docs), but keep line breaks

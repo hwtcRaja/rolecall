@@ -655,6 +655,17 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
 .dash-nums{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
 @media (max-width:900px){.dash-grid{grid-template-columns:minmax(0,1fr)}}
 
+
+.rte-wrap{border:1.5px solid var(--border-md);border-radius:var(--radius);background:var(--surface);overflow:hidden}
+.rte-wrap:focus-within{border-color:var(--teal)}
+.rte-bar{display:flex;flex-wrap:wrap;align-items:center;gap:2px;padding:4px 6px;border-bottom:1px solid var(--border);background:var(--bg)}
+.rte-btn{background:none;border:none;border-radius:6px;min-width:30px;height:28px;padding:0 6px;cursor:pointer;color:var(--text);font-size:13.5px;font-family:inherit;display:inline-flex;align-items:center;justify-content:center}
+.rte-btn:hover{background:var(--border)}
+.rte-sep{width:1px;height:18px;background:var(--border-md);margin:0 4px}
+.rte-body{padding:10px 12px;font-size:13.5px;line-height:1.55;outline:none;overflow-y:auto;max-height:340px}
+.rte-body:empty:before{content:attr(data-placeholder);color:var(--text-muted)}
+.rte-body p{margin:0 0 8px}.rte-body h3{font-size:15px;margin:10px 0 6px}.rte-body ul,.rte-body ol{margin:0 0 8px;padding-left:22px}.rte-body a{color:var(--teal-dark)}
+.aud-rich p{margin:0 0 8px}.aud-rich h3{font-size:15px;margin:10px 0 6px}.aud-rich ul,.aud-rich ol{margin:0 0 8px;padding-left:22px}
 </style>
  <link href="https://cdn.quilljs.com/1.3.7/quill.snow.css" rel="stylesheet">
 </head>
@@ -725,7 +736,7 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
         <div class="nav-item" onclick="navTo('talent',this)"><span class="nav-icon" id="ni-talent"></span>Talent Database</div>
         <div class="nav-section">Box Office &amp; Patrons</div>
         <div class="nav-item" onclick="navTo('marquee',this)"><span class="nav-icon" id="ni-marquee"></span>Marquee</div>
-        <div class="nav-item" onclick="navTo('refund-requests',this)" style="padding-left:28px"><span class="nav-icon" id="ni-refund-requests"></span>Refund Requests<span class="nav-badge" id="refund-req-badge" style="display:none">0</span></div>
+        <div class="nav-item" onclick="navTo('refund-requests',this)" style="padding-left:28px"><span class="nav-icon" id="ni-refund-requests"></span>Refund Requests</div>
         <div class="nav-item" onclick="navTo('patrons',this)"><span class="nav-icon" id="ni-patrons"></span>Patrons</div>
         <div class="nav-section">Education &amp; Programming</div>
         <div class="nav-item" onclick="navTo('youth',this)"><span class="nav-icon" id="ni-youth"></span>Participants</div>
@@ -4853,10 +4864,6 @@ async function loginSuccess(user){
  refreshInboxNavBadge()
  if(canView('proposals')) refreshProposalsNavBadge()
  if(!window._inboxBadgeTimer) window._inboxBadgeTimer = setInterval(refreshInboxNavBadge, 120000)
- if(canView('refund_requests')){
-  refreshRefundRequestsNavBadge()
-  if(!window._rrBadgeTimer) window._rrBadgeTimer = setInterval(refreshRefundRequestsNavBadge, 120000)
- }
  // Deep-link support — a link like #refund-requests (used in email
  // notifications) should actually land there instead of always dumping
  // everyone on the dashboard regardless of what URL they followed.
@@ -9628,21 +9635,6 @@ function onInboxSearchInput(){
 
 // Sidebar badge: number of Open tickets (with unread in the tooltip),
 // loaded at login and every 2 minutes, not just when the Inbox is opened
-// Refund Requests badge: requests staff need to act on — new (Pending tab)
-// plus fully signed off by the board and ready to send through Square
-// (Ready to Process tab). Requests waiting on the President/Treasurer
-// aren't counted, since staff can't move those along.
-async function refreshRefundRequestsNavBadge(){
- var badge = document.getElementById('refund-req-badge'); if(!badge) return
- try{
-  var r = await api('/api/refund-requests/badge')
-  if(!r || r.error) return
-  var n = (r.pending||0) + (r.ready||0)
-  badge.textContent = n
-  badge.title = (r.pending||0)+' new · '+(r.ready||0)+' ready to process'
-  badge.style.display = n ? '' : 'none'
- }catch(e){}
-}
 async function refreshProposalsNavBadge(){
   try{ var d = await api('/api/proposals'); if(d && !d.error){ _prop.list = d.proposals; _prop.meta = d; updateProposalsBadge() } }catch(e){}
 }
@@ -14152,8 +14144,8 @@ function renderAuditionsAdmin(contextType, contextId, containerId, settings, sub
    <span style="font-size:12px;color:var(--text-muted);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Public audition form: <strong>${window.location.origin}/audition/${settings.context_slug||contextId}</strong></span>
    <button class="btn btn-secondary btn-sm" onclick="copyAuditionPublicLink('${settings.context_slug||contextId}')" style="flex-shrink:0">Copy Link</button>
   </div>
-  ${(settings.audition_dates&&settings.audition_dates.length)?`<div style="font-size:13px;color:var(--text-muted);margin-top:8px">${settings.audition_dates.map(ad=>formatDate(ad.date)+(ad.start_time?' at '+fmtTime(ad.start_time):'')).join(' · ')}${settings.location?' · '+escHtml(settings.location):''}</div>`:(settings.audition_date?`<div style="font-size:13px;color:var(--text-muted);margin-top:8px">${formatDate(settings.audition_date)}${settings.audition_time?' at '+fmtTime(settings.audition_time):''} ${settings.location?'· '+escHtml(settings.location):''}</div>`:'')}
-  ${settings.description?`<div style="font-size:13px;color:var(--text-muted);margin-top:6px;line-height:1.5">${escHtml(settings.description)}</div>`:''}
+  ${(settings.audition_dates&&settings.audition_dates.length)?`<div style="font-size:13px;color:var(--text-muted);margin-top:8px">${settings.audition_dates.map(ad=>escHtml(audDateLine(ad))).join(' · ')}${settings.location?' · '+escHtml(settings.location):''}</div>`:(settings.audition_date?`<div style="font-size:13px;color:var(--text-muted);margin-top:8px">${formatDate(settings.audition_date)}${settings.audition_time?' at '+fmtTime(settings.audition_time):''} ${settings.location?'· '+escHtml(settings.location):''}</div>`:'')}
+  ${settings.description_html?`<div class="aud-rich" style="font-size:13px;color:var(--text-muted);margin-top:6px;line-height:1.5">${settings.description_html}</div>`:''}
   ${roles.length?`<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px">${roles.map(r=>'<span style="background:var(--teal-50);color:var(--teal-dark);padding:2px 9px;border-radius:20px;font-size:12px;font-weight:600">'+escHtml(r)+'</span>').join('')}</div>`:''}
  </div>`
 
@@ -15499,10 +15491,10 @@ function openAuditionSettingsModal(contextType, contextId, containerId, startTab
  </div>
  <div class="form-group">
  <label>Description / What to Prepare</label>
- <textarea id="aud-s-desc" rows="3" style="resize:vertical">${escHtml(settings.description||'')}</textarea>
+ ${rteHtml('aud-s-desc', settings.description_html||'', 'What the show is about, what to prepare, what to wear…', 120)}
  </div>
  <div class="form-group">
- <label>Audition Date(s) &amp; Time(s)</label>
+ <label>Audition Date(s) &amp; Time(s) <span style="font-weight:400;color:var(--text-muted)">— general auditions, dance calls, callbacks…</span></label>
  <div id="aud-s-dates-list" style="display:flex;flex-direction:column;gap:8px;margin-bottom:8px"></div>
  <button type="button" class="btn btn-secondary btn-sm" onclick="addAudDateRow()" style="font-size:12px">+ Add Another Date</button>
  </div>
@@ -15535,7 +15527,7 @@ function openAuditionSettingsModal(contextType, contextId, containerId, startTab
  </div>
  <div class="form-group">
  <label>Additional Instructions</label>
- <textarea id="aud-s-instructions" rows="2" style="resize:vertical" placeholder="Any other prep notes for families…">${escHtml(settings.instructions||'')}</textarea>
+ ${rteHtml('aud-s-instructions', settings.instructions_html||'', 'Any other prep notes for families…', 70)}
  </div>
  <div class="form-group">
  <label>Also notify this email on submissions <span style="font-weight:400;color:var(--text-muted)">(in addition to admins)</span></label>
@@ -15692,33 +15684,104 @@ function openAuditionSettingsModal(contextType, contextId, containerId, startTab
  })
 }
 
+// ── Small formatted-text editor (bold, italics, headings, lists, links) ──
+// rteHtml(id, html, placeholder, minHeight) renders it; rteValue(id) reads it.
+// The server cleans the HTML down to a safe set of tags when it's saved.
+function rteHtml(id, html, placeholder, minH){
+  var b = function(cmd, label, title, extra){ return '<button type="button" class="rte-btn" title="'+title+'" onmousedown="event.preventDefault()" onclick="rteCmd(\''+id+'\',\''+cmd+'\''+(extra?','+extra:'')+')">'+label+'</button>' }
+  return '<div class="rte-wrap" id="'+id+'-wrap">'
+    + '<div class="rte-bar">'
+    +   b('bold','<b>B</b>','Bold') + b('italic','<i>I</i>','Italic') + b('underline','<u>U</u>','Underline')
+    +   '<span class="rte-sep"></span>'
+    +   b('formatBlock','H','Heading','\'h3\'') + b('formatBlock','¶','Normal text','\'p\'')
+    +   '<span class="rte-sep"></span>'
+    +   b('insertUnorderedList','<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="9" y1="6" x2="20" y2="6"/><line x1="9" y1="12" x2="20" y2="12"/><line x1="9" y1="18" x2="20" y2="18"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/></svg>','Bulleted list')
+    +   b('insertOrderedList','<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="10" y1="6" x2="20" y2="6"/><line x1="10" y1="12" x2="20" y2="12"/><line x1="10" y1="18" x2="20" y2="18"/><text x="2" y="8" font-size="7" fill="currentColor" stroke="none">1</text><text x="2" y="14" font-size="7" fill="currentColor" stroke="none">2</text><text x="2" y="20" font-size="7" fill="currentColor" stroke="none">3</text></svg>','Numbered list')
+    +   '<span class="rte-sep"></span>'
+    +   b('link','<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>','Add a link')
+    +   b('removeFormat','<span style="text-decoration:line-through">T</span>','Clear formatting')
+    + '</div>'
+    + '<div id="'+id+'" class="rte-body" contenteditable="true" data-placeholder="'+escHtml(placeholder||'')+'" style="min-height:'+(minH||90)+'px" onpaste="rtePaste(event)">'+(html||'')+'</div>'
+    + '</div>'
+}
+function rteCmd(id, cmd, arg){
+  var el = document.getElementById(id); if(!el) return
+  el.focus()
+  if(cmd === 'link'){
+    var url = prompt('Link to (web address):', 'https://')
+    if(!url || url === 'https://') return
+    var sel = window.getSelection()
+    if(sel && sel.isCollapsed){ document.execCommand('insertHTML', false, '<a href="'+escHtml(url)+'">'+escHtml(url)+'</a>'); return }
+    document.execCommand('createLink', false, url); return
+  }
+  if(cmd === 'removeFormat'){ document.execCommand('removeFormat'); document.execCommand('formatBlock', false, 'p'); return }
+  if(cmd === 'formatBlock'){
+    // clicking Heading again turns it back into normal text
+    var cur = (document.queryCommandValue('formatBlock')||'').toLowerCase()
+    document.execCommand('formatBlock', false, cur === arg ? 'p' : arg); return
+  }
+  document.execCommand(cmd, false, arg || null)
+}
+function rtePaste(e){
+  // keep pasted text clean (no fonts/colors from Word or Google Docs), but keep line breaks
+  var t = (e.clipboardData || window.clipboardData).getData('text/plain')
+  if(t == null) return
+  e.preventDefault()
+  var html = escHtml(t).replace(/\r/g,'').split(/\n{2,}/).map(function(p){ return '<p>'+p.replace(/\n/g,'<br>')+'</p>' }).join('')
+  document.execCommand('insertHTML', false, html)
+}
+function rteValue(id){
+  var el = document.getElementById(id); if(!el) return ''
+  var txt = (el.innerText||'').replace(/ /g,' ').trim()
+  return txt ? el.innerHTML.trim() : ''
+}
+
 let _audDatesRows = []
 
+var AUD_DATE_KINDS = [['general','General Auditions'],['dance','Dancers Only'],['vocal','Singers Only'],['callbacks','Callbacks'],['other','Other…']]
 function renderAudDateRows(){
  const wrap = document.getElementById('aud-s-dates-list')
  if(!wrap) return
+ const lbl = 'font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:3px'
  wrap.innerHTML = _audDatesRows.map((row,i)=>`
-  <div style="display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:8px;align-items:end">
-   <div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:3px">Date</label>
-   <input type="date" value="${row.date||''}" oninput="_audDatesRows[${i}].date=this.value" style="width:100%;box-sizing:border-box"/></div>
-   <div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:3px">Start Time</label>
-   <input type="time" value="${row.start_time||''}" oninput="_audDatesRows[${i}].start_time=this.value" style="width:100%;box-sizing:border-box"/></div>
-   <div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:3px">End Time</label>
-   <input type="time" value="${row.end_time||''}" oninput="_audDatesRows[${i}].end_time=this.value" style="width:100%;box-sizing:border-box"/></div>
-   <button type="button" class="btn btn-danger btn-sm" onclick="removeAudDateRow(${i})" title="Remove this date" style="height:38px">✕</button>
+  <div style="border:1px solid var(--border);border-radius:10px;padding:10px;background:var(--bg)">
+   <div style="display:grid;grid-template-columns:${row.kind==='other'?'repeat(2,minmax(0,1fr))':'minmax(0,1fr)'};gap:8px;margin-bottom:8px">
+    <div><label style="${lbl}">Type</label>
+     <select onchange="_audDatesRows[${i}].kind=this.value;renderAudDateRows()" style="width:100%;box-sizing:border-box">
+      ${AUD_DATE_KINDS.map(k=>`<option value="${k[0]}" ${(row.kind||'general')===k[0]?'selected':''}>${k[1]}</option>`).join('')}
+     </select></div>
+    ${row.kind==='other'?`<div><label style="${lbl}">Call it</label><input type="text" value="${escHtml(row.custom_label||'')}" maxlength="60" placeholder="e.g. Kids Ensemble" oninput="_audDatesRows[${i}].custom_label=this.value" style="width:100%;box-sizing:border-box"/></div>`:''}
+   </div>
+   <div style="display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(0,1fr);gap:8px;align-items:end">
+    <div><label style="${lbl}">Date</label>
+     <input type="date" value="${row.date||''}" oninput="_audDatesRows[${i}].date=this.value" style="width:100%;box-sizing:border-box"/></div>
+    <div><label style="${lbl}">Start</label>
+     <input type="time" value="${row.start_time||''}" oninput="_audDatesRows[${i}].start_time=this.value" style="width:100%;box-sizing:border-box"/></div>
+    <div><label style="${lbl}">End</label>
+     <input type="time" value="${row.end_time||''}" oninput="_audDatesRows[${i}].end_time=this.value" style="width:100%;box-sizing:border-box"/></div>
+   </div>
+   <div style="display:flex;gap:8px;margin-top:8px;align-items:center">
+    <input type="text" value="${escHtml(row.note||'')}" maxlength="200" placeholder="${row.kind==='callbacks'?'e.g. By invitation only — we\'ll email you':row.kind==='dance'?'e.g. Wear clothes you can move in and dance shoes':'Note (optional)'}" oninput="_audDatesRows[${i}].note=this.value" style="flex:1;min-width:0;box-sizing:border-box"/>
+    <button type="button" class="btn btn-secondary btn-sm" onclick="removeAudDateRow(${i})" title="Remove this date" style="color:#991b1b;flex-shrink:0">Remove</button>
+   </div>
   </div>
  `).join('')
 }
 
 function addAudDateRow(){
- _audDatesRows.push({date:'',start_time:'',end_time:''})
+ const last = _audDatesRows[_audDatesRows.length-1] || {}
+ _audDatesRows.push({date:'',start_time:last.start_time||'',end_time:last.end_time||'',kind:'general'})
  renderAudDateRows()
 }
 
 function removeAudDateRow(i){
  _audDatesRows.splice(i,1)
- if(!_audDatesRows.length) _audDatesRows.push({date:'',start_time:'',end_time:''})
+ if(!_audDatesRows.length) _audDatesRows.push({date:'',start_time:'',end_time:'',kind:'general'})
  renderAudDateRows()
+}
+
+function audDateLine(ad){
+ return (ad.label ? ad.label + ': ' : '') + formatDate(ad.date) + (ad.start_time ? ' at ' + fmtTime(ad.start_time) : '') + (ad.end_time ? '–' + fmtTime(ad.end_time) : '')
 }
 
 function switchAudSettingsTab(tabId){
@@ -15793,7 +15856,7 @@ async function saveAuditionSettings(contextType, contextId, containerId){
  const data = {
    is_open: isOpen,
    title: document.getElementById('aud-s-title')?.value.trim()||'',
-   description: document.getElementById('aud-s-desc')?.value.trim()||'',
+   description: rteValue('aud-s-desc'),
    audition_dates: _audDatesRows.filter(r=>r.date),
    location_name: document.getElementById('aud-s-location-name')?.value.trim()||'',
    location_address: document.getElementById('aud-s-location-address')?.value.trim()||'',
@@ -15803,7 +15866,7 @@ async function saveAuditionSettings(contextType, contextId, containerId){
     show_rehearsal_schedule: !!document.getElementById('aud-s-show-rehearsal')?.checked,
    ask_roles: !!document.getElementById('aud-s-ask-roles')?.checked,
    roles,
-   instructions: document.getElementById('aud-s-instructions')?.value.trim()||'',
+   instructions: rteValue('aud-s-instructions'),
    email_submissions: document.getElementById('aud-s-email')?.value.trim()||'',
    allow_video_link: !!document.getElementById('aud-s-video')?.checked,
    allow_resume_link: !!document.getElementById('aud-s-resume')?.checked,
@@ -38036,16 +38099,9 @@ function rrStatusMeta(status){
    denied:{c:'#991b1b',bg:'#fee2e2',l:'Denied'}, processed:{c:'#1e40af',bg:'#dbeafe',l:'Processed'}}[status]
    || {c:'#6b7280',bg:'#f3f4f6',l:status||'Unknown'}
 }
-function rrBoardFlagText(r){
-  // requires_board_approval is set for any regular refund over $1,000 AND for every ticket refund
-  // (board approves all ticket refunds), so only say 'Over $1,000' when the amount actually is
-  if(!r || !r.requires_board_approval) return ''
-  return (parseInt(r.refund_amount_cents,10)||0) > 100000 ? 'Over $1,000' : 'Board approval required'
-}
 var RR_TYPE_LABELS = {refund:'Cash Refund', credit:'Account Credit', transfer:'Spot Transfer', find_replacement:'Help Find Replacement', ticket_exchange:'Ticket Exchange (another date)', ticket_refund:'Ticket Refund (needs Board approval)'}
 
 async function loadRefundRequestsPage(){
- refreshRefundRequestsNavBadge()
  var newBtn = document.getElementById('rr-new-btn')
  if(newBtn) newBtn.style.display = canEdit('refund_requests') ? '' : 'none'
  var tabs = document.getElementById('rr-status-tabs')
@@ -38090,7 +38146,7 @@ async function renderRefundRequestsList(){
      + '<div style="font-weight:700;font-size:14px">'+escHtml(r.participant_name||r.requester_name||'Unknown')+'</div>'
      + '<div style="font-size:12.5px;color:var(--text-muted);margin-top:1px">'+escHtml(r.program_name||'')+'</div>'
      + '<div style="font-size:11.5px;color:#9ca3af;margin-top:3px">'+escHtml(r.ref_number)+' · '+(RR_TYPE_LABELS[r.request_type]||r.request_type)+(r.requester_email?' · '+escHtml(r.requester_email):'')+'</div>'
-     + (rrBoardFlagText(r)?'<div style="font-size:11px;color:#b45309;font-weight:700;margin-top:4px"> '+rrBoardFlagText(r)+'</div>':'')
+     + (r.requires_board_approval?'<div style="font-size:11px;color:#b45309;font-weight:700;margin-top:4px"> Over $1,000</div>':'')
      + '<div style="font-size:11px;font-weight:600;margin-top:4px;color:'+(r.status==='processed'?'#9ca3af':(rrCanProcess(r)?'#166534':'#b45309'))+'">'
      + (r.status==='processed'?' Processed':(rrCanProcess(r)?' Ready to process':(r.status!=='approved'?' Not yet started':' Needs '+(!r.president_approved_by&&!r.treasurer_approved_by?'President + Treasurer':!r.president_approved_by?'President':'Treasurer')+' sign-off')))
      + '</div>'
@@ -38309,7 +38365,7 @@ async function openRefundRequestDetail(rid){
    + '</div>'
    + (rr.reason_detail?'<div style="margin-bottom:14px"><div style="color:var(--text-muted);font-size:11px;text-transform:uppercase;font-weight:700;margin-bottom:3px">Reason</div><div style="font-size:13px;background:var(--bg);padding:10px 12px;border-radius:8px">'+escHtml(rr.reason_detail)+'</div></div>':'')
    + (rr.request_type==='find_replacement' && (rr.replacement_name||rr.replacement_email)?'<div style="margin-bottom:14px;font-size:13px"><div style="color:var(--text-muted);font-size:11px;text-transform:uppercase;font-weight:700">Suggested Replacement</div>'+escHtml(rr.replacement_name||'')+' '+escHtml(rr.replacement_email||'')+'</div>':'')
-   + (rrBoardFlagText(rr)?'<div style="margin-bottom:10px;padding:10px 12px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:12.5px;color:#92400e;font-weight:600"> '+rrBoardFlagText(rr)+'</div>':'')
+   + (rr.requires_board_approval?'<div style="margin-bottom:10px;padding:10px 12px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:12.5px;color:#92400e;font-weight:600"> Over $1,000</div>':'')
    + '<div id="rr-detail-order-section" style="margin-bottom:14px"></div>'
    + '<div class="form-row">' + rrAmountControlHtml('rr-detail', rrParseAmountPaid(rr.amount_paid)) + '</div>'
    + '<div class="form-group"><label>Internal Notes</label><textarea id="rr-detail-notes" rows="3" style="width:100%;padding:9px 12px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;resize:none;box-sizing:border-box">'+escHtml(rr.admin_notes||'')+'</textarea></div>'

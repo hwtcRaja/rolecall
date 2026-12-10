@@ -31,6 +31,21 @@ header h1{color:#fff;font-size:26px;font-weight:800}
 .divider{border-top:1px solid #e7e2d9;margin:16px 0}
 .section-label{font-size:11.5px;font-weight:700;color:#145466;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:8px}
 .desc-box{font-size:13.5px;line-height:1.65;white-space:pre-wrap;color:#44403c}
+.rich{white-space:normal}
+.rich p{margin:0 0 10px}.rich p:last-child{margin-bottom:0}
+.rich h3,.rich h4{font-size:14.5px;font-weight:800;color:#1c1917;margin:14px 0 6px}
+.rich h3:first-child,.rich h4:first-child{margin-top:0}
+.rich ul,.rich ol{margin:0 0 10px;padding-left:22px}.rich li{margin-bottom:3px}
+.rich a{color:#145466;font-weight:600}
+.rich blockquote{border-left:3px solid #e7e2d9;padding-left:12px;color:#57534e;margin:0 0 10px}
+.aud-date-row{padding:2px 0}
+.aud-date-row + .aud-date-row{border-top:1px dashed #e7e2d9;padding-top:6px;margin-top:4px}
+.aud-kind{display:table;font-size:10.5px;font-weight:800;text-transform:uppercase;letter-spacing:0.4px;padding:2px 8px;border-radius:999px;background:#e6f1f3;color:#145466;margin-bottom:3px}
+@media(max-width:480px){.meta-line{flex-direction:column;gap:3px}.meta-line .meta-tag{min-width:0}}
+.aud-kind.k-callbacks{background:#fef3c7;color:#92400e}
+.aud-kind.k-dance{background:#ede9fe;color:#5b21b6}
+.aud-kind.k-vocal{background:#fce7f3;color:#9d174d}
+.aud-date-note{font-size:12.5px;color:#78716c}
 .material-item{display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:#f7f7f5;border-radius:8px;margin-bottom:6px;font-size:13.5px}
 .material-item a{color:#145466;font-weight:600;text-decoration:none}
 .form-group{margin-bottom:16px}
@@ -260,14 +275,17 @@ function render(){
   html += '<div class="meta-list">'
   var audDateValue = null
   if(s.audition_dates && s.audition_dates.length){
-    if(s.audition_dates.length===1){
-      var only = s.audition_dates[0]
-      audDateValue = fmtAudDate(only.date)+(only.start_time?' \u00b7 '+fmtTimeRange(only.start_time, only.end_time):'')
-    } else {
-      audDateValue = '<div class="aud-dates-multi">'+s.audition_dates.map(function(ad){
-        return '<div>'+fmtAudDate(ad.date)+(ad.start_time?' \u00b7 '+fmtTimeRange(ad.start_time, ad.end_time):'')+'</div>'
-      }).join('')+'</div>'
-    }
+    // Each date can be a different kind of call (general auditions, dancers
+    // only, callbacks…) with a short note — show the kind as a tag, but
+    // skip the tag when every date is a plain general audition.
+    var showKinds = s.audition_dates.some(function(ad){ return ad.kind && ad.kind !== 'general' })
+    audDateValue = '<div class="aud-dates-multi">'+s.audition_dates.map(function(ad){
+      return '<div class="aud-date-row">'
+        + (showKinds && ad.label ? '<span class="aud-kind k-'+escH(ad.kind||'')+'">'+escH(ad.label)+'</span>' : '')
+        + fmtAudDate(ad.date)+(ad.start_time?' \u00b7 '+fmtTimeRange(ad.start_time, ad.end_time):'')
+        + (ad.note ? '<div class="aud-date-note">'+escH(ad.note)+'</div>' : '')
+        + '</div>'
+    }).join('')+'</div>'
   } else if(s.audition_date){
     audDateValue = fmtAudDate(s.audition_date)+(s.audition_time?' \u00b7 '+fmtTimeRange(s.audition_time, s.audition_time_end):'')
   }
@@ -292,8 +310,10 @@ function render(){
   if(s.description || s.instructions){
     html += '<div class="divider"></div>'
     html += '<div class="section-label">About This Audition</div>'
-    if(s.description) html += '<div class="desc-box">'+escH(s.description)+'</div>'
-    if(s.instructions) html += '<div class="desc-box" style="margin-top:10px">'+escH(s.instructions)+'</div>'
+    // description_html / instructions_html come from the server already
+    // cleaned to a safe set of tags (bold, lists, headings, links)
+    if(s.description) html += s.description_html ? '<div class="desc-box rich">'+s.description_html+'</div>' : '<div class="desc-box">'+escH(s.description)+'</div>'
+    if(s.instructions) html += s.instructions_html ? '<div class="desc-box rich" style="margin-top:12px">'+s.instructions_html+'</div>' : '<div class="desc-box" style="margin-top:10px">'+escH(s.instructions)+'</div>'
   }
   html += '</div></div>'
 

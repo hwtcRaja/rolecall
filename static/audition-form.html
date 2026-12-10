@@ -60,6 +60,8 @@ textarea{resize:vertical}
 .role-grid{display:flex;flex-direction:column;gap:8px;padding:12px 14px;border:1.5px solid #d6d3ce;border-radius:9px;background:#faf9f7}
 .role-grid label{display:flex;align-items:center;gap:9px;font-size:13.5px;font-weight:500;text-transform:none;letter-spacing:0;color:#1c1917;cursor:pointer}
 .role-grid input[type=checkbox]{width:16px;height:16px;accent-color:#145466}
+.role-grid label{align-items:flex-start}.role-grid input[type=checkbox]{margin-top:3px;flex-shrink:0}
+.role-note{display:block;margin-top:6px;padding:7px 10px;background:#fffbeb;border:1px solid #f0d58a;border-left:3px solid #d97706;border-radius:6px;font-size:12.5px;font-weight:500;color:#78350f;line-height:1.45;white-space:pre-wrap}
 .toggle-row{display:flex;gap:8px;margin-bottom:10px}
 .toggle-btn{flex:1;padding:9px;border:1.5px solid #d6d3ce;border-radius:8px;background:#fff;font-size:12.5px;font-weight:700;cursor:pointer;text-align:center;color:#57534e}
 .toggle-btn.active{border-color:#145466;background:#f0f8fa;color:#145466}
@@ -463,7 +465,7 @@ function render(){
   if(s.ask_roles!==false){
     if((s.roles||[]).length){
       html += '<div class="form-group"><label>Roles Interested In <span style="font-weight:400;text-transform:none;color:#a8a29e">(optional)</span></label><div class="role-grid">'
-      html += s.roles.map(r=>`<label><input type="checkbox" class="role-cb" value="${escH(r.name)}"/> <span><strong>${escH(r.name)}</strong>${r.description?'<br><span style="font-weight:400;color:#78716c;font-size:12px">'+escH(r.description)+'</span>':''}</span></label>`).join('')
+      html += s.roles.map(r=>`<label><input type="checkbox" class="role-cb" value="${escH(r.name)}"/> <span><strong>${escH(r.name)}</strong>${r.description?'<br><span style="font-weight:400;color:#78716c;font-size:12px">'+escH(r.description)+'</span>':''}${r.note?'<span class="role-note">'+escH(r.note)+'</span>':''}</span></label>`).join('')
       html += '<label><input type="checkbox" class="role-cb" value="Other / Not sure yet"/> Other / Not sure yet</label></div></div>'
     } else {
       html += '<div class="form-group"><label>Roles Interested In <span style="font-weight:400;text-transform:none;color:#a8a29e">(optional)</span></label><input type="text" id="f-role-text" placeholder="e.g. Lead, Ensemble"/></div>'

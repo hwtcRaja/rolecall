@@ -15562,7 +15562,7 @@ function openAuditionSettingsModal(contextType, contextId, containerId, startTab
  <div style="font-size:13px;font-weight:700;margin-bottom:4px">Cast Roles</div>
  <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:10px">Each role can have a description, so families see what it involves before picking it on the form.</div>
  <div id="aud-role-rows" style="display:flex;flex-direction:column;gap:8px;margin-bottom:8px">
- ${roles.map((r,i)=>audRoleRowHtml(i, r.name||'', r.description||'')).join('')}
+ ${roles.map((r,i)=>audRoleRowHtml(i, r.name||'', r.description||'', r.note||'')).join('')}
  </div>
  <button type="button" class="btn btn-secondary btn-sm" onclick="addAudRoleRow()">+ Add Role</button>
  </div>
@@ -15803,7 +15803,7 @@ function switchAudSettingsTab(tabId){
  })
 }
 
-function audRoleRowHtml(i, name, desc){
+function audRoleRowHtml(i, name, desc, note){
  return `<div class="aud-role-row" data-idx="${i}" style="display:flex;gap:6px;align-items:flex-start;background:var(--bg);border-radius:8px;padding:8px" ondragover="audDragOver(event)" ondrop="audDrop(event)">
  <div class="aud-move" style="display:flex;flex-direction:column;align-items:center;gap:1px;flex-shrink:0">
  <button type="button" title="Move up" onclick="audMoveRow(this,'.aud-role-row',-1)" class="aud-move-btn">▲</button>
@@ -15813,6 +15813,7 @@ function audRoleRowHtml(i, name, desc){
  <div style="flex:1;display:flex;flex-direction:column;gap:5px">
  <input type="text" class="aud-role-name" value="${escHtml(name)}" placeholder="Role name (e.g. Lead)" style="padding:7px 9px;border:1.5px solid var(--border-md);border-radius:6px;font-size:12.5px;font-family:inherit;box-sizing:border-box"/>
  <input type="text" class="aud-role-desc" value="${escHtml(desc)}" placeholder="Short description (optional)" style="padding:7px 9px;border:1.5px solid var(--border-md);border-radius:6px;font-size:12px;font-family:inherit;box-sizing:border-box"/>
+ <textarea class="aud-role-note" rows="${note?Math.min(5,Math.ceil(note.length/70)+1):1}" placeholder="Note to highlight (optional), e.g. may be cast from the community" style="padding:7px 9px;border:1.5px solid ${note?'#f0d58a':'var(--border-md)'};background:${note?'#fffbeb':'var(--surface)'};border-radius:6px;font-size:12px;font-family:inherit;box-sizing:border-box;resize:vertical" oninput="this.style.background=this.value.trim()?'#fffbeb':'var(--surface)';this.style.borderColor=this.value.trim()?'#f0d58a':'var(--border-md)'">${escHtml(note||'')}</textarea>
  </div>
  <button type="button" onclick="this.closest('.aud-role-row').remove()" style="background:none;border:none;color:var(--text-muted);cursor:pointer;font-size:16px;padding:2px 4px">×</button>
  </div>`
@@ -15887,6 +15888,7 @@ async function saveAuditionSettings(contextType, contextId, containerId){
  const roles = Array.from(document.querySelectorAll('#aud-role-rows .aud-role-row')).map(row=>({
    name: row.querySelector('.aud-role-name')?.value.trim()||'',
    description: row.querySelector('.aud-role-desc')?.value.trim()||'',
+   note: row.querySelector('.aud-role-note')?.value.trim()||'',
  })).filter(r=>r.name)
  const crewRoles = Array.from(document.querySelectorAll('#aud-crew-role-rows .aud-crew-role-row')).map(row=>({
    name: row.querySelector('.aud-crew-role-name')?.value.trim()||'',

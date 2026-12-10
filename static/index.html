@@ -667,6 +667,9 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
 .rte-body hr,.aud-rich hr{border:none;border-top:1.5px solid var(--border-md);margin:12px 0}
 .rte-body p{margin:0 0 8px}.rte-body h3{font-size:15px;margin:10px 0 6px}.rte-body ul,.rte-body ol{margin:0 0 8px;padding-left:22px}.rte-body a{color:var(--teal-dark)}
 .aud-rich p{margin:0 0 8px}.aud-rich h3{font-size:15px;margin:10px 0 6px}.aud-rich ul,.aud-rich ol{margin:0 0 8px;padding-left:22px}
+.aud-move-btn{background:none;border:none;color:var(--text-muted);cursor:pointer;font-size:9px;line-height:1;padding:3px 4px;border-radius:4px}
+.aud-move-btn:hover{background:var(--border);color:var(--text)}
+.aud-drag{cursor:grab;color:var(--text-muted);font-size:14px;line-height:1;user-select:none;padding:0 2px}
 </style>
  <link href="https://cdn.quilljs.com/1.3.7/quill.snow.css" rel="stylesheet">
 </head>
@@ -15801,7 +15804,12 @@ function switchAudSettingsTab(tabId){
 }
 
 function audRoleRowHtml(i, name, desc){
- return `<div class="aud-role-row" data-idx="${i}" style="display:flex;gap:6px;align-items:flex-start;background:var(--bg);border-radius:8px;padding:8px">
+ return `<div class="aud-role-row" data-idx="${i}" style="display:flex;gap:6px;align-items:flex-start;background:var(--bg);border-radius:8px;padding:8px" ondragover="audDragOver(event)" ondrop="audDrop(event)">
+ <div class="aud-move" style="display:flex;flex-direction:column;align-items:center;gap:1px;flex-shrink:0">
+ <button type="button" title="Move up" onclick="audMoveRow(this,'.aud-role-row',-1)" class="aud-move-btn">▲</button>
+ <span class="aud-drag" title="Drag to reorder" draggable="true" ondragstart="audDragStart(event,'.aud-role-row')">⠿</span>
+ <button type="button" title="Move down" onclick="audMoveRow(this,'.aud-role-row',1)" class="aud-move-btn">▼</button>
+ </div>
  <div style="flex:1;display:flex;flex-direction:column;gap:5px">
  <input type="text" class="aud-role-name" value="${escHtml(name)}" placeholder="Role name (e.g. Lead)" style="padding:7px 9px;border:1.5px solid var(--border-md);border-radius:6px;font-size:12.5px;font-family:inherit;box-sizing:border-box"/>
  <input type="text" class="aud-role-desc" value="${escHtml(desc)}" placeholder="Short description (optional)" style="padding:7px 9px;border:1.5px solid var(--border-md);border-radius:6px;font-size:12px;font-family:inherit;box-sizing:border-box"/>
@@ -15809,6 +15817,34 @@ function audRoleRowHtml(i, name, desc){
  <button type="button" onclick="this.closest('.aud-role-row').remove()" style="background:none;border:none;color:var(--text-muted);cursor:pointer;font-size:16px;padding:2px 4px">×</button>
  </div>`
 }
+// Reorder roles / crew areas: ▲ ▼ buttons (work on phones) or drag the ⠿ handle.
+// The order on screen is the order saved and shown on the audition form.
+var _audDrag = null
+function audMoveRow(btn, sel, dir){
+ const row = btn.closest(sel); if(!row) return
+ const sib = dir < 0 ? row.previousElementSibling : row.nextElementSibling
+ if(!sib || !sib.matches(sel)) return
+ if(dir < 0) row.parentNode.insertBefore(row, sib); else row.parentNode.insertBefore(sib, row)
+ row.style.transition = 'background .4s'; row.style.background = 'var(--teal-50,#e6f1f3)'
+ setTimeout(()=>{ row.style.background = row.classList.contains('aud-role-row') ? 'var(--bg)' : '' }, 400)
+}
+function audDragStart(e, sel){
+ _audDrag = {row: e.target.closest(sel), sel: sel}
+ e.dataTransfer.effectAllowed = 'move'
+ try { e.dataTransfer.setData('text/plain', '') } catch(x){}
+ if(_audDrag.row) e.dataTransfer.setDragImage(_audDrag.row, 20, 20)
+}
+function audDragOver(e){
+ if(!_audDrag || !_audDrag.row) return
+ const over = e.target.closest(_audDrag.sel)
+ if(!over || over === _audDrag.row || over.parentNode !== _audDrag.row.parentNode) return
+ e.preventDefault()
+ const r = over.getBoundingClientRect()
+ if(e.clientY < r.top + r.height / 2) over.parentNode.insertBefore(_audDrag.row, over)
+ else over.parentNode.insertBefore(_audDrag.row, over.nextSibling)
+}
+function audDrop(e){ e.preventDefault(); _audDrag = null }
+
 function addAudRoleRow(){
  const wrap = document.getElementById('aud-role-rows')
  const div = document.createElement('div')
@@ -15817,7 +15853,12 @@ function addAudRoleRow(){
 }
 
 function audCrewRoleRowHtml(i, name){
- return `<div class="aud-crew-role-row" data-idx="${i}" style="display:flex;gap:6px;align-items:center">
+ return `<div class="aud-crew-role-row" data-idx="${i}" style="display:flex;gap:6px;align-items:center" ondragover="audDragOver(event)" ondrop="audDrop(event)">
+ <div class="aud-move" style="display:flex;flex-direction:row;align-items:center;gap:1px;flex-shrink:0">
+ <button type="button" title="Move up" onclick="audMoveRow(this,'.aud-crew-role-row',-1)" class="aud-move-btn">▲</button>
+ <span class="aud-drag" title="Drag to reorder" draggable="true" ondragstart="audDragStart(event,'.aud-crew-role-row')">⠿</span>
+ <button type="button" title="Move down" onclick="audMoveRow(this,'.aud-crew-role-row',1)" class="aud-move-btn">▼</button>
+ </div>
  <input type="text" class="aud-crew-role-name" value="${escHtml(name)}" placeholder="e.g. Stage Management" style="flex:1;padding:7px 9px;border:1.5px solid var(--border-md);border-radius:6px;font-size:12.5px;font-family:inherit;box-sizing:border-box"/>
  <button type="button" onclick="this.closest('.aud-crew-role-row').remove()" style="background:none;border:none;color:var(--text-muted);cursor:pointer;font-size:16px;padding:2px 4px">×</button>
  </div>`

@@ -5174,8 +5174,8 @@ def _aud_clean_dates(rows):
     return out
 
 
-_RICH_TAGS = {'p', 'br', 'b', 'strong', 'i', 'em', 'u', 'ul', 'ol', 'li', 'h3', 'h4', 'a', 'blockquote', 'div', 'span'}
-_RICH_VOID = {'br'}
+_RICH_TAGS = {'p', 'br', 'hr', 'b', 'strong', 'i', 'em', 'u', 'ul', 'ol', 'li', 'h3', 'h4', 'a', 'blockquote', 'div', 'span'}
+_RICH_VOID = {'br', 'hr'}
 
 
 def sanitize_rich_html(text):
@@ -5218,8 +5218,8 @@ def sanitize_rich_html(text):
                 self.stack.append(t)
 
         def handle_startendtag(self, tag, attrs):
-            if tag == 'br' and not self.skip:
-                self.out.append('<br>')
+            if tag in ('br', 'hr') and not self.skip:
+                self.out.append(f'<{tag}>')
 
         def handle_endtag(self, tag):
             if tag in ('script', 'style', 'iframe', 'object', 'noscript'):

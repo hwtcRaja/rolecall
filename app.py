@@ -1382,6 +1382,9 @@ def init_db():
         # virtual auditions: several videos/links per person, and a deadline
         "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS media TEXT DEFAULT '[]'",
         "ALTER TABLE audition_settings ADD COLUMN IF NOT EXISTS virtual_deadline TEXT",
+        # a friendly link for the audition page: /audition/<page_slug>
+        "ALTER TABLE audition_settings ADD COLUMN IF NOT EXISTS page_slug TEXT",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_aud_page_slug ON audition_settings (page_slug) WHERE page_slug IS NOT NULL AND page_slug <> ''",
         "ALTER TABLE audition_slots ADD COLUMN IF NOT EXISTS audition_label TEXT DEFAULT ''",
         # Rehearsal schedule is no longer a manually-typed external URL —
         # it's an auto-generated link to a live overview of this show's
@@ -10336,7 +10339,9 @@ def get_audition_settings(context_type, context_id):
     row['materials'] = materials
     row['context_name'] = ctx_name
     row['context_logo_url'] = ctx_logo
-    row['context_slug'] = ctx_slug
+    # the audition's own page link wins over the production/program slug
+    row['context_slug'] = row.get('page_slug') or ctx_slug
+    row['default_slug'] = ctx_slug
     resp = jsonify(row)
     resp.headers['Cache-Control'] = 'no-store'
     return resp
@@ -10360,7 +10365,14 @@ def _resolve_audition_context(conn, context_type, context_id):
 def _resolve_audition_context_by_slug(conn, slug):
     """Like _resolve_audition_context, but for the simple /audition/<slug>
     URL (matching the existing /register/<slug> pattern) that doesn't
-    carry a context type — checks productions first, then programs."""
+    carry a context type — checks the audition's own page link first,
+    then productions, then programs."""
+    a = fetchone(conn, "SELECT context_type, context_id FROM audition_settings WHERE page_slug=%s AND page_slug<>''", ((slug or '').lower(),))
+    if a:
+        tbl = 'productions' if a['context_type'] == 'production' else 'youth_programs'
+        row = fetchone(conn, f'SELECT id, name, portal_logo_url, slug FROM {tbl} WHERE id=%s', (a['context_id'],))
+        if row:
+            return a['context_type'], row['id'], row.get('name'), row.get('portal_logo_url'), row.get('slug')
     row = fetchone(conn, 'SELECT id, name, portal_logo_url, slug FROM productions WHERE slug=%s OR id=%s', (slug, slug))
     if row:
         return 'production', row['id'], row.get('name'), row.get('portal_logo_url'), row.get('slug')
@@ -10453,6 +10465,21 @@ def save_audition_settings(context_type, context_id):
     # Cast list reveal countdown — a datetime-local string like
     # "2026-05-16T19:00", or None/'' to clear it.
     virtual_deadline = (d.get('virtual_deadline') or '').strip()[:16] or None
+    page_slug = None
+    if 'page_slug' in d:
+        import re as _re
+        page_slug = _re.sub(r'[^a-z0-9]+', '-', (d.get('page_slug') or '').lower()).strip('-')[:60]
+        if page_slug:
+            if page_slug in ('schedule', 'queue', 'checkin', 'room-control'):
+                conn.close()
+                return jsonify({'error': f'"{page_slug}" can\'t be used as a page link.'}), 400
+            taken = fetchone(conn, "SELECT 1 AS x FROM audition_settings WHERE page_slug=%s AND NOT (context_id=%s AND context_type=%s)",
+                             (page_slug, context_id, context_type)) \
+                or fetchone(conn, 'SELECT 1 AS x FROM productions WHERE slug=%s AND id<>%s', (page_slug, context_id)) \
+                or fetchone(conn, 'SELECT 1 AS x FROM youth_programs WHERE slug=%s AND id<>%s', (page_slug, context_id))
+            if taken:
+                conn.close()
+                return jsonify({'error': f'The page link "{page_slug}" is already used by another audition or show. Try another.'}), 400
     reveal_raw = d.get('cast_list_reveal_at')
     reveal_at = (reveal_raw or '').strip() or None
     if existing:
@@ -10491,6 +10518,8 @@ def save_audition_settings(context_type, context_id):
              aud_time_end,show_rehearsal,ask_roles,aud_dates_json))
     if 'virtual_deadline' in d:
         execute(conn, 'UPDATE audition_settings SET virtual_deadline=%s WHERE context_id=%s AND context_type=%s', (virtual_deadline, context_id, context_type))
+    if 'page_slug' in d:
+        execute(conn, 'UPDATE audition_settings SET page_slug=%s WHERE context_id=%s AND context_type=%s', (page_slug or None, context_id, context_type))
     conn.commit(); conn.close()
     return jsonify({'ok': True})
 

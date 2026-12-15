@@ -33180,6 +33180,59 @@ def board_unapprove_refund_request(rid):
     return jsonify(row)
 
 
+def _refund_find_square_payment(conn, rr):
+    """Find the Square card payment a refund request is for. The request's
+    'order' can be a real Square order id, but ticket refund requests store
+    RoleCall's own ticket order id, and people typing the public form may
+    give an invoice number or a registration id instead — so try those too.
+    Returns (payment_id, None) or (None, why)."""
+    import requests as _req
+    raw = (rr.get('square_order_id') or '').strip()
+    pay_ids, order_ids = [], []
+    def add(lst, v):
+        if v and v not in lst: lst.append(v)
+    reg = None
+    if rr.get('registration_id'):
+        reg = fetchone(conn, 'SELECT square_payment_id, square_order_id FROM program_registrations WHERE id=%s', (rr['registration_id'],))
+    if raw:
+        reg = reg or fetchone(conn, """SELECT square_payment_id, square_order_id FROM program_registrations
+            WHERE id=%s OR UPPER(LEFT(id::text, 8))=UPPER(%s) OR square_order_id=%s
+            ORDER BY (square_payment_id IS NOT NULL) DESC LIMIT 1""", (raw, raw[:8], raw))
+        t = fetchone(conn, """SELECT square_order_id FROM ticket_orders WHERE (id::text=%s OR cart_id::text=%s OR square_order_id=%s)
+            AND square_order_id IS NOT NULL LIMIT 1""", (raw, raw, raw))
+        if t: add(order_ids, t['square_order_id'])
+        c = fetchone(conn, "SELECT square_order_id FROM cart_orders WHERE (id::text=%s OR square_order_id=%s) AND square_order_id IS NOT NULL LIMIT 1", (raw, raw))
+        if c: add(order_ids, c['square_order_id'])
+    if reg:
+        add(pay_ids, reg.get('square_payment_id'))
+        add(order_ids, reg.get('square_order_id'))
+    if raw:
+        add(order_ids, raw)
+    if pay_ids:
+        return pay_ids[0], None
+    why = []
+    for oid in order_ids:
+        try:
+            r = _req.get(f'{SQUARE_API_BASE}/v2/orders/{oid}', headers=square_headers(), timeout=15)
+            data = r.json()
+        except Exception as e:
+            why.append(f'{oid}: {e}'); continue
+        if data.get('errors'):
+            why.append(f"{oid}: {(data['errors'][0].get('detail') or data['errors'][0].get('code') or 'not found')}")
+            continue
+        tenders = (data.get('order') or {}).get('tenders') or []
+        card = [t for t in tenders if (t.get('type') or 'CARD') not in ('CASH', 'NO_SALE', 'OTHER')]
+        if card:
+            return card[0].get('payment_id') or card[0].get('id'), None
+        if tenders:
+            why.append(f'{oid}: paid with {tenders[0].get("type", "a non-card method").lower()}, which Square can\'t refund automatically')
+        else:
+            why.append(f'{oid}: Square shows no payment on this order (it may not have been paid, or was covered by a discount or gift certificate)')
+    if not order_ids:
+        return None, 'There\'s no order number on this request. Use "Link Order" to attach the right order first.'
+    return None, 'Couldn\'t find a card payment in Square for this request. ' + ' | '.join(why[:3])
+
+
 @app.route('/api/refund-requests/<rid>/process-square', methods=['POST'])
 def process_square_refund(rid):
     err = require_permission('refund_requests')
@@ -33193,19 +33246,19 @@ def process_square_refund(rid):
     if not rr.get('president_approved_by') or not rr.get('treasurer_approved_by'):
         conn.close()
         return jsonify({'error': 'This needs sign-off from both the President and Treasurer before it can be processed.'}), 400
-    if not rr.get('square_order_id'): conn.close(); return jsonify({'error': 'No Square order ID on file'}), 400
+    if not rr.get('square_order_id') and not rr.get('registration_id'):
+        conn.close(); return jsonify({'error': 'No order on file. Use "Link Order" to attach the right order first.'}), 400
     if not SQUARE_ACCESS_TOKEN: conn.close(); return jsonify({'error': 'Square not configured'}), 400
     d = request.json or {}
     amount_cents = d.get('amount_cents') or rr.get('refund_amount_cents')
     if not amount_cents: conn.close(); return jsonify({'error': 'No refund amount specified'}), 400
     try:
         import requests as _req
-        # Get payment ID from order
-        order_resp = _req.get(f'{SQUARE_API_BASE}/v2/orders/{rr["square_order_id"]}', headers=square_headers())
-        order_data = order_resp.json()
-        tenders = order_data.get('order', {}).get('tenders', [])
-        if not tenders: conn.close(); return jsonify({'error': 'No payment found for this order'}), 400
-        payment_id = tenders[0].get('payment_id') or tenders[0].get('id')
+        # Find the Square payment (works from a Square order id, a ticket
+        # order, a registration, or an invoice number)
+        payment_id, why = _refund_find_square_payment(conn, rr)
+        if not payment_id:
+            conn.close(); return jsonify({'error': why}), 400
         # Issue refund
         refund_resp = _req.post(f'{SQUARE_API_BASE}/v2/refunds', headers=square_headers(), json={
             'idempotency_key': str(uuid.uuid4()),

@@ -7575,14 +7575,36 @@ def closure_requests_api():
         if request.method == 'POST':
             d = request.json or {}
             payload = d.get('payload') or {}
-            kind = 'event_update' if d.get('event_id') else 'event'
-            if not (payload.get('name') or '').strip() or not payload.get('event_date'):
-                return jsonify({'error': 'Missing event details'}), 400
-            me = fetchone(conn, 'SELECT name, email FROM users WHERE id=%s', (session.get('user_id'),)) or {}
             import datetime as _d
-            try: when = _d.date.fromisoformat(payload['event_date'][:10]).strftime('%a %b %-d')
-            except Exception: when = payload['event_date']
-            row = {'id': str(uuid.uuid4()), 'summary': f"{payload.get('name')} on {when}", 'reason': (d.get('reason') or '').strip()[:500],
+            if d.get('kind') in ('sessions', 'session'):
+                # lesson times / an open slot on a closed day
+                kind = d['kind']
+                prog = fetchone(conn, 'SELECT id, name FROM youth_programs WHERE id=%s', (payload.get('program_id') or '',))
+                if not prog:
+                    return jsonify({'error': 'Program not found'}), 400
+                _own = require_own_program(prog['id'])
+                if _own:
+                    return _own
+                payload['program_id'] = prog['id']
+                days = sorted(set(str(x)[:10] for x in (payload.get('only_dates') or [payload.get('start_date')]) if x))
+                if not days:
+                    return jsonify({'error': 'Missing the date'}), 400
+                payload['event_date'] = days[0]
+                fmt_t = lambda t: _d.datetime.strptime(t[:5], '%H:%M').strftime('%-I:%M %p') if t else ''
+                t0 = payload.get('open_time') or payload.get('start_time') or ''
+                t1 = payload.get('close_time') or payload.get('end_time') or ''
+                span = (f" ({fmt_t(t0)}–{fmt_t(t1)})" if t0 and t1 else (f' at {fmt_t(t0)}' if t0 else ''))
+                when = ', '.join(_d.date.fromisoformat(x).strftime('%a %b %-d') for x in days[:4]) + ('…' if len(days) > 4 else '')
+                summary = f"{prog['name']} lesson times on {when}{span}"
+            else:
+                kind = 'event_update' if d.get('event_id') else 'event'
+                if not (payload.get('name') or '').strip() or not payload.get('event_date'):
+                    return jsonify({'error': 'Missing event details'}), 400
+                try: when = _d.date.fromisoformat(payload['event_date'][:10]).strftime('%a %b %-d')
+                except Exception: when = payload['event_date']
+                summary = f"{payload.get('name')} on {when}"
+            me = fetchone(conn, 'SELECT name, email FROM users WHERE id=%s', (session.get('user_id'),)) or {}
+            row = {'id': str(uuid.uuid4()), 'summary': summary, 'reason': (d.get('reason') or '').strip()[:500],
                    'requested_by_name': me.get('name') or session.get('name') or ''}
             execute(conn, '''INSERT INTO closure_requests (id, kind, event_id, payload, summary, event_date, reason,
                     requested_by_id, requested_by_name, requested_by_email)
@@ -7629,17 +7651,31 @@ def closure_request_decide(rid):
         payload['override_closure'] = True
         admin = {'user_id': session.get('user_id'), 'role': 'admin', 'name': session.get('name')}
         try:
-            path = f"/api/events/{req['event_id']}" if req['kind'] == 'event_update' else '/api/events'
+            lesson = req['kind'] in ('sessions', 'session')
+            pid_ = payload.get('program_id')
+            if lesson:
+                path = f"/api/programs/{pid_}/sessions" + ('/generate' if req['kind'] == 'sessions' else '')
+            else:
+                path = f"/api/events/{req['event_id']}" if req['kind'] == 'event_update' else '/api/events'
             with app.test_request_context(path, method='PUT' if req['kind'] == 'event_update' else 'POST', json=payload):
                 for k, v in admin.items():
                     session[k] = v
-                resp = update_event(req['event_id']) if req['kind'] == 'event_update' else create_event()
+                if req['kind'] == 'sessions':
+                    resp = generate_program_sessions(pid_)
+                elif req['kind'] == 'session':
+                    resp = create_program_session(pid_)
+                else:
+                    resp = update_event(req['event_id']) if req['kind'] == 'event_update' else create_event()
             status = 200
             if isinstance(resp, tuple):
                 resp, status = resp[0], resp[1]
             body = resp.get_json() if hasattr(resp, 'get_json') else {}
             if status >= 400 or (body or {}).get('error'):
-                err_msg = (body or {}).get('error') or 'Could not save the event'
+                err_msg = (body or {}).get('error') or ('Could not add the lesson times' if lesson else 'Could not save the event')
+            elif lesson:
+                created_id = None
+                if req['kind'] == 'sessions' and not (body or {}).get('created'):
+                    err_msg = 'No new times were added (they may already exist).'
             else:
                 created_id = (body or {}).get('id') or req.get('event_id')
                 if payload.get('elic_id') and created_id:
@@ -7666,7 +7702,8 @@ def closure_request_decide(rid):
                 f"<p>Your request to schedule <b>{E(req['summary'])}</b> while the studio is closed was "
                 f"<b>{'approved' if approve else 'not approved'}</b> by {E(session.get('name') or 'an admin')}.</p>"
                 + (f"<p>{E(d.get('note'))}</p>" if d.get('note') else '')
-                + ("<p>It's on the calendar now.</p>" if approve else ''), source='closure_request_decision')
+                + (("<p>The lesson times have been added.</p>" if req.get('kind') in ('sessions', 'session') else "<p>It's on the calendar now.</p>") if approve else ''),
+                source='closure_request_decision')
     except Exception as e:
         app.logger.warning(f'closure decision email failed: {e}')
     return jsonify({'ok': True, 'event_id': created_id})
@@ -35923,9 +35960,11 @@ def create_program_session(pid):
     sid = str(uuid.uuid4())
     if d.get('start_date'):
         sc = studio_closure_on(conn, str(d['start_date'])[:10])
-        if sc:
+        is_admin = session.get('role') == 'admin'
+        if sc and not (is_admin and d.get('override_closure')):
             conn.close()
-            return jsonify({'error': 'The studio is closed ' + _closure_label(sc) + '. Pick another day.', 'studio_closed': True}), 409
+            return jsonify({'error': 'The studio is closed ' + _closure_label(sc) + '.', 'studio_closed': True,
+                            'can_override': is_admin}), 409
     price_override = d.get('price_override')
     if price_override is not None:
         try: price_override = int(price_override)
@@ -36013,14 +36052,22 @@ def generate_program_sessions(pid):
     created = 0
     sort_order = 0
 
-    closed_days = set()
+    is_admin = session.get('role') == 'admin'
+    override = bool(d.get('override_closure')) and is_admin
+    only_dates = set(str(x)[:10] for x in (d.get('only_dates') or []))
+    closed_days, closed_labels = set(), []
     for c in studio_closures_between(conn, cur.isoformat(), end.isoformat()):
+        closed_labels.append(_closure_label(c))
         cs = _dt.date.fromisoformat(str(c['start_date'])[:10]); ce = _dt.date.fromisoformat(str(c['end_date'])[:10])
         while cs <= ce:
             closed_days.add(cs.isoformat()); cs += _dt.timedelta(days=1)
+    if override:
+        closed_days = set()   # an admin said to add them anyway (or approved a request)
     skipped_closed = []
     while cur <= end:
-        if cur.isoformat() in closed_days and cur.weekday() in allowed_days:
+        if only_dates and cur.isoformat() not in only_dates:
+            pass
+        elif cur.isoformat() in closed_days and cur.weekday() in allowed_days:
             skipped_closed.append(cur.isoformat())   # studio closed that day
         elif cur.weekday() in allowed_days:
             day_name = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'][cur.weekday()]
@@ -36050,7 +36097,8 @@ def generate_program_sessions(pid):
         cur += _dt.timedelta(days=1)
 
     conn.commit(); conn.close()
-    return jsonify({'ok': True, 'created': created, 'skipped_closed': skipped_closed})
+    return jsonify({'ok': True, 'created': created, 'skipped_closed': skipped_closed, 'can_override': is_admin,
+                    'closed_labels': closed_labels if skipped_closed else []})
 
 
 @app.route('/api/programs/<pid>/sessions/bulk-import', methods=['POST'])

@@ -27541,6 +27541,31 @@ async function removeAvailabilitySlot(sid){
  else toast((res&&res.error)||'Error','error')
 }
 
+// Lesson times on a day the studio is closed: an admin can add them anyway;
+// anyone else can send them to an admin to approve (same as events).
+// kind: 'sessions' (a block of times via generate) or 'session' (one slot).
+// Returns true if something was added or sent.
+async function lessonClosedDayFlow(pid, kind, payload, res){
+  var dates = kind === 'sessions' ? (res.skipped_closed||[]) : [payload.start_date]
+  if(!dates.length) return false
+  var nice = dates.map(function(x){ return new Date(x+'T12:00:00').toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric'}) }).join(', ')
+  var what = (res.closed_labels||[]).length ? res.closed_labels.join('; ') : nice
+  if(res.can_override){
+    if(!confirm('The studio is closed ' + what + '.\n\nAdd these lesson times anyway? (Only if the lessons really are happening at the studio that day.)')) return false
+    var again = await api('/api/programs/'+pid+'/sessions'+(kind==='sessions'?'/generate':''),'POST',
+      Object.assign({}, payload, {override_closure: true}, kind==='sessions' ? {only_dates: dates} : {}))
+    if(again && !again.error){ toast(kind==='sessions' ? 'Added '+(again.created||0)+' open time'+(again.created===1?'':'s') : 'Added','success'); return true }
+    toast((again&&again.error)||'Error','error'); return false
+  }
+  if(!confirm('The studio is closed on ' + nice + '.\n\nSend these lesson times to an admin for approval? They\'ll be added only if an admin approves.')) return false
+  var why = prompt('Why do the lessons need to happen that day? (helps the admin decide)','') || ''
+  var rq = await api('/api/studio-closures/requests','POST',{kind: kind, reason: why,
+    payload: Object.assign({}, payload, {program_id: pid}, kind==='sessions' ? {only_dates: dates} : {})})
+  if(rq && rq.error){ toast(rq.error,'error'); return false }
+  toast('Sent for approval. You\'ll get an email when an admin decides.','success')
+  return true
+}
+
 async function addAvailabilitySlot(){
  var date = document.getElementById('ma-date').value
  var start = document.getElementById('ma-start').value
@@ -27552,6 +27577,13 @@ async function addAvailabilitySlot(){
    capacity: 1, status: 'open',
  }
  var res = await api('/api/programs/'+_maCurrentPid+'/sessions','POST',payload)
+ if(res && res.studio_closed){
+   if(await lessonClosedDayFlow(_maCurrentPid, 'session', payload, res)){
+     document.getElementById('ma-date').value=''; document.getElementById('ma-start').value=''; document.getElementById('ma-end').value=''
+     loadManageAvailabilityList()
+   }
+   return
+ }
  if(res && res.ok){
    toast('Added','success')
    document.getElementById('ma-date').value=''
@@ -27696,12 +27728,13 @@ async function adSave(ds){
   if(!c.per){ adPreview(); return }
   try{ localStorage.setItem('lm_add_from', c.from); localStorage.setItem('lm_add_to', c.to); localStorage.setItem('lm_add_len', String(c.len)) }catch(e){}
   var btn = document.getElementById('ad-save'); if(btn){ btn.disabled = true; btn.textContent = 'Adding…' }
-  var r = await api('/api/programs/'+pid+'/sessions/generate','POST',{start_date: ds, end_date: ds,
+  var genPayload = {start_date: ds, end_date: ds,
     days_of_week: [['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][_lmD(ds).getDay()]],
-    open_time: c.from, close_time: c.to, slot_duration_minutes: c.len, capacity: 1, skip_existing: true})
+    open_time: c.from, close_time: c.to, slot_duration_minutes: c.len, capacity: 1, skip_existing: true}
+  var r = await api('/api/programs/'+pid+'/sessions/generate','POST',genPayload)
   if(r.error){ toast(r.error,'error'); if(btn){ btn.disabled = false; btn.textContent = 'Add these times' } return }
   closeAdHocModal('lm-addday')
-  if(!(r.created||0) && (r.skipped_closed||[]).length){ toast('The studio is closed that day, so no times were added','error') }
+  if(!(r.created||0) && (r.skipped_closed||[]).length){ await lessonClosedDayFlow(pid, 'sessions', genPayload, r) }
   else toast('Added '+(r.created||0)+' open time'+(r.created===1?'':'s'),'success')
   await lmLoad(); lmRender()
 }
@@ -27957,11 +27990,13 @@ function apPreview(){
 async function apSave(){
   var c = _apCalc(), pid = document.getElementById('ap-prog').value
   if(!c.days.length || !c.per){ apPreview(); return }
-  var r = await api('/api/programs/'+pid+'/sessions/generate','POST',{start_date: c.start, end_date: c.end, days_of_week: c.days, open_time: c.from, close_time: c.to,
-    slot_duration_minutes: c.len, capacity: 1, skip_existing: true})
+  var genPayload = {start_date: c.start, end_date: c.end, days_of_week: c.days, open_time: c.from, close_time: c.to,
+    slot_duration_minutes: c.len, capacity: 1, skip_existing: true}
+  var r = await api('/api/programs/'+pid+'/sessions/generate','POST',genPayload)
   if(r.error){ toast(r.error,'error'); return }
   var sk = (r.skipped_closed||[]).length
   closeAdHocModal('avail'); toast('Added '+(r.created||0)+' open time'+(r.created===1?'':'s')+(sk?'. Skipped '+sk+' day'+(sk===1?'':'s')+' the studio is closed.':''),'success')
+  if(sk) await lessonClosedDayFlow(pid, 'sessions', genPayload, r)
   if(_LM.data){ await lmLoad(); lmRender() }
 }
 

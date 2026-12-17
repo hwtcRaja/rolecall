@@ -2207,6 +2207,14 @@ def init_db():
         # always the program's own meeting length, not manually logged hours.
         "ALTER TABLE youth_programs ADD COLUMN IF NOT EXISTS pay_rate_type TEXT DEFAULT 'hourly'",
         "ALTER TABLE youth_programs ADD COLUMN IF NOT EXISTS pay_rate_amount REAL DEFAULT 0",
+        # pay_rate_type can also be 'percent': the instructor gets pay_rate_amount %
+        # of what the students paid for each class/lesson. own_student_rate is the
+        # same kind of rate for students the instructor brought in themselves.
+        "ALTER TABLE youth_programs ADD COLUMN IF NOT EXISTS own_student_rate REAL",
+        """CREATE TABLE IF NOT EXISTS program_own_students (
+            id TEXT PRIMARY KEY, program_id TEXT REFERENCES youth_programs(id) ON DELETE CASCADE,
+            student_key TEXT NOT NULL, student_name TEXT DEFAULT '', flagged_by TEXT DEFAULT '',
+            flagged_at TIMESTAMP DEFAULT NOW(), UNIQUE (program_id, student_key))""",
         "ALTER TABLE rental_requests ADD COLUMN IF NOT EXISTS final_payment_due_note TEXT DEFAULT ''",
         """ALTER TABLE program_registrations ADD COLUMN IF NOT EXISTS last_resent_at TIMESTAMP""",
         """ALTER TABLE program_registrations ADD COLUMN IF NOT EXISTS resend_count INTEGER DEFAULT 0""",
@@ -9499,6 +9507,7 @@ def create_youth_program():
                  bool(d.get('is_paid_instruction', False)),
                  d.get('pay_rate_type') or 'hourly',
                  float(d.get('pay_rate_amount') or 0)))
+        _save_own_student_rate(conn, pid, d)
         _save_event_program_fields(conn, pid, d)
         conn.commit()
     except psycopg2.IntegrityError:
@@ -9530,6 +9539,7 @@ def update_youth_program(pid):
              d.get('pay_rate_type') or 'hourly',
              float(d.get('pay_rate_amount') or 0),
              pid))
+    _save_own_student_rate(conn, pid, d)
     _save_event_program_fields(conn, pid, d)
     conn.commit()
     sync_hours_store_for_program(conn, pid)   # name, status, and bundle feed the store items
@@ -22481,6 +22491,142 @@ def _hours_between(start_time, end_time):
     except Exception:
         return 0.0
 
+def _save_own_student_rate(conn, pid, d):
+    """The rate for students an instructor brought in themselves. Only staff
+    can change it (instructors can edit parts of their own program)."""
+    if 'own_student_rate' not in d or session.get('role') == 'instructor':
+        return
+    v = d.get('own_student_rate')
+    try:
+        v = float(v) if v not in (None, '') else None
+    except Exception:
+        v = None
+    execute(conn, 'UPDATE youth_programs SET own_student_rate=%s WHERE id=%s', (v, pid))
+
+
+def _reg_student_key(r):
+    """One student across all their bookings: their youth record if linked,
+    otherwise guardian email + name."""
+    if r.get('youth_id'):
+        return 'y:' + str(r['youth_id'])
+    nm = ((r.get('child_first_name') or '') + ' ' + (r.get('child_last_name') or '')).strip().lower()
+    if r.get('registration_form_type') == 'adult' and not nm:
+        nm = (r.get('guardian_name') or '').strip().lower()
+    return 'n:' + (r.get('guardian_email') or '').strip().lower() + '|' + ' '.join(nm.split())
+
+
+def _reg_student_name(r):
+    nm = ((r.get('child_first_name') or '') + ' ' + (r.get('child_last_name') or '')).strip()
+    return nm or (r.get('guardian_name') or '').strip() or 'Student'
+
+
+def _reg_net_cents(r):
+    """What a registration actually brought in: paid (or covered by a gift
+    certificate), less refunds. Comps are $0."""
+    if r.get('is_comped'):
+        return 0
+    paid = r.get('amount_paid_cents')
+    if paid is None:
+        paid = r.get('amount_paid') or 0
+    return max(0, int(paid or 0) + int(r.get('gift_cert_cents') or 0) - int(r.get('refund_amount_cents') or 0))
+
+
+def instructor_pay_for_event(conn, prog, ev, own_keys=None, _cache=None):
+    """What the instructor earns for one class or lesson.
+      hourly     rate x the class's length (its own times, else the program's)
+      per_class  rate, once
+      percent    rate % of what the students paid for this class/lesson
+    A lesson booked by a student the instructor brought in themselves uses the
+    program's own_student_rate instead (for percent, per student, so a group
+    class with a mix is split correctly)."""
+    import json as _j
+    rate_type = prog.get('pay_rate_type') or 'hourly'
+    rate = float(prog.get('pay_rate_amount') or 0)
+    own_rate = prog.get('own_student_rate')
+    own_rate = float(own_rate) if own_rate not in (None, '') else None
+    hours = _hours_between(ev.get('start_time') or '', ev.get('end_time') or '') \
+        or _hours_between(prog.get('meeting_start_time') or '', prog.get('meeting_end_time') or '')
+    if own_keys is None:
+        own_keys = {r['student_key'] for r in (fetchall(conn, 'SELECT student_key FROM program_own_students WHERE program_id=%s', (prog['id'],)) or [])}
+    cache = _cache if _cache is not None else {}
+    if 'regs' not in cache:
+        cache['regs'] = fetchall(conn, """SELECT id, youth_id, child_first_name, child_last_name, guardian_name, guardian_email,
+            registration_form_type, session_ids, amount_paid_cents, amount_paid, gift_cert_cents, refund_amount_cents, is_comped, status
+            FROM program_registrations WHERE program_id=%s AND status NOT IN ('cancelled','waitlisted','pending_payment')""", (prog['id'],)) or []
+        cache['n_events'] = (fetchone(conn, """SELECT COUNT(*) AS n FROM events WHERE program_id=%s
+            AND COALESCE(status,'active') != 'cancelled'""", (prog['id'],)) or {}).get('n') or 1
+    students = []   # (name, own?, revenue share in cents)
+    sid = ev.get('linked_session_id')
+    for r in cache['regs']:
+        try:
+            sids = _j.loads(r.get('session_ids') or '[]') or []
+        except Exception:
+            sids = []
+        if sid:
+            if sid not in sids:
+                continue
+            share = _reg_net_cents(r) / max(1, len(sids))
+        else:
+            if sids:
+                continue   # booked specific lessons, not this class
+            share = _reg_net_cents(r) / max(1, int(cache['n_events']))
+        students.append((_reg_student_name(r), _reg_student_key(r) in own_keys, share))
+    revenue = sum(x[2] for x in students)
+    own_any = bool(sid) and any(x[1] for x in students)
+    if rate_type == 'percent':
+        amount = sum(x[2] * ((own_rate if (x[1] and own_rate is not None) else rate) / 100.0) for x in students) / 100.0
+        used = own_rate if (own_any and own_rate is not None and all(x[1] for x in students)) else rate
+    else:
+        used = own_rate if (own_any and own_rate is not None) else rate
+        amount = used if rate_type == 'per_class' else used * hours
+    return {'amount': round(amount, 2), 'rate_type': rate_type, 'rate': used, 'hours': round(hours, 2),
+            'revenue_cents': int(round(revenue)), 'own_student': any(x[1] for x in students) and own_rate is not None,
+            'students': [x[0] for x in students]}
+
+
+@app.route('/api/programs/<pid>/own-students', methods=['GET', 'POST'])
+def program_own_students_api(pid):
+    """Students the instructor brought in themselves (paid at the program's
+    own-student rate). Staff only; instructors can see the list."""
+    err = require_own_program(pid)
+    if err: return err
+    conn = get_db()
+    try:
+        if request.method == 'POST':
+            if session.get('role') == 'instructor':
+                return jsonify({'error': "Only HWTC staff can change this."}), 403
+            d = request.json or {}
+            reg = fetchone(conn, 'SELECT * FROM program_registrations WHERE id=%s AND program_id=%s', (d.get('registration_id'), pid))
+            if not reg:
+                return jsonify({'error': 'Registration not found'}), 404
+            key = _reg_student_key(reg)
+            if d.get('own'):
+                execute(conn, '''INSERT INTO program_own_students (id, program_id, student_key, student_name, flagged_by)
+                    VALUES (%s,%s,%s,%s,%s) ON CONFLICT (program_id, student_key) DO NOTHING''',
+                    (str(uuid.uuid4()), pid, key, _reg_student_name(reg), session.get('name') or session.get('user_name') or ''))
+            else:
+                execute(conn, 'DELETE FROM program_own_students WHERE program_id=%s AND student_key=%s', (pid, key))
+            conn.commit()
+            return jsonify({'ok': True})
+        prog = fetchone(conn, 'SELECT pay_rate_type, pay_rate_amount, own_student_rate FROM youth_programs WHERE id=%s', (pid,)) or {}
+        flags = {r['student_key']: r for r in (fetchall(conn, 'SELECT * FROM program_own_students WHERE program_id=%s', (pid,)) or [])}
+        regs = fetchall(conn, """SELECT * FROM program_registrations WHERE program_id=%s AND status NOT IN ('cancelled')
+            ORDER BY created_at""", (pid,)) or []
+        students = {}
+        for r in regs:
+            k = _reg_student_key(r)
+            st = students.setdefault(k, {'key': k, 'name': _reg_student_name(r), 'guardian_email': r.get('guardian_email') or '',
+                                         'registration_id': r['id'], 'bookings': 0, 'own': k in flags,
+                                         'flagged_by': (flags.get(k) or {}).get('flagged_by') or '',
+                                         'flagged_at': str((flags.get(k) or {}).get('flagged_at') or '')[:10]})
+            st['bookings'] += 1
+        return jsonify({'students': sorted(students.values(), key=lambda x: x['name'].lower()),
+                        'pay_rate_type': prog.get('pay_rate_type') or 'hourly', 'pay_rate_amount': prog.get('pay_rate_amount'),
+                        'own_student_rate': prog.get('own_student_rate'), 'can_edit': session.get('role') != 'instructor'})
+    finally:
+        conn.close()
+
+
 def build_payroll_unpaid_hours_report():
     """Every paid-instruction hour logged in RoleCall that hasn't yet been
     linked to a payment in BloomBooks — exactly the same 'payable' definition
@@ -22488,7 +22634,7 @@ def build_payroll_unpaid_hours_report():
     BloomBooks' bb_contractor_payments/bb_contractor_payment_events tables
     directly since both apps share the same Postgres database."""
     conn = get_db()
-    programs = fetchall(conn, """SELECT id, name, instructor_id, pay_rate_type, pay_rate_amount,
+    programs = fetchall(conn, """SELECT id, name, instructor_id, pay_rate_type, pay_rate_amount, own_student_rate,
         meeting_start_time, meeting_end_time FROM youth_programs
         WHERE is_paid_instruction=TRUE AND instructor_id IS NOT NULL""") or []
     people = {}
@@ -22498,10 +22644,9 @@ def build_payroll_unpaid_hours_report():
         if not vol:
             continue
         vol = dict(vol)
-        rate_type = p.get('pay_rate_type') or 'hourly'
-        rate_amount = float(p.get('pay_rate_amount') or 0)
-        session_hours = _hours_between(p.get('meeting_start_time') or '', p.get('meeting_end_time') or '')
-        events = fetchall(conn, 'SELECT id, name, event_date FROM events WHERE program_id=%s', (p['id'],)) or []
+        own_keys = {r['student_key'] for r in (fetchall(conn, 'SELECT student_key FROM program_own_students WHERE program_id=%s', (p['id'],)) or [])}
+        pay_cache = {}
+        events = fetchall(conn, 'SELECT id, name, event_date, start_time, end_time, linked_session_id FROM events WHERE program_id=%s', (p['id'],)) or []
         for e in events:
             e = dict(e)
             logged = fetchone(conn, """SELECT COALESCE(SUM(hours),0) as t FROM hours
@@ -22514,7 +22659,8 @@ def build_payroll_unpaid_hours_report():
                 WHERE cpe.rolecall_event_id=%s AND cp.status != 'void' LIMIT 1""", (e['id'],))
             if already_paid:
                 continue
-            amount = rate_amount if rate_type == 'per_class' else round(rate_amount * session_hours, 2)
+            pay = instructor_pay_for_event(conn, p, e, own_keys, pay_cache)
+            amount = pay['amount']
             key = vol['id']
             if key not in people:
                 people[key] = {
@@ -22524,8 +22670,10 @@ def build_payroll_unpaid_hours_report():
                 }
             people[key]['lines'].append({
                 'program_name': p['name'], 'event_name': e['name'], 'event_date': e.get('event_date'),
-                'rate_type': rate_type, 'rate_amount': rate_amount,
-                'hours': session_hours if rate_type == 'hourly' else None, 'amount': amount
+                'rate_type': pay['rate_type'], 'rate_amount': pay['rate'],
+                'hours': pay['hours'] if pay['rate_type'] == 'hourly' else None, 'amount': amount,
+                'revenue': pay['revenue_cents'] / 100.0, 'own_student': pay['own_student'],
+                'students': ', '.join(pay['students'][:3]) + ('…' if len(pay['students']) > 3 else '')
             })
             people[key]['total_owed'] += amount
     conn.close()
@@ -22550,8 +22698,8 @@ def build_payroll_report_html(data, standalone_page=False, link=None):
         for pp in people:
             lines_html = ''.join(
                 f'''<tr style="font-size:12px;color:#6b7280">
-                    <td style="padding:4px 12px 4px 28px">{_esc(l['program_name'])} — {_esc(l['event_name'])}{f" ({l['event_date']})" if l.get('event_date') else ''}</td>
-                    <td style="padding:4px 12px;text-align:right">{f"{l['hours']}h × ${l['rate_amount']:,.2f}" if l['rate_type']=='hourly' else f"flat ${l['rate_amount']:,.2f}"}</td>
+                    <td style="padding:4px 12px 4px 28px">{_esc(l['program_name'])} — {_esc(l['event_name'])}{f" ({l['event_date']})" if l.get('event_date') else ''}{f" · {_esc(l['students'])}" if l.get('students') else ''}{' <span style="color:#7c3aed;font-weight:700">· own student</span>' if l.get('own_student') else ''}</td>
+                    <td style="padding:4px 12px;text-align:right">{f"{l['rate_amount']:g}% of ${l.get('revenue', 0):,.2f}" if l['rate_type']=='percent' else (f"{l['hours']}h × ${l['rate_amount']:,.2f}" if l['rate_type']=='hourly' else f"flat ${l['rate_amount']:,.2f}")}</td>
                     <td style="padding:4px 12px;text-align:right">${l['amount']:,.2f}</td>
                 </tr>''' for l in pp['lines'])
             flag = '' if pp['linked_to_bloombooks'] else '<div style="font-size:11px;color:#b45309;margin-top:2px"> Not yet linked to a contractor record in BloomBooks</div>'
@@ -51719,14 +51867,14 @@ def program_instruction_cost(conn, program_id, start=None, end=None):
     instructor_expected_pay estimate. Returns None if not paid instruction.
     With start/end (dates, end exclusive), only classes dated in that window
     count, and the lump-sum estimate only counts if the program starts in it."""
-    p = fetchone(conn, '''SELECT is_paid_instruction, pay_rate_type, pay_rate_amount, instructor_expected_pay,
+    p = fetchone(conn, '''SELECT id, is_paid_instruction, pay_rate_type, pay_rate_amount, own_student_rate, instructor_expected_pay,
         meeting_start_time, meeting_end_time FROM youth_programs WHERE id=%s''', (program_id,))
     if not p or not p.get('is_paid_instruction'):
         return None
     rate_type = p.get('pay_rate_type') or 'hourly'
     rate = float(p.get('pay_rate_amount') or 0)
     default_hours = _hours_between(p.get('meeting_start_time') or '', p.get('meeting_end_time') or '')
-    events = fetchall(conn, """SELECT id, start_time, end_time, event_date FROM events
+    events = fetchall(conn, """SELECT id, start_time, end_time, event_date, linked_session_id FROM events
         WHERE program_id=%s AND COALESCE(status,'active') != 'cancelled'""", (program_id,)) or []
     if start and end:
         _s, _e = start.isoformat(), end.isoformat()
@@ -51737,7 +51885,10 @@ def program_instruction_cost(conn, program_id, start=None, end=None):
         h = _hours_between(e.get('start_time') or '', e.get('end_time') or '')
         hours += h if h > 0 else default_hours
     if rate > 0 and classes:
-        cost = rate * classes if rate_type == 'per_class' else rate * hours
+        # per class/lesson, so own-student rates and percentage splits count
+        _ok = {r['student_key'] for r in (fetchall(conn, 'SELECT student_key FROM program_own_students WHERE program_id=%s', (program_id,)) or [])}
+        _c = {}
+        cost = sum(instructor_pay_for_event(conn, p, e, _ok, _c)['amount'] for e in events)
         basis = rate_type
     else:
         cost = float(p.get('instructor_expected_pay') or 0)

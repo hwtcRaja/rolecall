@@ -3481,7 +3481,7 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
  <select id="program-instructor" onchange="updateProgramInstructorPayCheck()"><option value="">— Assign instructor —</option></select>
  </div>
  </div>
- <div class="form-group" style="margin-bottom:14px">
+ <div class="form-group" id="program-paid-instruction-wrap" style="margin-bottom:14px">
  <label style="display:flex;align-items:center;gap:10px;cursor:pointer;font-weight:400;text-transform:none;font-size:13px">
  <input type="checkbox" id="program-is-paid-instruction" onchange="updateProgramInstructorPayCheck()" style="width:18px;height:18px;flex-shrink:0"/>
  This is a paid instructional course
@@ -26783,7 +26783,11 @@ async function updateProgramInstructorPayCheck(){
   const payRowEl = document.getElementById('program-expected-pay-row')
   const rateRowEl = document.getElementById('program-pay-rate-row')
   const ownRowEl = document.getElementById('program-own-rate-row')
-  if(!instructorId || !isPaidInstruction){
+  // Instructors never see or change pay settings (not everyone teaching is paid)
+  const instrRole = currentUser?.role==='instructor'
+  const paidWrap = document.getElementById('program-paid-instruction-wrap'); if(paidWrap) paidWrap.style.display = instrRole ? 'none' : ''
+  const instrSel = document.getElementById('program-instructor'); if(instrSel) instrSel.disabled = instrRole
+  if(instrRole || !instructorId || !isPaidInstruction){
     if(checkEl) checkEl.style.display = 'none'
     if(payRowEl) payRowEl.style.display = 'none'
     if(rateRowEl) rateRowEl.style.display = 'none'
@@ -28084,8 +28088,43 @@ async function loadInstructorDashboard(){
      }).join('') : '<div style="font-size:12px;color:var(--text-muted)">No registrations yet.</div>')
    + '</div>'
 
-  body.innerHTML = programsHTML + scheduleHTML + regsHTML
+  body.innerHTML = programsHTML + '<div id="instr-my-pay"></div>' + scheduleHTML + regsHTML
  if(hasLessons) initLessonsInline()
+ renderInstructorMyPay()
+}
+
+// The instructor's own students and what they earn for each (same math as payroll)
+async function renderInstructorMyPay(){
+ var el = document.getElementById('instr-my-pay'); if(!el) return
+ var d = await api('/api/instructor/my-pay')
+ var progs = (d && d.programs || []).filter(function(p){ return (p.students||[]).length })
+ if(!progs.length){ el.innerHTML = ''; return }
+ function money(v){ return '$'+Number(v||0).toFixed(2) }
+ function rateLbl(t, v){ v = Number(v||0); return t==='percent' ? (v%1?v.toFixed(1):v)+'% of what they paid' : money(v)+(t==='per_class'?' per class':'/hr') }
+ function shortDate(x){ try{ return new Date(x+'T12:00:00').toLocaleDateString('en-US',{month:'short',day:'numeric'}) }catch(e){ return x } }
+ var stat = function(lbl, val, col){ return '<div style="flex:1;min-width:110px;background:var(--bg);border-radius:8px;padding:8px 10px"><div style="font-size:10.5px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.04em;font-weight:700">'+lbl+'</div><div style="font-size:16px;font-weight:800;'+(col?'color:'+col:'')+'">'+val+'</div></div>' }
+ el.innerHTML = progs.map(function(p){
+   var t = p.totals||{}
+   var rates = 'Your rate: '+rateLbl(p.pay_rate_type, p.pay_rate_amount) + (p.own_student_rate!=null ? ' · your own students: '+rateLbl(p.pay_rate_type, p.own_student_rate) : '')
+   return '<div class="card" style="padding:18px 20px;margin-bottom:20px">'
+    + '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap"><div style="font-size:14px;font-weight:700">My Students &amp; Pay · '+escHtml(p.name)+'</div></div>'
+    + '<div style="font-size:12px;color:var(--text-muted);margin:2px 0 12px">'+rates+'</div>'
+    + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">'
+    +   stat('Earned so far', money(t.earned)) + stat('Paid', money(t.paid), '#166534') + stat('Not paid yet', money(p.unpaid), p.unpaid>0?'#b45309':'') + stat('Upcoming', money(t.upcoming), 'var(--text-muted)')
+    + '</div>'
+    + p.students.map(function(st){
+       var lessons = st.lessons_done+' done'+(st.lessons_upcoming?' · '+st.lessons_upcoming+' upcoming'+(st.next_date?' (next '+shortDate(st.next_date)+')':''):'')
+       return '<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 0;border-top:1px solid var(--border)">'
+        + '<div style="min-width:0"><div style="font-size:13px;font-weight:700">'+escHtml(st.name)
+        +   (st.own ? ' <span style="font-size:10px;font-weight:700;background:#ede9fe;color:#6d28d9;padding:1px 7px;border-radius:20px;margin-left:4px;vertical-align:1px">Your student</span>' : '')+'</div>'
+        +   '<div style="font-size:11.5px;color:var(--text-muted)">'+rateLbl(p.pay_rate_type, st.rate)+' · '+lessons+'</div></div>'
+        + '<div style="text-align:right;white-space:nowrap"><div style="font-size:13px;font-weight:700">'+money(st.per_lesson)+'<span style="font-size:11px;font-weight:500;color:var(--text-muted)"> /lesson</span></div>'
+        +   '<div style="font-size:11.5px;color:var(--text-muted)">'+money(st.earned)+' earned'+(st.unpaid>0.004?' · <span style="color:#b45309">'+money(st.unpaid)+' unpaid</span>':'')+'</div></div>'
+        + '</div>'
+     }).join('')
+    + '<div style="font-size:11px;color:var(--text-muted);margin-top:8px">'+(p.pay_rate_type==='percent' ? 'Per-lesson amounts are your percentage of what each student actually paid for that lesson (after any refunds). ' : '')+'"Paid" means HWTC has recorded the payment. Questions about a rate or a student? Contact HWTC.</div>'
+    + '</div>'
+ }).join('')
 }
 
 function openProductionDetailToTab(prodId, tabName, fromPage){

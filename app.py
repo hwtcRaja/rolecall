@@ -8166,6 +8166,13 @@ def get_volunteer(vol_id):
     vol['volunteer_hours'] = fetchone(conn, "SELECT COALESCE(SUM(hours),0) as t FROM hours WHERE volunteer_id=%s AND COALESCE(pay_type,'volunteer')='volunteer'", (vol_id,))['t']
     vol['paid_instruction_hours'] = fetchone(conn, "SELECT COALESCE(SUM(hours),0) as t FROM hours WHERE volunteer_id=%s AND pay_type='paid_instruction'", (vol_id,))['t']
     vol['contractor_pay_status'] = get_contractor_pay_status(conn, vol_id)
+    if session.get('role') == 'instructor':
+        # Another person's pay isn't an instructor's business
+        me = fetchone(conn, 'SELECT email FROM users WHERE id=%s', (session.get('user_id'),))
+        if ((me or {}).get('email') or '').strip().lower() != (vol.get('email') or '').strip().lower():
+            vol['contractor_pay_status'] = None
+            vol['paid_instruction_hours'] = None
+            vol['hours'] = [h for h in (vol['hours'] or []) if (h.get('pay_type') or 'volunteer') != 'paid_instruction']
     vol['store_eligible_hours'] = _get_store_eligible_hours(conn, vol_id)
     vol['redeemed_hours'] = fetchone(conn, "SELECT COALESCE(SUM(hours_spent),0) as t FROM hour_redemptions WHERE volunteer_id=%s AND status IN ('pending','awaiting_payment','approved','fulfilled')", (vol_id,))['t']
     vol['available_hours'] = max(0, (vol['store_eligible_hours'] or 0) - (vol['redeemed_hours'] or 0))
@@ -9428,6 +9435,20 @@ def bulk_import_youth():
     conn.close()
     return jsonify(results)
 
+PROGRAM_PAY_FIELDS = ('is_paid_instruction', 'pay_rate_type', 'pay_rate_amount', 'own_student_rate', 'instructor_expected_pay')
+
+
+def _instructor_paid_program_ids(conn):
+    """For an 'instructor' login: the programs where they're the primary
+    (paid) instructor. Pay details are only ever shown to them for these."""
+    me = fetchone(conn, 'SELECT email FROM users WHERE id=%s', (session.get('user_id'),))
+    em = ((me or {}).get('email') or '').strip().lower()
+    if not em:
+        return set()
+    return {r['id'] for r in (fetchall(conn, '''SELECT yp.id FROM youth_programs yp JOIN volunteers v ON v.id=yp.instructor_id
+        WHERE lower(v.email)=%s AND yp.is_paid_instruction=TRUE''', (em,)) or [])}
+
+
 @app.route('/api/youth-programs')
 def get_youth_programs():
     err = require_auth()
@@ -9454,6 +9475,14 @@ def get_youth_programs():
         LEFT JOIN elics el ON yp.default_elic_id=el.id
         LEFT JOIN volunteers v ON el.volunteer_id=v.id
         ORDER BY yp.name''')
+    if session.get('role') == 'instructor':
+        # Instructors don't see anyone's pay settings or program revenue, only
+        # the paid flag on programs where they're the paid instructor.
+        mine = _instructor_paid_program_ids(conn)
+        for p in programs:
+            for f in PROGRAM_PAY_FIELDS + ('confirmed_revenue_cents',):
+                p.pop(f, None)
+            p['is_paid_instruction'] = p['id'] in mine
     conn.close()
     return jsonify(programs)
 
@@ -9524,6 +9553,13 @@ def update_youth_program(pid):
     d = request.json or {}
     if not (d.get('name') or '').strip(): return jsonify({'error': 'Name is required'}), 400
     conn = get_db()
+    if session.get('role') == 'instructor':
+        # Instructors can edit their program, but not who teaches it or the pay
+        cur = fetchone(conn, 'SELECT instructor_id, instructor_expected_pay, is_paid_instruction, pay_rate_type, pay_rate_amount FROM youth_programs WHERE id=%s', (pid,)) or {}
+        d = dict(d)
+        for f in ('instructor_id', 'instructor_expected_pay', 'is_paid_instruction', 'pay_rate_type', 'pay_rate_amount'):
+            d[f] = cur.get(f)
+        d.pop('own_student_rate', None)
     execute(conn, 'UPDATE youth_programs SET name=%s,description=%s,program_type=%s,start_date=%s,end_date=%s,instructor_id=%s,default_elic_id=%s,requires_guardian=%s,status=%s,bundle_enabled=%s,bundle_price=%s,bundle_label=%s,instructor_expected_pay=%s,is_paid_instruction=%s,pay_rate_type=%s,pay_rate_amount=%s WHERE id=%s',
             ((d.get('name') or '').strip(), d.get('description',''),
              d.get('program_type','class'), d.get('start_date') or None,
@@ -9544,6 +9580,11 @@ def update_youth_program(pid):
     conn.commit()
     sync_hours_store_for_program(conn, pid)   # name, status, and bundle feed the store items
     row = fetchone(conn, '''SELECT yp.*, v.name as default_elic_name FROM youth_programs yp LEFT JOIN elics el ON yp.default_elic_id=el.id LEFT JOIN volunteers v ON el.volunteer_id=v.id WHERE yp.id=%s''', (pid,))
+    if row and session.get('role') == 'instructor':
+        paid = pid in _instructor_paid_program_ids(conn)
+        for f in PROGRAM_PAY_FIELDS:
+            row.pop(f, None)
+        row['is_paid_instruction'] = paid
     conn.close()
     return jsonify(row)
 
@@ -22570,7 +22611,7 @@ def instructor_pay_for_event(conn, prog, ev, own_keys=None, _cache=None):
             if sids:
                 continue   # booked specific lessons, not this class
             share = _reg_net_cents(r) / max(1, int(cache['n_events']))
-        students.append((_reg_student_name(r), _reg_student_key(r) in own_keys, share))
+        students.append((_reg_student_name(r), _reg_student_key(r) in own_keys, share, _reg_student_key(r)))
     revenue = sum(x[2] for x in students)
     own_any = bool(sid) and any(x[1] for x in students)
     if rate_type == 'percent':
@@ -22579,7 +22620,20 @@ def instructor_pay_for_event(conn, prog, ev, own_keys=None, _cache=None):
     else:
         used = own_rate if (own_any and own_rate is not None) else rate
         amount = used if rate_type == 'per_class' else used * hours
+    # Each student's part of the amount: their own share for percent; a flat
+    # or hourly class amount is split evenly between whoever was in it.
+    breakdown = []
+    for x in students:
+        if rate_type == 'percent':
+            r_ = own_rate if (x[1] and own_rate is not None) else rate
+            amt = x[2] * r_ / 100.0 / 100.0
+        else:
+            r_ = used
+            amt = amount / len(students)
+        breakdown.append({'key': x[3], 'name': x[0], 'own': bool(x[1] and own_rate is not None),
+                          'rate': r_, 'amount': amt, 'revenue_cents': x[2]})
     return {'amount': round(amount, 2), 'rate_type': rate_type, 'rate': used, 'hours': round(hours, 2),
+            'breakdown': breakdown,
             'revenue_cents': int(round(revenue)), 'own_student': any(x[1] for x in students) and own_rate is not None,
             'students': [x[0] for x in students]}
 
@@ -22608,6 +22662,8 @@ def program_own_students_api(pid):
                 execute(conn, 'DELETE FROM program_own_students WHERE program_id=%s AND student_key=%s', (pid, key))
             conn.commit()
             return jsonify({'ok': True})
+        if session.get('role') == 'instructor' and pid not in _instructor_paid_program_ids(conn):
+            return jsonify({'students': []})
         prog = fetchone(conn, 'SELECT pay_rate_type, pay_rate_amount, own_student_rate FROM youth_programs WHERE id=%s', (pid,)) or {}
         flags = {r['student_key']: r for r in (fetchall(conn, 'SELECT * FROM program_own_students WHERE program_id=%s', (pid,)) or [])}
         regs = fetchall(conn, """SELECT * FROM program_registrations WHERE program_id=%s AND status NOT IN ('cancelled')
@@ -22623,6 +22679,81 @@ def program_own_students_api(pid):
         return jsonify({'students': sorted(students.values(), key=lambda x: x['name'].lower()),
                         'pay_rate_type': prog.get('pay_rate_type') or 'hourly', 'pay_rate_amount': prog.get('pay_rate_amount'),
                         'own_student_rate': prog.get('own_student_rate'), 'can_edit': session.get('role') != 'instructor'})
+    finally:
+        conn.close()
+
+
+@app.route('/api/instructor/my-pay', methods=['GET'])
+def instructor_my_pay():
+    """An instructor's own students and what they earn per student, for the
+    paid-instruction programs where they're the primary (paid) instructor.
+    Uses the same per-lesson math as payroll and BloomBooks. Admins can pass
+    ?volunteer_id= to see what a given instructor sees."""
+    err = require_auth()
+    if err: return err
+    conn = get_db()
+    try:
+        vol = None
+        if session.get('role') == 'admin' and request.args.get('volunteer_id'):
+            vol = fetchone(conn, 'SELECT id, name FROM volunteers WHERE id=%s', (request.args.get('volunteer_id'),))
+        else:
+            me = fetchone(conn, 'SELECT email FROM users WHERE id=%s', (session['user_id'],))
+            em = ((me or {}).get('email') or '').strip().lower()
+            if em:
+                vol = fetchone(conn, 'SELECT id, name FROM volunteers WHERE lower(email)=%s ORDER BY id LIMIT 1', (em,))
+        if not vol:
+            return jsonify({'programs': []})
+        progs = fetchall(conn, """SELECT id, name, instructor_id, pay_rate_type, pay_rate_amount, own_student_rate,
+            meeting_start_time, meeting_end_time, COALESCE(booking_mode, FALSE) AS booking_mode, status
+            FROM youth_programs WHERE is_paid_instruction=TRUE AND instructor_id=%s
+            AND COALESCE(status,'') != 'archived' ORDER BY name""", (vol['id'],)) or []
+        try:
+            paid_ids = {r['rolecall_event_id'] for r in (fetchall(conn, """SELECT cpe.rolecall_event_id FROM bb_contractor_payment_events cpe
+                JOIN bb_contractor_payments cp ON cp.id = cpe.payment_id WHERE cp.status != 'void'""") or [])}
+        except Exception:
+            conn.rollback()
+            paid_ids = set()
+        today = datetime.now().strftime('%Y-%m-%d')
+        out = []
+        for p in progs:
+            p = dict(p)
+            own_keys = {r['student_key'] for r in (fetchall(conn, 'SELECT student_key FROM program_own_students WHERE program_id=%s', (p['id'],)) or [])}
+            cache = {}
+            evs = fetchall(conn, """SELECT id, name, event_date, start_time, end_time, linked_session_id FROM events
+                WHERE program_id=%s AND COALESCE(status,'active') != 'cancelled' ORDER BY event_date, start_time""", (p['id'],)) or []
+            studs = {}
+            tot = {'earned': 0.0, 'paid': 0.0, 'upcoming': 0.0}
+            for e in evs:
+                e = dict(e)
+                pay = instructor_pay_for_event(conn, p, e, own_keys, cache)
+                if not pay['breakdown']:
+                    continue
+                done = bool(e.get('event_date')) and str(e['event_date'])[:10] <= today
+                is_paid = e['id'] in paid_ids
+                for b in pay['breakdown']:
+                    st = studs.setdefault(b['key'], {'name': b['name'], 'own': b['own'], 'rate': b['rate'],
+                        'lessons_done': 0, 'lessons_upcoming': 0, 'earned': 0.0, 'paid': 0.0, 'upcoming': 0.0,
+                        'next_date': None, 'last_date': None})
+                    if done:
+                        st['lessons_done'] += 1; st['earned'] += b['amount']; st['last_date'] = str(e['event_date'])[:10]
+                        if is_paid: st['paid'] += b['amount']
+                    else:
+                        st['lessons_upcoming'] += 1; st['upcoming'] += b['amount']
+                        if not st['next_date']: st['next_date'] = str(e.get('event_date') or '')[:10] or None
+            students = []
+            for st in studs.values():
+                n = st['lessons_done'] + st['lessons_upcoming']
+                st['per_lesson'] = round((st['earned'] + st['upcoming']) / n, 2) if n else 0
+                for k in ('earned', 'paid', 'upcoming'):
+                    st[k] = round(st[k], 2); tot[k] += st[k]
+                st['unpaid'] = round(st['earned'] - st['paid'], 2)
+                students.append(st)
+            students.sort(key=lambda x: x['name'].lower())
+            out.append({'id': p['id'], 'name': p['name'], 'pay_rate_type': p.get('pay_rate_type') or 'hourly',
+                        'pay_rate_amount': p.get('pay_rate_amount'), 'own_student_rate': p.get('own_student_rate'),
+                        'students': students, 'totals': {k: round(v, 2) for k, v in tot.items()},
+                        'unpaid': round(tot['earned'] - tot['paid'], 2)})
+        return jsonify({'instructor': vol['name'], 'programs': out})
     finally:
         conn.close()
 

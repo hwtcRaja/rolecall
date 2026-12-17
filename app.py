@@ -22719,24 +22719,37 @@ def instructor_my_pay():
             p = dict(p)
             own_keys = {r['student_key'] for r in (fetchall(conn, 'SELECT student_key FROM program_own_students WHERE program_id=%s', (p['id'],)) or [])}
             cache = {}
-            evs = fetchall(conn, """SELECT id, name, event_date, start_time, end_time, linked_session_id FROM events
-                WHERE program_id=%s AND COALESCE(status,'active') != 'cancelled' ORDER BY event_date, start_time""", (p['id'],)) or []
+            evs = [dict(e) for e in (fetchall(conn, """SELECT id, name, event_date, start_time, end_time, linked_session_id FROM events
+                WHERE program_id=%s AND COALESCE(status,'active') != 'cancelled' ORDER BY event_date, start_time""", (p['id'],)) or [])]
+            # Booked lessons that don't have a calendar event yet (same as BloomBooks shows)
+            for s_ in (fetchall(conn, """SELECT ps.id, ps.name, ps.start_date, ps.start_time, ps.end_time FROM program_sessions ps
+                    WHERE ps.program_id=%s AND ps.start_date IS NOT NULL AND ps.start_date != ''
+                    AND EXISTS (SELECT 1 FROM program_registrations pr WHERE pr.program_id=ps.program_id
+                        AND pr.session_ids LIKE '%%"' || ps.id || '"%%' AND pr.status NOT IN ('cancelled','waitlisted'))
+                    AND NOT EXISTS (SELECT 1 FROM events e3 WHERE e3.linked_session_id=ps.id)""", (p['id'],)) or []):
+                evs.append({'id': 'session_' + s_['id'], 'name': s_['name'], 'event_date': s_['start_date'], 'start_time': s_.get('start_time'),
+                            'end_time': s_.get('end_time'), 'linked_session_id': s_['id'], 'synthetic': True})
+            # Hours logged for each lesson: like BloomBooks, a lesson is only
+            # payable once paid-instruction hours are logged for it.
+            logged = {r['event_id'] for r in (fetchall(conn, """SELECT h.event_id FROM hours h JOIN events e ON e.id=h.event_id
+                WHERE e.program_id=%s AND h.volunteer_id=%s AND h.pay_type='paid_instruction'
+                GROUP BY h.event_id HAVING SUM(h.hours) > 0""", (p['id'], vol['id'])) or [])}
             studs = {}
-            tot = {'earned': 0.0, 'paid': 0.0, 'upcoming': 0.0}
+            tot = {'earned': 0.0, 'paid': 0.0, 'ready': 0.0, 'needs_hours': 0.0, 'upcoming': 0.0}
             for e in evs:
-                e = dict(e)
                 pay = instructor_pay_for_event(conn, p, e, own_keys, cache)
                 if not pay['breakdown']:
                     continue
                 done = bool(e.get('event_date')) and str(e['event_date'])[:10] <= today
-                is_paid = e['id'] in paid_ids
+                state = 'paid' if e['id'] in paid_ids else ('ready' if e['id'] in logged else 'needs_hours')
                 for b in pay['breakdown']:
                     st = studs.setdefault(b['key'], {'name': b['name'], 'own': b['own'], 'rate': b['rate'],
-                        'lessons_done': 0, 'lessons_upcoming': 0, 'earned': 0.0, 'paid': 0.0, 'upcoming': 0.0,
-                        'next_date': None, 'last_date': None})
-                    if done:
+                        'lessons_done': 0, 'lessons_upcoming': 0, 'lessons_needs_hours': 0, 'earned': 0.0, 'paid': 0.0,
+                        'ready': 0.0, 'needs_hours': 0.0, 'upcoming': 0.0, 'next_date': None, 'last_date': None})
+                    if done or state != 'needs_hours':
                         st['lessons_done'] += 1; st['earned'] += b['amount']; st['last_date'] = str(e['event_date'])[:10]
-                        if is_paid: st['paid'] += b['amount']
+                        st[state] += b['amount']
+                        if state == 'needs_hours': st['lessons_needs_hours'] += 1
                     else:
                         st['lessons_upcoming'] += 1; st['upcoming'] += b['amount']
                         if not st['next_date']: st['next_date'] = str(e.get('event_date') or '')[:10] or None
@@ -22744,15 +22757,15 @@ def instructor_my_pay():
             for st in studs.values():
                 n = st['lessons_done'] + st['lessons_upcoming']
                 st['per_lesson'] = round((st['earned'] + st['upcoming']) / n, 2) if n else 0
-                for k in ('earned', 'paid', 'upcoming'):
+                for k in ('earned', 'paid', 'ready', 'needs_hours', 'upcoming'):
                     st[k] = round(st[k], 2); tot[k] += st[k]
-                st['unpaid'] = round(st['earned'] - st['paid'], 2)
+                st['unpaid'] = round(st['ready'] + st['needs_hours'], 2)
                 students.append(st)
             students.sort(key=lambda x: x['name'].lower())
             out.append({'id': p['id'], 'name': p['name'], 'pay_rate_type': p.get('pay_rate_type') or 'hourly',
                         'pay_rate_amount': p.get('pay_rate_amount'), 'own_student_rate': p.get('own_student_rate'),
                         'students': students, 'totals': {k: round(v, 2) for k, v in tot.items()},
-                        'unpaid': round(tot['earned'] - tot['paid'], 2)})
+                        'unpaid': round(tot['ready'] + tot['needs_hours'], 2)})
         return jsonify({'instructor': vol['name'], 'programs': out})
     finally:
         conn.close()

@@ -22713,7 +22713,6 @@ def instructor_my_pay():
         except Exception:
             conn.rollback()
             paid_ids = set()
-        today = datetime.now().strftime('%Y-%m-%d')
         out = []
         for p in progs:
             p = dict(p)
@@ -22744,7 +22743,7 @@ def instructor_my_pay():
                 pay = instructor_pay_for_event(conn, p, e, own_keys, cache)
                 if not pay['breakdown']:
                     continue
-                done = bool(e.get('event_date')) and str(e['event_date'])[:10] <= today
+                done = _lesson_has_ended(e.get('event_date'), e.get('start_time'), e.get('end_time'))
                 state = 'paid' if e['id'] in paid_ids else ('ready' if e['id'] in logged else ('pending' if e['id'] in pending else 'needs_hours'))
                 if done and state in ('pending', 'needs_hours'):
                     attention.append({'event_id': e['id'], 'date': str(e.get('event_date') or '')[:10], 'start_time': e.get('start_time') or '',
@@ -22780,6 +22779,21 @@ def instructor_my_pay():
         conn.close()
 
 
+def _lesson_has_ended(date_str, start_time='', end_time=''):
+    """True once a lesson is over, in Eastern time: an earlier day, or today
+    after its end time (its start time if it has no end; any time today if
+    it has neither)."""
+    d = str(date_str or '')[:10]
+    if not d:
+        return False
+    now = now_eastern()
+    today = now.strftime('%Y-%m-%d')
+    if d != today:
+        return d < today
+    t = (str(end_time or '') or str(start_time or ''))[:5]
+    return (not t) or t <= now.strftime('%H:%M')
+
+
 def _my_lesson_for_action(conn, d):
     """Checks an instructor's 'fix this lesson' action: their own paid
     program, a lesson in it that's already happened. Turns a booked lesson
@@ -22802,8 +22816,8 @@ def _my_lesson_for_action(conn, d):
         ev = fetchone(conn, 'SELECT * FROM events WHERE id=%s AND program_id=%s', (eid, pid))
     if not ev:
         return None, None, None, (jsonify({'error': 'Lesson not found'}), 404)
-    if not ev.get('event_date') or str(ev['event_date'])[:10] > today_eastern().isoformat():
-        return None, None, None, (jsonify({'error': "This lesson hasn't happened yet."}), 400)
+    if not _lesson_has_ended(ev.get('event_date'), ev.get('start_time'), ev.get('end_time')):
+        return None, None, None, (jsonify({'error': "This lesson hasn't finished yet."}), 400)
     return prog, {'id': prog['vol_id'], 'name': prog['vol_name']}, ev, None
 
 

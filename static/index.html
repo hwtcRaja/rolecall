@@ -3503,13 +3503,19 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
  </div>
  <div class="form-row" id="program-pay-rate-row" style="display:none">
  <div class="form-group"><label>Pay Rate Type</label>
- <select id="program-pay-rate-type">
+ <select id="program-pay-rate-type" onchange="programPayTypeChanged()">
  <option value="hourly">Hourly</option>
  <option value="per_class">Per Class (flat rate)</option>
+ <option value="percent">Percentage of what students paid</option>
  </select>
  </div>
- <div class="form-group"><label>Pay Rate <span style="font-weight:400;text-transform:none;color:var(--text-hint)">($/hr or $/class — used by BloomBooks to figure per-session pay when recording a payment)</span></label>
+ <div class="form-group"><label>Pay Rate <span id="program-pay-rate-hint" style="font-weight:400;text-transform:none;color:var(--text-hint)">($/hr or $/class — used by BloomBooks to figure per-session pay when recording a payment)</span></label>
  <input type="number" id="program-pay-rate-amount" step="0.01" min="0" placeholder="0.00" style="width:100%"/>
+ </div>
+ </div>
+ <div class="form-row" id="program-own-rate-row" style="display:none">
+ <div class="form-group"><label>Rate for the Instructor's Own Students <span style="font-weight:400;text-transform:none;color:var(--text-hint)">(optional — for students they brought in themselves; mark them on the Registrations tab)</span></label>
+ <div style="display:flex;align-items:center;gap:6px"><input type="number" id="program-own-student-rate" step="0.01" min="0" placeholder="Same as above" style="flex:1"/><span id="program-own-rate-unit" style="font-size:13px;color:var(--text-muted);min-width:40px">$/hr</span></div>
  </div>
  </div>
  <div class="form-row">
@@ -26776,12 +26782,15 @@ async function updateProgramInstructorPayCheck(){
   const checkEl = document.getElementById('program-instructor-pay-check')
   const payRowEl = document.getElementById('program-expected-pay-row')
   const rateRowEl = document.getElementById('program-pay-rate-row')
+  const ownRowEl = document.getElementById('program-own-rate-row')
   if(!instructorId || !isPaidInstruction){
     if(checkEl) checkEl.style.display = 'none'
     if(payRowEl) payRowEl.style.display = 'none'
     if(rateRowEl) rateRowEl.style.display = 'none'
+    if(ownRowEl) ownRowEl.style.display = 'none'
     return
   }
+  if(ownRowEl) ownRowEl.style.display = ''
   if(payRowEl) payRowEl.style.display = ''
   if(rateRowEl) rateRowEl.style.display = ''
   const currentProgramId = (document.getElementById('program-edit-id')||{}).value || ''
@@ -26871,6 +26880,8 @@ function openEditProgramModal(pid){
  document.getElementById('program-is-paid-instruction').checked=!!p.is_paid_instruction
  document.getElementById('program-pay-rate-type').value=p.pay_rate_type||'hourly'
  document.getElementById('program-pay-rate-amount').value=p.pay_rate_amount||''
+ document.getElementById('program-own-student-rate').value=(p.own_student_rate!=null?p.own_student_rate:'')
+ programPayTypeChanged()
  const esel=document.getElementById('program-default-elic')
  if(esel) esel.value=p.default_elic_id||''
  if(document.getElementById('program-setup')) document.getElementById('program-setup').value=p.setup_needs||''
@@ -27227,6 +27238,7 @@ async function saveYouthProgram(){
  is_paid_instruction:document.getElementById('program-is-paid-instruction').checked,
  pay_rate_type:document.getElementById('program-pay-rate-type')?.value||'hourly',
  pay_rate_amount:parseFloat(document.getElementById('program-pay-rate-amount')?.value)||0,
+ own_student_rate:(document.getElementById('program-own-student-rate')?.value||'')==='' ? null : parseFloat(document.getElementById('program-own-student-rate').value),
  default_elic_id:ownerElicsChecked('program')[0]||null,
  setup_needs:document.getElementById('program-setup')?.value.trim()||''
  }
@@ -29891,6 +29903,44 @@ async function toggleRegCompedInline(btnEl, rid, value, contextId, contextType){
   }
 }
 
+function programPayTypeChanged(){
+ var t = (document.getElementById('program-pay-rate-type')||{}).value || 'hourly'
+ var hint = document.getElementById('program-pay-rate-hint')
+ if(hint) hint.textContent = t==='percent' ? '(% of what students paid for each class or lesson, after discounts and refunds)' : '($/hr or $/class — used by BloomBooks to figure per-session pay when recording a payment)'
+ var unit = document.getElementById('program-own-rate-unit'); if(unit) unit.textContent = t==='percent' ? '%' : t==='per_class' ? '$/class' : '$/hr'
+ var payRow = document.getElementById('program-pay-rate-row'), ownRow = document.getElementById('program-own-rate-row')
+ if(ownRow && payRow) ownRow.style.display = payRow.style.display
+}
+
+// Students the instructor brought in themselves, paid at the program's own-student rate
+async function renderOwnStudentsCard(pid){
+ var el = document.getElementById('own-students-card'); if(!el) return
+ var d = await api('/api/programs/'+pid+'/own-students')
+ if(!d || d.error || !(d.students||[]).length){ el.innerHTML = ''; return }
+ var unit = function(v){ return d.pay_rate_type==='percent' ? Number(v)+'%' : '$'+Number(v).toFixed(2)+(d.pay_rate_type==='per_class'?'/class':'/hr') }
+ var noRate = d.own_student_rate==null
+ el.innerHTML = '<div class="card" style="padding:16px 20px;margin-bottom:12px">'
+  + '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:6px"><div style="font-size:14px;font-weight:700">Instructor\'s own students</div>'
+  + '<div style="font-size:12px;color:var(--text-muted)">Regular rate '+unit(d.pay_rate_amount||0)+(noRate?'':' · own students '+unit(d.own_student_rate))+'</div></div>'
+  + '<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px">'+(noRate
+      ? '<strong style="color:#b45309">Set "Rate for the Instructor\'s Own Students" in the program settings first.</strong> '
+      : '')+'Tick students the instructor brought in themselves. Their lessons are paid at the own-student rate from then on; anything already paid stays as it was.</div>'
+  + d.students.map(function(st){
+     return '<label style="display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--border);cursor:'+(d.can_edit?'pointer':'default')+'">'
+      + '<input type="checkbox" '+(st.own?'checked':'')+' '+(d.can_edit?'':'disabled')+' onchange="toggleOwnStudent(\''+pid+'\',\''+st.registration_id+'\',this.checked)" style="width:16px;height:16px;flex-shrink:0"/>'
+      + '<span style="flex:1;min-width:0"><span style="font-weight:600;font-size:13px">'+escHtml(st.name)+'</span>'
+      + '<span style="font-size:11.5px;color:var(--text-muted)"> · '+st.bookings+' booking'+(st.bookings===1?'':'s')+(st.guardian_email?' · '+escHtml(st.guardian_email):'')+'</span>'
+      + (st.own && st.flagged_by ? '<span style="display:block;font-size:11px;color:#7c3aed">Marked by '+escHtml(st.flagged_by)+(st.flagged_at?' on '+escHtml(formatDate(st.flagged_at)):'')+'</span>' : '')
+      + '</span></label>'
+   }).join('')
+  + '</div>'
+}
+async function toggleOwnStudent(pid, rid, own){
+ var r = await api('/api/programs/'+pid+'/own-students','POST',{registration_id: rid, own: own})
+ if(r && r.ok){ toast(own ? 'Marked as the instructor\'s own student' : 'Back to the regular rate','success'); renderOwnStudentsCard(pid) }
+ else { toast((r&&r.error)||'Error','error'); renderOwnStudentsCard(pid) }
+}
+
 async function loadProgramRegistrations(pid){
  window._lastRegPid = pid
   const el = document.getElementById('prog-registrations-content')
@@ -29924,6 +29974,8 @@ async function loadProgramRegistrations(pid){
     + [['Confirmed',counts.confirmed||0,'#dcfce7','#166534'],['Pending Payment',counts.pending_payment||0,'#fef3c7','#92400e'],['Waitlisted',counts.waitlisted||0,'#ede9fe','#6d28d9'],['Interest List',counts.interest||0,'#f0f8fa','#145466']]
       .map(function(x){ return '<div style="background:'+x[2]+';border-radius:10px;padding:12px;text-align:center"><div style="font-size:22px;font-weight:800;color:'+x[3]+'">'+x[1]+'</div><div style="font-size:11px;font-weight:600;color:'+x[3]+'">'+x[0]+'</div></div>' }).join('')
     + '</div></div>'
+
+  if(prog.is_paid_instruction) html += '<div id="own-students-card"></div>'
 
   // Session breakdown — load and render if sessions are enabled
   if(prog.sessions_enabled){
@@ -30062,6 +30114,7 @@ async function loadProgramRegistrations(pid){
   }
 
   el.innerHTML = html
+  if(prog.is_paid_instruction) renderOwnStudentsCard(pid)
 
   // Wire up buttons using event listeners (no onclick in HTML strings)
   var settingsBtn = document.getElementById('reg-settings-btn')
@@ -38962,7 +39015,7 @@ function renderMarqueeDashboardSummary(el, data){
       + '<div style="flex:1;min-width:200px"><div style="font-weight:700;font-size:13.5px">'+escHtml(r.name)+' '+statusPill(r)+'</div>'
       + '<div style="font-size:11.5px;color:var(--text-muted);margin-top:2px">'+(r.enrolled||0)+cap+' enrolled'
       + (r.waitlisted ? ' · '+r.waitlisted+' waitlisted' : '')
-      + (r.paid_instruction && r.instruction_basis ? ' · instructor: '+(r.instruction_basis==='per_class' ? r.instruction_classes+' class'+(r.instruction_classes===1?'':'es')+' × $'+Number(r.instruction_rate||0).toFixed(2)
+      + (r.paid_instruction && r.instruction_basis ? ' · instructor: '+(r.instruction_basis==='percent' ? Number(r.instruction_rate||0)+'% of what students paid' : r.instruction_basis==='per_class' ? r.instruction_classes+' class'+(r.instruction_classes===1?'':'es')+' × $'+Number(r.instruction_rate||0).toFixed(2)
           : r.instruction_basis==='hourly' ? r.instruction_hours+' hrs × $'+Number(r.instruction_rate||0).toFixed(2)+'/hr'
           : r.instruction_basis==='estimate' ? 'using the program\'s pay estimate'
           : '<strong style="color:#b45309">no pay rate set</strong>') : '')
@@ -39155,7 +39208,7 @@ function renderMarqueeDashboardBody(el, data, opts){
         + (progExpected>progRevenue ? '<span style="font-size:11px;color:#92400e" title="Expected revenue, if pending Step Up charges and waitlist convert">→ '+fmtMoney(progExpected)+' expected</span>' : '')
         + (p.paid_instruction ? (function(){
             var net = p.net_confirmed_cents||0
-            var basis = p.instruction_basis==='per_class'
+            var basis = p.instruction_basis==='percent' ? Number(p.instruction_rate||0)+'% of what students paid ('+p.instruction_classes+' class'+(p.instruction_classes!==1?'es':'')+'/lessons)' : p.instruction_basis==='per_class'
                 ? p.instruction_classes+' class'+(p.instruction_classes!==1?'es':'')+' × $'+Number(p.instruction_rate||0).toFixed(2)
               : p.instruction_basis==='hourly'
                 ? p.instruction_hours+' hrs ('+p.instruction_classes+' class'+(p.instruction_classes!==1?'es':'')+') × $'+Number(p.instruction_rate||0).toFixed(2)+'/hr'
@@ -39166,7 +39219,8 @@ function renderMarqueeDashboardBody(el, data, opts){
           })() : '')
         + '</div>'
         + (p.paid_instruction ? '<div style="margin-top:4px;font-size:10.5px;color:var(--text-hint)">Instructor pay: '
-            + (p.instruction_basis==='per_class' ? p.instruction_classes+' scheduled class'+(p.instruction_classes!==1?'es':'')+' × $'+Number(p.instruction_rate||0).toFixed(2)+' per class'
+            + (p.instruction_basis==='percent' ? Number(p.instruction_rate||0)+'% of what students paid, across '+p.instruction_classes+' scheduled class'+(p.instruction_classes!==1?'es':'')+'/lessons (own students at their own rate)'
+              : p.instruction_basis==='per_class' ? p.instruction_classes+' scheduled class'+(p.instruction_classes!==1?'es':'')+' × $'+Number(p.instruction_rate||0).toFixed(2)+' per class'
               : p.instruction_basis==='hourly' ? p.instruction_hours+' scheduled hrs across '+p.instruction_classes+' class'+(p.instruction_classes!==1?'es':'')+' × $'+Number(p.instruction_rate||0).toFixed(2)+'/hr'
               : p.instruction_basis==='estimate' ? 'using the program\'s expected-pay estimate ('+fmtMoney(p.instruction_cost_cents||0)+'). Add a pay rate and schedule classes for an exact figure'
               : '<strong style="color:#b45309">no pay rate set.</strong> Add one in the program\'s settings so this net is accurate')

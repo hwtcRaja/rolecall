@@ -22734,18 +22734,26 @@ def instructor_my_pay():
             logged = {r['event_id'] for r in (fetchall(conn, """SELECT h.event_id FROM hours h JOIN events e ON e.id=h.event_id
                 WHERE e.program_id=%s AND h.volunteer_id=%s AND h.pay_type='paid_instruction'
                 GROUP BY h.event_id HAVING SUM(h.hours) > 0""", (p['id'], vol['id'])) or [])}
+            pending = {r['event_id']: float(r['h'] or 0) for r in (fetchall(conn, """SELECT ph.event_id, SUM(ph.hours) AS h FROM pending_hours ph
+                JOIN events e ON e.id=ph.event_id WHERE e.program_id=%s AND ph.volunteer_id=%s AND ph.status='pending'
+                GROUP BY ph.event_id""", (p['id'], vol['id'])) or [])}
             studs = {}
-            tot = {'earned': 0.0, 'paid': 0.0, 'ready': 0.0, 'needs_hours': 0.0, 'upcoming': 0.0}
+            attention = []
+            tot = {'earned': 0.0, 'paid': 0.0, 'ready': 0.0, 'pending': 0.0, 'needs_hours': 0.0, 'upcoming': 0.0}
             for e in evs:
                 pay = instructor_pay_for_event(conn, p, e, own_keys, cache)
                 if not pay['breakdown']:
                     continue
                 done = bool(e.get('event_date')) and str(e['event_date'])[:10] <= today
-                state = 'paid' if e['id'] in paid_ids else ('ready' if e['id'] in logged else 'needs_hours')
+                state = 'paid' if e['id'] in paid_ids else ('ready' if e['id'] in logged else ('pending' if e['id'] in pending else 'needs_hours'))
+                if done and state in ('pending', 'needs_hours'):
+                    attention.append({'event_id': e['id'], 'date': str(e.get('event_date') or '')[:10], 'start_time': e.get('start_time') or '',
+                        'end_time': e.get('end_time') or '', 'students': pay['students'], 'amount': pay['amount'], 'state': state,
+                        'hours': pay['hours'] or 1.0, 'pending_hours': pending.get(e['id'])})
                 for b in pay['breakdown']:
                     st = studs.setdefault(b['key'], {'name': b['name'], 'own': b['own'], 'rate': b['rate'],
                         'lessons_done': 0, 'lessons_upcoming': 0, 'lessons_needs_hours': 0, 'earned': 0.0, 'paid': 0.0,
-                        'ready': 0.0, 'needs_hours': 0.0, 'upcoming': 0.0, 'next_date': None, 'last_date': None})
+                        'ready': 0.0, 'pending': 0.0, 'needs_hours': 0.0, 'upcoming': 0.0, 'next_date': None, 'last_date': None})
                     if done or state != 'needs_hours':
                         st['lessons_done'] += 1; st['earned'] += b['amount']; st['last_date'] = str(e['event_date'])[:10]
                         st[state] += b['amount']
@@ -22757,16 +22765,132 @@ def instructor_my_pay():
             for st in studs.values():
                 n = st['lessons_done'] + st['lessons_upcoming']
                 st['per_lesson'] = round((st['earned'] + st['upcoming']) / n, 2) if n else 0
-                for k in ('earned', 'paid', 'ready', 'needs_hours', 'upcoming'):
+                for k in ('earned', 'paid', 'ready', 'pending', 'needs_hours', 'upcoming'):
                     st[k] = round(st[k], 2); tot[k] += st[k]
-                st['unpaid'] = round(st['ready'] + st['needs_hours'], 2)
+                st['unpaid'] = round(st['ready'] + st['pending'] + st['needs_hours'], 2)
                 students.append(st)
             students.sort(key=lambda x: x['name'].lower())
             out.append({'id': p['id'], 'name': p['name'], 'pay_rate_type': p.get('pay_rate_type') or 'hourly',
                         'pay_rate_amount': p.get('pay_rate_amount'), 'own_student_rate': p.get('own_student_rate'),
                         'students': students, 'totals': {k: round(v, 2) for k, v in tot.items()},
-                        'unpaid': round(tot['ready'] + tot['needs_hours'], 2)})
+                        'attention': sorted(attention, key=lambda x: (x['date'], x['start_time'])),
+                        'unpaid': round(tot['ready'] + tot['pending'] + tot['needs_hours'], 2)})
         return jsonify({'instructor': vol['name'], 'programs': out})
+    finally:
+        conn.close()
+
+
+def _my_lesson_for_action(conn, d):
+    """Checks an instructor's 'fix this lesson' action: their own paid
+    program, a lesson in it that's already happened. Turns a booked lesson
+    with no calendar event yet into a real event. Returns (prog, vol, event, error)."""
+    pid = d.get('program_id') or ''
+    me = fetchone(conn, 'SELECT email FROM users WHERE id=%s', (session.get('user_id'),))
+    em = ((me or {}).get('email') or '').strip().lower()
+    prog = fetchone(conn, '''SELECT yp.*, v.id AS vol_id, v.name AS vol_name FROM youth_programs yp JOIN volunteers v ON v.id=yp.instructor_id
+        WHERE yp.id=%s AND yp.is_paid_instruction=TRUE''', (pid,))
+    if not prog or (session.get('role') != 'admin' and (not em or (fetchone(conn, 'SELECT email FROM volunteers WHERE id=%s', (prog['vol_id'],)) or {}).get('email', '').strip().lower() != em)):
+        return None, None, None, (jsonify({'error': "You can only update lessons in programs you're paid to teach."}), 403)
+    eid = str(d.get('event_id') or '')
+    if eid.startswith('session_'):
+        sid = eid[len('session_'):]
+        if not fetchone(conn, 'SELECT 1 FROM program_sessions WHERE id=%s AND program_id=%s', (sid, pid)):
+            return None, None, None, (jsonify({'error': 'Lesson not found'}), 404)
+        _auto_create_events_for_registration(conn, {'id': 'my-pay', 'session_ids': json.dumps([sid])}, prog)
+        ev = fetchone(conn, 'SELECT * FROM events WHERE linked_session_id=%s', (sid,))
+    else:
+        ev = fetchone(conn, 'SELECT * FROM events WHERE id=%s AND program_id=%s', (eid, pid))
+    if not ev:
+        return None, None, None, (jsonify({'error': 'Lesson not found'}), 404)
+    if not ev.get('event_date') or str(ev['event_date'])[:10] > today_eastern().isoformat():
+        return None, None, None, (jsonify({'error': "This lesson hasn't happened yet."}), 400)
+    return prog, {'id': prog['vol_id'], 'name': prog['vol_name']}, ev, None
+
+
+@app.route('/api/instructor/lessons/log-hours', methods=['POST'])
+def instructor_lesson_log_hours():
+    """An instructor logs their hours for a past lesson they taught. Goes to
+    staff for approval like any other submitted hours."""
+    err = require_auth()
+    if err: return err
+    d = request.json or {}
+    try:
+        hrs = round(float(d.get('hours') or 0), 2)
+    except Exception:
+        hrs = 0
+    if hrs <= 0 or hrs > 12:
+        return jsonify({'error': 'Enter the hours you taught (up to 12).'}), 400
+    conn = get_db()
+    try:
+        prog, vol, ev, bad = _my_lesson_for_action(conn, d)
+        if bad: return bad
+        if fetchone(conn, 'SELECT 1 FROM hours WHERE volunteer_id=%s AND event_id=%s', (vol['id'], ev['id'])):
+            return jsonify({'error': 'Hours are already logged for this lesson.'}), 409
+        if fetchone(conn, "SELECT 1 FROM pending_hours WHERE volunteer_id=%s AND event_id=%s AND status='pending'", (vol['id'], ev['id'])):
+            return jsonify({'error': 'Hours for this lesson are already waiting for approval.'}), 409
+        note = (d.get('note') or '').strip()[:500]
+        execute(conn, """INSERT INTO pending_hours (id,volunteer_id,event,event_id,date,hours,role,notes,status,pay_type,source,logged_by)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'pending','paid_instruction','instructor_my_pay',%s)""",
+            (str(uuid.uuid4()), vol['id'], ev['name'], ev['id'], str(ev['event_date'])[:10], hrs, 'Instructor',
+             'Logged from My Students & Pay' + (': ' + note if note else ''), session.get('name') or session.get('user_name') or vol['name']))
+        conn.commit()
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
+LESSON_MISS_REASONS = {'student_cancelled': 'Student cancelled', 'instructor_cancelled': 'I cancelled',
+                       'rescheduled': 'Rescheduled to another time', 'other': 'Other'}
+
+
+@app.route('/api/instructor/lessons/didnt-happen', methods=['POST'])
+def instructor_lesson_didnt_happen():
+    """An instructor says a past lesson didn't take place: it's cancelled (so
+    it drops off their pay), and staff are told if the student had paid so
+    they can sort out a refund, credit or makeup."""
+    err = require_auth()
+    if err: return err
+    d = request.json or {}
+    reason = d.get('reason') if d.get('reason') in LESSON_MISS_REASONS else 'other'
+    note = (d.get('note') or '').strip()[:500]
+    if reason == 'other' and not note:
+        return jsonify({'error': 'Add a short note saying what happened.'}), 400
+    conn = get_db()
+    try:
+        prog, vol, ev, bad = _my_lesson_for_action(conn, d)
+        if bad: return bad
+        if fetchone(conn, 'SELECT 1 FROM hours WHERE volunteer_id=%s AND event_id=%s', (vol['id'], ev['id'])):
+            return jsonify({'error': 'Hours are already logged for this lesson. Ask HWTC to remove them first.'}), 409
+        who = session.get('name') or session.get('user_name') or vol['name']
+        line = f"Marked as didn't happen by {who} on {today_eastern().isoformat()}: {LESSON_MISS_REASONS[reason]}" + (f' — {note}' if note else '')
+        execute(conn, "UPDATE events SET status='cancelled', notes=TRIM(BOTH E'\\n' FROM COALESCE(notes,'') || E'\\n' || %s) WHERE id=%s", (line, ev['id']))
+        execute(conn, "UPDATE pending_hours SET status='rejected' WHERE volunteer_id=%s AND event_id=%s AND status='pending'", (vol['id'], ev['id']))
+        conn.commit()
+        # who was booked, and did they pay?
+        regs = fetchall(conn, """SELECT * FROM program_registrations WHERE program_id=%s AND session_ids LIKE %s
+            AND status NOT IN ('cancelled','waitlisted','pending_payment')""", (prog['id'], '%"' + (ev.get('linked_session_id') or '~') + '"%')) or []
+        paid = [r for r in regs if _reg_net_cents(r) > 0]
+        if paid:
+            from html import escape as E
+            names = ', '.join(_reg_student_name(r) for r in paid)
+            summary = f"{prog['name']} lesson on {str(ev['event_date'])[:10]} with {names} didn't happen ({LESSON_MISS_REASONS[reason]})"
+            try:
+                post_to_slack_calls([{'type': 'section', 'text': {'type': 'mrkdwn', 'text':
+                    f":calendar: *Lesson didn't happen:* {summary}. Marked by {who}" + (f": “{note}”" if note else '')
+                    + ". The student paid, so they may need a refund, credit or makeup."}}], text='Lesson didn\'t happen: ' + summary)
+            except Exception as e:
+                app.logger.warning(f'lesson miss Slack failed: {e}')
+            try:
+                rc = get_recipient_emails(get_email_settings())
+                if rc:
+                    send_email(rc, "Lesson didn't happen: " + summary,
+                        f"<p>{E(who)} marked a lesson as not having happened.</p><p><b>{E(summary)}</b></p>"
+                        + (f"<p>Their note: {E(note)}</p>" if note else '')
+                        + "<p>The student paid for this lesson, so they may need a refund, credit or a makeup lesson. "
+                          "The lesson is now cancelled in RoleCall and won't count toward the instructor's pay.</p>", source='lesson_miss')
+            except Exception as e:
+                app.logger.warning(f'lesson miss email failed: {e}')
+        return jsonify({'ok': True, 'staff_notified': bool(paid)})
     finally:
         conn.close()
 

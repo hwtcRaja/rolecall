@@ -3461,6 +3461,12 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
 
 <!-- Volunteer Modal -->
 <!-- New/Edit Program Modal -->
+<div class="modal-overlay" id="modal-lesson-fix">
+ <div class="modal" style="max-width:640px">
+ <div class="modal-header"><div class="modal-title">Lessons that need hours</div><button class="modal-close" onclick="closeModal('modal-lesson-fix')">×</button></div>
+ <div class="modal-body" id="lesson-fix-body"></div>
+ </div>
+</div>
 <div class="modal-overlay" id="modal-program">
  <div class="modal">
  <div class="modal-header"><div class="modal-title" id="program-modal-title">New Program</div><button class="modal-close" onclick="closeModal('modal-program')">×</button></div>
@@ -28094,9 +28100,74 @@ async function loadInstructorDashboard(){
 }
 
 // The instructor's own students and what they earn for each (same math as payroll)
+var _myPayData = null
+// Past lessons with no hours logged: log hours (staff approve) or say it didn't happen
+function openLessonFix(pid){
+ window._lessonFixPid = pid
+ renderLessonFix()
+ openModal('modal-lesson-fix')
+}
+function renderLessonFix(){
+ var body = document.getElementById('lesson-fix-body'); if(!body) return
+ var pid = window._lessonFixPid
+ var p = ((_myPayData||{}).programs||[]).find(function(x){ return x.id===pid }) || {attention: []}
+ var items = p.attention || []
+ function t12(t){ if(!t) return ''; var a=t.split(':'), h=+a[0], m=a[1]||'00'; return (h%12||12)+(m!=='00'?':'+m:'')+(h>=12?' PM':' AM') }
+ function day(x){ try{ return new Date(x+'T12:00:00').toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric'}) }catch(e){ return x } }
+ if(!items.length){ body.innerHTML = '<div style="padding:20px;text-align:center;color:var(--text-muted)">All caught up. Every past lesson has hours logged.</div>'; return }
+ body.innerHTML = '<div style="font-size:12.5px;color:var(--text-muted);margin-bottom:12px">For each lesson, log the time you taught (HWTC approves it before it\'s paid) or tell us it didn\'t happen. If you were there and the student didn\'t show up, log your hours and add a note.</div>'
+  + items.map(function(it, i){
+     var head = '<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><div><div style="font-size:13px;font-weight:700">'+day(it.date)+(it.start_time?' · '+t12(it.start_time)+(it.end_time?'–'+t12(it.end_time):''):'')+'</div>'
+       + '<div style="font-size:12px;color:var(--text-muted)">'+escHtml((it.students||[]).join(', ')||'Student')+'</div></div>'
+       + '<div style="font-size:13px;font-weight:700;white-space:nowrap">$'+Number(it.amount||0).toFixed(2)+'</div></div>'
+     if(it.state==='pending'){
+       return '<div style="border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px">'+head
+        + '<div style="font-size:12px;color:#1d4ed8;margin-top:6px">'+Number(it.pending_hours||0)+'h submitted · waiting for HWTC to approve</div></div>'
+     }
+     return '<div id="lf-row-'+i+'" style="border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:10px">'+head
+      + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">'
+      +   '<button class="btn btn-primary btn-sm" onclick="lessonFixMode('+i+',\'hours\')">Log hours</button>'
+      +   '<button class="btn btn-secondary btn-sm" onclick="lessonFixMode('+i+',\'miss\')">Didn\'t happen</button></div>'
+      + '<div id="lf-form-'+i+'"></div></div>'
+   }).join('')
+}
+function lessonFixMode(i, mode){
+ var p = ((_myPayData||{}).programs||[]).find(function(x){ return x.id===window._lessonFixPid }) || {}
+ var it = (p.attention||[])[i]; var el = document.getElementById('lf-form-'+i); if(!it || !el) return
+ if(mode==='hours'){
+   el.innerHTML = '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:10px">'
+    + '<div class="form-group" style="margin:0"><label>Hours</label><input type="number" id="lf-hrs-'+i+'" step="0.25" min="0.25" max="12" value="'+(it.hours||1)+'" style="width:90px"/></div>'
+    + '<div class="form-group" style="margin:0;flex:1;min-width:160px"><label>Note (optional)</label><input type="text" id="lf-note-'+i+'" placeholder="e.g. Student was a no-show, I was there" style="width:100%"/></div>'
+    + '<button class="btn btn-primary btn-sm" onclick="lessonFixSubmit('+i+',\'hours\')">Submit</button></div>'
+ } else {
+   el.innerHTML = '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:10px">'
+    + '<div class="form-group" style="margin:0"><label>What happened</label><select id="lf-reason-'+i+'"><option value="student_cancelled">Student cancelled</option><option value="instructor_cancelled">I cancelled</option><option value="rescheduled">Rescheduled to another time</option><option value="other">Other</option></select></div>'
+    + '<div class="form-group" style="margin:0;flex:1;min-width:160px"><label>Note</label><input type="text" id="lf-note-'+i+'" placeholder="Anything HWTC should know" style="width:100%"/></div>'
+    + '<button class="btn btn-danger btn-sm" onclick="lessonFixSubmit('+i+',\'miss\')">Mark as didn\'t happen</button></div>'
+    + '<div style="font-size:11.5px;color:var(--text-muted);margin-top:6px">The lesson is cancelled and won\'t count toward your pay. If the student paid, HWTC is told so they can arrange a refund, credit or makeup.</div>'
+ }
+}
+async function lessonFixSubmit(i, mode){
+ var pid = window._lessonFixPid
+ var p = ((_myPayData||{}).programs||[]).find(function(x){ return x.id===pid }) || {}
+ var it = (p.attention||[])[i]; if(!it) return
+ var note = (document.getElementById('lf-note-'+i)||{}).value || ''
+ var r
+ if(mode==='hours'){
+   r = await api('/api/instructor/lessons/log-hours','POST',{program_id: pid, event_id: it.event_id, hours: (document.getElementById('lf-hrs-'+i)||{}).value, note: note})
+ } else {
+   r = await api('/api/instructor/lessons/didnt-happen','POST',{program_id: pid, event_id: it.event_id, reason: (document.getElementById('lf-reason-'+i)||{}).value, note: note})
+ }
+ if(!r || r.error){ toast((r&&r.error)||'Error','error'); return }
+ toast(mode==='hours' ? 'Hours sent to HWTC for approval' : ('Marked as didn\'t happen'+(r.staff_notified?'. HWTC has been told.':'')),'success')
+ await renderInstructorMyPay()
+ renderLessonFix()
+}
+
 async function renderInstructorMyPay(){
  var el = document.getElementById('instr-my-pay'); if(!el) return
  var d = await api('/api/instructor/my-pay')
+ _myPayData = d
  var progs = (d && d.programs || []).filter(function(p){ return (p.students||[]).length })
  if(!progs.length){ el.innerHTML = ''; return }
  function money(v){ return '$'+Number(v||0).toFixed(2) }
@@ -28111,18 +28182,31 @@ async function renderInstructorMyPay(){
     + '<div style="font-size:12px;color:var(--text-muted);margin:2px 0 12px">'+rates+'</div>'
     + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">'
     +   stat('Earned so far', money(t.earned)) + stat('Paid', money(t.paid), '#166534') + stat('Ready to be paid', money(t.ready), t.ready>0?'#b45309':'')
-    +   (t.needs_hours>0.004 ? stat('Needs hours logged', money(t.needs_hours), '#b91c1c') : '') + stat('Upcoming', money(t.upcoming), 'var(--text-muted)')
+    +   (t.pending>0.004 ? stat('Waiting for approval', money(t.pending), '#1d4ed8') : '')
+    +   (t.needs_hours>0.004 ? '<div onclick="openLessonFix(\''+p.id+'\')" style="flex:1;min-width:110px;cursor:pointer;border-radius:8px;outline:1.5px solid #fca5a5">'+stat('Needs hours logged ›', money(t.needs_hours), '#b91c1c')+'</div>' : '')
+    +   stat('Upcoming', money(t.upcoming), 'var(--text-muted)')
     + '</div>'
-    + (t.needs_hours>0.004 ? '<div style="font-size:12px;background:#fef2f2;color:#991b1b;border-radius:8px;padding:8px 10px;margin-bottom:12px">Some past lessons don\'t have your hours logged yet, so they can\'t be paid. Check in at the kiosk for each lesson, or let HWTC know which ones you taught.</div>' : '')
+    + (t.needs_hours>0.004 ? '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;background:#fef2f2;color:#991b1b;border-radius:8px;padding:8px 10px;margin-bottom:12px"><span style="flex:1 1 220px">Some past lessons don\'t have your hours logged, so they can\'t be paid yet.</span><button class="btn btn-secondary btn-sm" onclick="openLessonFix(\''+p.id+'\')">Review lessons</button></div>' : '')
     + p.students.map(function(st){
-       var lessons = st.lessons_done+' done'+(st.lessons_needs_hours?' ('+st.lessons_needs_hours+' need'+(st.lessons_needs_hours===1?'s':'')+' hours logged)':'')+(st.lessons_upcoming?' · '+st.lessons_upcoming+' upcoming'+(st.next_date?' (next '+shortDate(st.next_date)+')':''):'')
-       return '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:4px 12px;padding:9px 0;border-top:1px solid var(--border)">'
-        + '<div style="flex:1 1 200px;min-width:0"><div style="font-size:13px;font-weight:700">'+escHtml(st.name)
+       var chip = function(txt, bg, col){ return '<span style="display:inline-block;white-space:nowrap;font-size:11px;font-weight:600;background:'+bg+';color:'+col+';padding:2px 8px;border-radius:20px;margin:2px 0 2px 4px">'+txt+'</span>' }
+       var noPay = st.earned < 0.005 && st.upcoming < 0.005 && p.pay_rate_type==='percent'
+       var when = st.lessons_done+' lesson'+(st.lessons_done===1?'':'s')+' done'+(st.lessons_upcoming?' · '+st.lessons_upcoming+' upcoming'+(st.next_date?', next '+shortDate(st.next_date):''):'')
+       var chips = noPay ? ''
+         : (st.paid>0.004 ? chip(money(st.paid)+' paid','#dcfce7','#166534') : '')
+         + (st.ready>0.004 ? chip(money(st.ready)+' ready to be paid','#fef3c7','#92400e') : '')
+         + (st.pending>0.004 ? chip(money(st.pending)+' waiting for approval','#dbeafe','#1d4ed8') : '')
+         + (st.needs_hours>0.004 ? '<span onclick="openLessonFix(\''+p.id+'\')" style="cursor:pointer">'+chip(money(st.needs_hours)+' needs hours ›','#fee2e2','#b91c1c')+'</span>' : '')
+       return '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:4px 12px;padding:10px 0;border-top:1px solid var(--border)">'
+        + '<div style="flex:1 1 220px;min-width:0"><div style="font-size:13px;font-weight:700">'+escHtml(st.name)
         +   (st.own ? ' <span style="font-size:10px;font-weight:700;background:#ede9fe;color:#6d28d9;padding:1px 7px;border-radius:20px;margin-left:4px;vertical-align:1px;white-space:nowrap;display:inline-block">Your student</span>' : '')+'</div>'
-        +   '<div style="font-size:11.5px;color:var(--text-muted)">'+rateLbl(p.pay_rate_type, st.rate)+' · '+lessons+'</div></div>'
-        + '<div style="text-align:right;margin-left:auto"><div style="font-size:13px;font-weight:700;white-space:nowrap">'+money(st.per_lesson)+'<span style="font-size:11px;font-weight:500;color:var(--text-muted)"> /lesson</span></div>'
-        +   '<div style="font-size:11.5px;color:var(--text-muted)">'+money(st.earned)+' earned'+(st.ready>0.004?' · <span style="color:#b45309">'+money(st.ready)+' ready to be paid</span>':'')+(st.needs_hours>0.004?' · <span style="color:#b91c1c">'+money(st.needs_hours)+' needs hours</span>':'')+'</div></div>'
+        +   '<div style="font-size:11.5px;color:var(--text-muted)">'+rateLbl(p.pay_rate_type, st.rate)+(noPay ? '' : ' · <strong style="color:var(--text)">'+money(st.per_lesson)+'</strong> per lesson')+'</div>'
+        +   '<div style="font-size:11.5px;color:var(--text-muted)">'+when+'</div>'
+        +   (noPay ? '<div style="font-size:11.5px;color:#92400e;margin-top:3px">No payment is recorded for this student, so there\'s nothing to split yet. If they paid another way, let HWTC know.</div>' : '')
         + '</div>'
+        + '<div style="text-align:right;margin-left:auto;max-width:100%">'
+        +   '<div style="font-size:13px;font-weight:700;white-space:nowrap">'+money(st.earned)+'<span style="font-size:11px;font-weight:500;color:var(--text-muted)"> earned</span></div>'
+        +   (chips ? '<div>'+chips+'</div>' : '')
+        + '</div></div>'
      }).join('')
     + '<div style="font-size:11px;color:var(--text-muted);margin-top:8px">'+(p.pay_rate_type==='percent' ? 'Per-lesson amounts are your percentage of what each student actually paid for that lesson (after any refunds). ' : '')+'"Paid" means HWTC has recorded the payment. Questions about a rate or a student? Contact HWTC.</div>'
     + '</div>'

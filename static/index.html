@@ -28110,16 +28110,18 @@ async function renderInstructorMyPay(){
     + '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap"><div style="font-size:14px;font-weight:700">My Students &amp; Pay · '+escHtml(p.name)+'</div></div>'
     + '<div style="font-size:12px;color:var(--text-muted);margin:2px 0 12px">'+rates+'</div>'
     + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">'
-    +   stat('Earned so far', money(t.earned)) + stat('Paid', money(t.paid), '#166534') + stat('Not paid yet', money(p.unpaid), p.unpaid>0?'#b45309':'') + stat('Upcoming', money(t.upcoming), 'var(--text-muted)')
+    +   stat('Earned so far', money(t.earned)) + stat('Paid', money(t.paid), '#166534') + stat('Ready to be paid', money(t.ready), t.ready>0?'#b45309':'')
+    +   (t.needs_hours>0.004 ? stat('Needs hours logged', money(t.needs_hours), '#b91c1c') : '') + stat('Upcoming', money(t.upcoming), 'var(--text-muted)')
     + '</div>'
+    + (t.needs_hours>0.004 ? '<div style="font-size:12px;background:#fef2f2;color:#991b1b;border-radius:8px;padding:8px 10px;margin-bottom:12px">Some past lessons don\'t have your hours logged yet, so they can\'t be paid. Check in at the kiosk for each lesson, or let HWTC know which ones you taught.</div>' : '')
     + p.students.map(function(st){
-       var lessons = st.lessons_done+' done'+(st.lessons_upcoming?' · '+st.lessons_upcoming+' upcoming'+(st.next_date?' (next '+shortDate(st.next_date)+')':''):'')
-       return '<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:9px 0;border-top:1px solid var(--border)">'
-        + '<div style="min-width:0"><div style="font-size:13px;font-weight:700">'+escHtml(st.name)
-        +   (st.own ? ' <span style="font-size:10px;font-weight:700;background:#ede9fe;color:#6d28d9;padding:1px 7px;border-radius:20px;margin-left:4px;vertical-align:1px">Your student</span>' : '')+'</div>'
+       var lessons = st.lessons_done+' done'+(st.lessons_needs_hours?' ('+st.lessons_needs_hours+' need'+(st.lessons_needs_hours===1?'s':'')+' hours logged)':'')+(st.lessons_upcoming?' · '+st.lessons_upcoming+' upcoming'+(st.next_date?' (next '+shortDate(st.next_date)+')':''):'')
+       return '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:4px 12px;padding:9px 0;border-top:1px solid var(--border)">'
+        + '<div style="flex:1 1 200px;min-width:0"><div style="font-size:13px;font-weight:700">'+escHtml(st.name)
+        +   (st.own ? ' <span style="font-size:10px;font-weight:700;background:#ede9fe;color:#6d28d9;padding:1px 7px;border-radius:20px;margin-left:4px;vertical-align:1px;white-space:nowrap;display:inline-block">Your student</span>' : '')+'</div>'
         +   '<div style="font-size:11.5px;color:var(--text-muted)">'+rateLbl(p.pay_rate_type, st.rate)+' · '+lessons+'</div></div>'
-        + '<div style="text-align:right;white-space:nowrap"><div style="font-size:13px;font-weight:700">'+money(st.per_lesson)+'<span style="font-size:11px;font-weight:500;color:var(--text-muted)"> /lesson</span></div>'
-        +   '<div style="font-size:11.5px;color:var(--text-muted)">'+money(st.earned)+' earned'+(st.unpaid>0.004?' · <span style="color:#b45309">'+money(st.unpaid)+' unpaid</span>':'')+'</div></div>'
+        + '<div style="text-align:right;margin-left:auto"><div style="font-size:13px;font-weight:700;white-space:nowrap">'+money(st.per_lesson)+'<span style="font-size:11px;font-weight:500;color:var(--text-muted)"> /lesson</span></div>'
+        +   '<div style="font-size:11.5px;color:var(--text-muted)">'+money(st.earned)+' earned'+(st.ready>0.004?' · <span style="color:#b45309">'+money(st.ready)+' ready to be paid</span>':'')+(st.needs_hours>0.004?' · <span style="color:#b91c1c">'+money(st.needs_hours)+' needs hours</span>':'')+'</div></div>'
         + '</div>'
      }).join('')
     + '<div style="font-size:11px;color:var(--text-muted);margin-top:8px">'+(p.pay_rate_type==='percent' ? 'Per-lesson amounts are your percentage of what each student actually paid for that lesson (after any refunds). ' : '')+'"Paid" means HWTC has recorded the payment. Questions about a rate or a student? Contact HWTC.</div>'

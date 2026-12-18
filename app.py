@@ -13598,6 +13598,26 @@ def upload_audition_submit_file():
     return jsonify({'ok': True, 'url': url, 'filename': filename})
 
 
+def _aud_choice_missing(settings, slot_id, media, d, edit=False, virtual_passed=False):
+    """A submission needs a booked in-person time or at least one video/link,
+    when the audition offers either. Returns an error message or ''."""
+    settings = settings or {}
+    has_slots = bool(settings.get('allow_slots'))
+    has_video = settings.get('allow_video_link') is not False
+    if not has_slots and not has_video:
+        return ''
+    if slot_id or media or (d.get('video_url') or '').strip() or (d.get('video_clip_url') or '').strip():
+        return ''
+    if edit and virtual_passed:
+        return ''
+    if has_slots and has_video:
+        return 'Please pick an in-person audition time.' if virtual_passed else \
+            'Please pick an in-person audition time or add at least one audition video or link.'
+    if has_slots:
+        return 'Please pick an audition time.'
+    return 'Please add at least one audition video or link.'
+
+
 @app.route('/api/auditions/submit', methods=['POST'])
 def submit_audition():
     d = request.json or {}
@@ -13642,6 +13662,10 @@ def submit_audition():
         if _passed:
             conn.close()
             return jsonify({'error': f'Virtual auditions closed on {_lab}.' + (' You can still book an in-person time.' if settings.get('allow_slots') else '')}), 400
+    _miss = _aud_choice_missing(settings, slot_id, media, d)
+    if _miss:
+        conn.close()
+        return jsonify({'error': _miss}), 400
     # the first file/link also fills the older single video fields, so
     # anything that still reads those keeps working
     if media and not (d.get('video_clip_url') or '').strip():
@@ -14097,6 +14121,10 @@ def update_my_audition_submission():
         if _passed and not same:
             conn.close()
             return jsonify({'error': f"Virtual auditions closed on {_lab}, so your videos can't be changed now. Everything else can still be updated."}), 400
+        _miss = _aud_choice_missing(st, None, media, d, edit=True, virtual_passed=_passed)
+        if _miss:
+            conn.close()
+            return jsonify({'error': _miss}), 400
     if media and not (d.get('video_clip_url') or '').strip():
         f1 = next((m for m in media if m['type'] == 'file'), None)
         if f1: d['video_clip_url'] = f1['url']

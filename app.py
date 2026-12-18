@@ -51864,6 +51864,7 @@ def image_storage_check():
     try:
         row = fetchone(conn, 'SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS bytes FROM stored_images')
         out['stored_copies'] = int(row['n']); out['stored_mb'] = round(int(row['bytes']) / 1048576, 1)
+        img_dir = os.path.join(app.static_folder, 'images')
         # Are the server-only files actually on this server's disk right now?
         refs = []
         for sql in ("SELECT headshot_file_url AS u, submitted_at AS t FROM audition_submissions WHERE headshot_file_url LIKE '/static/images/%%'",
@@ -51873,12 +51874,41 @@ def image_storage_check():
             except Exception: conn.rollback()
     finally:
         conn.close()
-    img_dir = os.path.join(app.static_folder, 'images')
     on_disk = [r for r in refs if os.path.isfile(os.path.join(img_dir, os.path.basename(r['u'] or '')))]
     missing = [r for r in refs if r not in on_disk]
     dates = sorted(str(r['t'])[:10] for r in refs if r.get('t'))
     try: files_now = len(os.listdir(img_dir))
     except Exception: files_now = None
+    # Every /static/images/ link in any table that isn't a GitHub link,
+    # checked against the disk: the definitive list of what was lost.
+    lost = []
+    conn = get_db()
+    try:
+        cols = fetchall(conn, """SELECT c.table_name, c.column_name,
+                EXISTS (SELECT 1 FROM information_schema.columns k WHERE k.table_schema='public' AND k.table_name=c.table_name AND k.column_name='id') AS has_id,
+                EXISTS (SELECT 1 FROM information_schema.columns k WHERE k.table_schema='public' AND k.table_name=c.table_name AND k.column_name='key') AS has_key
+            FROM information_schema.columns c WHERE c.table_schema='public' AND c.data_type IN ('text','character varying')""") or []
+        pat = re.compile(r'(raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+)?(/static/images/[^"\'\s)<>,]+)')
+        for c in cols:
+            key = 'id::text' if c['has_id'] else ('key::text' if c['has_key'] else "''")
+            try:
+                rows = fetchall(conn, f'SELECT {key} AS k, "{c["column_name"]}"::text AS v FROM "{c["table_name"]}" WHERE "{c["column_name"]}"::text LIKE %s',
+                                ('%/static/images/%',)) or []
+            except Exception:
+                conn.rollback(); continue
+            for r in rows:
+                for gh, path in pat.findall(r['v'] or ''):
+                    if gh: continue
+                    nm = os.path.basename(path)
+                    if not os.path.isfile(os.path.join(img_dir, nm)):
+                        lost.append({'table': c['table_name'], 'column': c['column_name'], 'row': r['k'], 'file': path})
+    finally:
+        conn.close()
+    by = {}
+    for x in lost:
+        k = x['table'] + '.' + x['column']; by[k] = by.get(k, 0) + 1
+    out['all_tables'] = {'missing_files': len({x['file'] for x in lost}), 'missing_by_column': by,
+                         'missing': lost[:300] if request.args.get('full') == '1' else lost[:20]}
     out['disk'] = {
         'images_folder': img_dir,
         'is_a_volume': os.path.ismount(img_dir) or os.path.ismount(app.static_folder) or os.path.ismount(os.path.dirname(app.static_folder)),

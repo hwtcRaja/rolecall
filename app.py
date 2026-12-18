@@ -1234,6 +1234,9 @@ def init_db():
         # Volunteer shift reminder ("know before you go" for FOH volunteers)
         "ALTER TABLE productions ADD COLUMN IF NOT EXISTS foh_reminder_config TEXT",
         "ALTER TABLE event_rsvps ADD COLUMN IF NOT EXISTS foh_reminder_sent_at TIMESTAMP",
+        # one performance's own wording for parts of the reminder (the rest
+        # comes from the production's settings)
+        "ALTER TABLE events ADD COLUMN IF NOT EXISTS foh_reminder_override TEXT",
         # Database copies of uploaded images, so they survive deploys even
         # when the GitHub upload fails; see store_image_copy.
         """CREATE TABLE IF NOT EXISTS stored_images (
@@ -60449,6 +60452,23 @@ def foh_reminder_config(prod):
     return d
 
 
+FOH_OVERRIDE_KEYS = ('arrive_minutes', 'checkin', 'wear', 'parking', 'contact', 'extra')
+
+
+def foh_event_override(ev):
+    try: ov = json.loads((ev or {}).get('foh_reminder_override') or '{}')
+    except Exception: ov = {}
+    return {k: v for k, v in (ov or {}).items() if k in FOH_OVERRIDE_KEYS}
+
+
+def foh_event_config(prod, ev):
+    """The production's reminder settings with this performance's own
+    changes laid over the top."""
+    cfg = foh_reminder_config(prod)
+    cfg.update(foh_event_override(ev))
+    return cfg
+
+
 def _foh_event_start(ev):
     import datetime as _dt
     try:
@@ -60528,7 +60548,7 @@ def _foh_signups(conn, eid, only_unsent=True):
 
 
 def send_foh_reminders_for_event(conn, ev, prod, only_unsent=True):
-    cfg = foh_reminder_config(prod)
+    cfg = foh_event_config(prod, ev)
     roles = {r['id']: r for r in (fetchall(conn, 'SELECT * FROM event_roles WHERE event_id=%s', (ev['id'],)) or [])}
     sent, failed = [], []
     for r in _foh_signups(conn, ev['id'], only_unsent):
@@ -60627,14 +60647,81 @@ def production_foh(pid):
             for r in roles:
                 mine = [p for p in ppl if p.get('role_id') == r['id']]
                 out_roles.append({'id': r['id'], 'name': r['name'], 'slots': r.get('slots') or 0,
+                    'description': r.get('description') or '', 'block_time': r.get('block_time') or '',
+                    'block_time_end': r.get('block_time_end') or '', 'training': bool(r.get('requires_foh_training')),
                     'people': [{'name': p.get('vname') or p.get('volunteer_name') or '', 'email': bool((p.get('to_email') or '').strip()),
                                 'sent': bool(p.get('foh_reminder_sent_at'))} for p in mine]})
             perfs.append({'id': ev['id'], 'name': ev.get('name') or '', 'date': str(ev.get('event_date') or '')[:10],
+                'override': foh_event_override(ev),
                 'start': start.strftime('%-I:%M %p') if start else '', 'past': bool(start and start < now_eastern()),
                 'rsvp_enabled': bool(ev.get('rsvp_enabled')), 'roles': out_roles,
                 'sent': sum(1 for p in ppl if p.get('foh_reminder_sent_at')), 'signed_up': len(ppl),
                 'sends_at': (start - _dt.timedelta(hours=int(cfg['hours_before']))).strftime('%a %b %-d, %-I:%M %p') if start else None})
         return jsonify({'production': prod['name'], 'config': cfg, 'performances': perfs})
+    finally:
+        conn.close()
+
+
+def _foh_upcoming_events(conn, pid):
+    now = now_eastern()
+    out = []
+    for ev in _foh_performance_events(conn, pid):
+        st = _foh_event_start(ev)
+        if st is None or st >= now:
+            out.append(ev)
+    return out
+
+
+@app.route('/api/productions/<pid>/foh/roles', methods=['POST', 'PUT', 'DELETE'])
+def production_foh_roles(pid):
+    """Role slots for the whole run, applied to every upcoming performance.
+    POST adds a role to each performance that doesn't have it yet; PUT
+    changes it (matched by name) everywhere; DELETE removes it from each
+    performance where nobody has signed up for it."""
+    err = require_auth()
+    if err: return err
+    d = request.get_json(silent=True) or {}
+    name = (d.get('name') or request.args.get('name') or '').strip()[:80]
+    if not name: return jsonify({'error': 'Role name is required'}), 400
+    conn = get_db()
+    try:
+        if not fetchone(conn, 'SELECT id FROM productions WHERE id=%s', (pid,)):
+            return jsonify({'error': 'Production not found'}), 404
+        evs = _foh_upcoming_events(conn, pid)
+        if not evs: return jsonify({'error': 'No upcoming performances on the calendar'}), 400
+        def fields():
+            try: slots = max(1, min(200, int(d.get('slots') or 1)))
+            except Exception: slots = 1
+            return (slots, (d.get('description') or '').strip()[:1000], (d.get('block_time') or '').strip()[:5],
+                    (d.get('block_time_end') or '').strip()[:5], bool(d.get('requires_foh_training', True)))
+        changed, skipped = 0, []
+        for ev in evs:
+            mine = fetchone(conn, 'SELECT * FROM event_roles WHERE event_id=%s AND LOWER(TRIM(name))=LOWER(%s)', (ev['id'], name))
+            if request.method == 'POST':
+                if mine: continue
+                n = (fetchone(conn, 'SELECT COALESCE(MAX(sort_order),-1)+1 AS n FROM event_roles WHERE event_id=%s', (ev['id'],)) or {}).get('n') or 0
+                execute(conn, '''INSERT INTO event_roles (id,event_id,name,slots,description,sort_order,block_time,block_time_end,requires_foh_training)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)''', (str(uuid.uuid4()), ev['id'], name) + fields()[:2] + (n,) + fields()[2:])
+                execute(conn, 'UPDATE events SET rsvp_enabled=TRUE WHERE id=%s', (ev['id'],))
+                changed += 1
+            elif request.method == 'PUT':
+                if not mine: continue
+                new_name = (d.get('new_name') or name).strip()[:80] or name
+                slots, desc, bt, bte, tr = fields()
+                execute(conn, '''UPDATE event_roles SET name=%s, slots=%s, description=%s, block_time=%s, block_time_end=%s, requires_foh_training=%s WHERE id=%s''',
+                        (new_name, slots, desc, bt, bte, tr, mine['id']))
+                if new_name != mine['name']:
+                    execute(conn, 'UPDATE event_rsvps SET role_name=%s WHERE role_id=%s', (new_name, mine['id']))
+                changed += 1
+            else:
+                if not mine: continue
+                taken = (fetchone(conn, """SELECT COUNT(*) AS c FROM event_rsvps WHERE role_id=%s AND status IN ('confirmed','interested')""", (mine['id'],)) or {}).get('c') or 0
+                if int(taken):
+                    skipped.append(str(ev.get('event_date'))[:10]); continue
+                execute(conn, 'DELETE FROM event_roles WHERE id=%s', (mine['id'],))
+                changed += 1
+        conn.commit()
+        return jsonify({'ok': True, 'changed': changed, 'skipped': skipped})
     finally:
         conn.close()
 
@@ -60710,6 +60797,36 @@ def event_foh_reminder(eid):
         conn.close()
 
 
+@app.route('/api/events/<eid>/foh-reminder/override', methods=['PUT', 'DELETE'])
+def event_foh_reminder_override(eid):
+    """This performance's own wording for parts of the reminder. Only the
+    fields that differ from the production's settings are kept; DELETE goes
+    back to the production's settings."""
+    err = require_auth()
+    if err: return err
+    conn = get_db()
+    try:
+        ev, prod = _foh_event_and_prod(conn, eid)
+        if not ev or not prod: return jsonify({'error': 'This event isn\'t linked to a production'}), 404
+        ov = {}
+        if request.method == 'PUT':
+            d = request.get_json(silent=True) or {}
+            base = foh_reminder_config(prod)
+            for k in FOH_OVERRIDE_KEYS:
+                if k not in d: continue
+                if k == 'arrive_minutes':
+                    try: v = max(0, min(480, int(d[k])))
+                    except Exception: continue
+                else:
+                    v = (d.get(k) or '').strip()[:2000]
+                if v != base.get(k): ov[k] = v
+        execute(conn, 'UPDATE events SET foh_reminder_override=%s WHERE id=%s', (json.dumps(ov) if ov else None, eid))
+        conn.commit()
+        return jsonify({'ok': True, 'override': ov})
+    finally:
+        conn.close()
+
+
 @app.route('/api/events/<eid>/foh-reminder/preview', methods=['GET'])
 def event_foh_reminder_preview(eid):
     err = require_auth()
@@ -60722,7 +60839,7 @@ def event_foh_reminder_preview(eid):
         role = fetchone(conn, 'SELECT * FROM event_roles WHERE id=%s', (r['role_id'],)) if r else \
                fetchone(conn, 'SELECT * FROM event_roles WHERE event_id=%s ORDER BY sort_order LIMIT 1', (eid,))
         if r: r = dict(r); r['volunteer_name'] = r.get('vname') or r.get('volunteer_name'); r.setdefault('token', None)
-        subj, html = foh_reminder_email(ev, prod, foh_reminder_config(prod), r or {'volunteer_name': 'Alex', 'token': 'preview'}, role)
+        subj, html = foh_reminder_email(ev, prod, foh_event_config(prod, ev), r or {'volunteer_name': 'Alex', 'token': 'preview'}, role)
         from flask import make_response
         resp = make_response(html); resp.headers['Cache-Control'] = 'no-store'
         return resp

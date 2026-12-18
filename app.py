@@ -51809,6 +51809,34 @@ def _serve_missing_static_image():
     return resp
 
 
+# Uploaded images are stored as raw.githubusercontent.com links, which don't
+# load in a browser if the repo is private (or GitHub is having a moment).
+# The same files are deployed into static/images, so on the way out every
+# JSON or HTML response points those links at RoleCall's own copy instead;
+# _serve_missing_static_image covers anything not deployed yet.
+_GH_IMG_PREFIX_RE = None
+
+@app.after_request
+def _local_image_links(response):
+    global _GH_IMG_PREFIX_RE
+    try:
+        ct = response.content_type or ''
+        if response.direct_passthrough or not (ct.startswith('application/json') or ct.startswith('text/html')):
+            return response
+        body = response.get_data(as_text=True)
+        if 'raw.githubusercontent.com' not in body:
+            return response
+        if _GH_IMG_PREFIX_RE is None:
+            repo = re.escape(os.environ.get('GITHUB_REPO', 'hwtcRaja/rolecall'))
+            _GH_IMG_PREFIX_RE = re.compile(r'https://raw\.githubusercontent\.com/' + repo + r'/[^/"\'\s]+/static/images/')
+        new = _GH_IMG_PREFIX_RE.sub('/static/images/', body)
+        if new != body:
+            response.set_data(new)
+    except Exception as e:
+        app.logger.warning(f'image link rewrite skipped: {e}')
+    return response
+
+
 @app.route('/api/admin/image-storage-check', methods=['GET'])
 def image_storage_check():
     """Why uploads might be landing on the server's disk instead of GitHub:

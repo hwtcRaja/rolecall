@@ -19899,6 +19899,7 @@ function buildProductionDetailHTML(p, isAdmin, members, byDept, memberStatusColo
  s += "<button id='prodtab-btn-info' style='padding:10px 18px;font-size:13px;font-weight:700;border:none;background:none;cursor:pointer;font-family:inherit;border-bottom:3px solid transparent;margin-bottom:-2px;color:var(--text-muted)' onclick='switchProductionTab(&quot;info&quot;)'>Info</button>"
  s += "<button id='prodtab-btn-messages' style='padding:10px 18px;font-size:13px;font-weight:700;border:none;background:none;cursor:pointer;font-family:inherit;border-bottom:3px solid transparent;margin-bottom:-2px;color:var(--text-muted)' onclick='switchProductionTab(&quot;messages&quot;)'>Messages</button>"
     s += "<button id='prodtab-btn-tickets' style='padding:10px 18px;font-size:13px;font-weight:700;border:none;background:none;cursor:pointer;font-family:inherit;border-bottom:3px solid transparent;margin-bottom:-2px;color:var(--text-muted)' onclick='switchProductionTab(&quot;tickets&quot;)'>Tickets</button>"
+    s += "<button id='prodtab-btn-foh' style='padding:10px 18px;font-size:13px;font-weight:700;border:none;background:none;cursor:pointer;font-family:inherit;border-bottom:3px solid transparent;margin-bottom:-2px;color:var(--text-muted)' onclick='switchProductionTab(&quot;foh&quot;)'>Front of House</button>"
  if(p.stage!=='rising_stars' && p.stage!=='teen_show'){
    s += "<button id='prodtab-btn-auditions' style='padding:10px 18px;font-size:13px;font-weight:700;border:none;background:none;cursor:pointer;font-family:inherit;border-bottom:3px solid transparent;margin-bottom:-2px;color:var(--text-muted)' onclick='switchProductionTab(&quot;auditions&quot;)'>Auditions</button>"
  }
@@ -20062,6 +20063,7 @@ function buildProductionDetailHTML(p, isAdmin, members, byDept, memberStatusColo
    + '<div id="prod-messages-current"><div style="font-size:13px;color:var(--text-muted);font-style:italic">Loading\u2026</div></div>'
    + '</div></div>'
  // Portal content tab
+ s += '<div id="prodtab-foh" style="display:none"><div id="prod-foh-'+p.id+'"><div style="padding:20px;color:var(--text-muted)">Loading\u2026</div></div></div>'
  s += '<div id="prodtab-tickets" style="display:none"><div id="prod-tickets-inner-'+p.id+'"><div style="padding:20px;color:var(--text-muted)">Loading\u2026</div></div></div>'
     s += '<div id="prodtab-portal" style="display:none"><div id="prodtab-portal-inner-'+p.id+'"></div></div>'
  s += '<div id="prodtab-auditions" style="display:none"><div id="prodtab-auditions-inner-'+p.id+'"></div></div>'
@@ -24824,6 +24826,116 @@ function setRsvpViewMode(eid, mode){
 }
 
 
+
+// ── Front of House for the whole run (production tab) ───────────────────
+// Every performance's role slots and sign-ups in one place, the volunteer
+// reminder set up once, and role slots copied to the other performances.
+async function loadProdFoh(pid, editing){
+ const box = document.getElementById('prod-foh-'+pid); if(!box) return
+ const d = await api(`/api/productions/${pid}/foh`)
+ if(!d || d.error){ box.innerHTML = '<div style="padding:20px;color:#991b1b">'+escHtml((d&&d.error)||'Could not load')+'</div>'; return }
+ window._prodFoh = window._prodFoh || {}; window._prodFoh[pid] = d
+ const c = d.config, perfs = d.performances || []
+ const upcoming = perfs.filter(p=>!p.past), past = perfs.filter(p=>p.past)
+ const firstWithRoles = perfs.find(p=>p.roles.length)
+ const ta = (k, label, ph) => `<div class="form-group" style="margin:0 0 10px"><label style="font-size:11px">${label}</label><textarea id="pfoh-${k}-${pid}" rows="2" placeholder="${ph||''}" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px">${escHtml(c[k]||'')}</textarea></div>`
+ const preview = firstWithRoles ? `<a class="btn btn-secondary btn-sm" href="/api/events/${firstWithRoles.id}/foh-reminder/preview" target="_blank">Preview email</a>` : ''
+ const reminder = editing
+  ? `<div class="card" style="padding:16px 18px;margin-bottom:16px">
+     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><div style="font-size:14px;font-weight:800">Volunteer reminder email</div>${preview}</div>
+     <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-bottom:12px;cursor:pointer"><input type="checkbox" id="pfoh-enabled-${pid}" ${c.enabled?'checked':''} style="accent-color:var(--teal-400)"/>Send volunteers a reminder before each performance</label>
+     <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:6px">
+      <div class="form-group" style="margin:0;width:150px"><label style="font-size:11px">Hours before the show</label><input type="number" id="pfoh-hours_before-${pid}" min="1" max="240" value="${c.hours_before}"/></div>
+      <div class="form-group" style="margin:0;width:190px"><label style="font-size:11px">Arrive this many minutes early</label><input type="number" id="pfoh-arrive_minutes-${pid}" min="0" max="480" value="${c.arrive_minutes}"/></div>
+     </div>
+     <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:10px">A role with its own start time uses that as their arrival time instead.</div>
+     ${ta('checkin','When you get there','e.g. Check in with the House Manager at the box office.')}
+     ${ta('wear','What to wear','e.g. All black, or your HWTC volunteer shirt.')}
+     ${ta('parking','Parking','e.g. Park in the back lot so patrons get the front spaces.')}
+     ${ta('contact','Questions on the day','e.g. Text Melissa at 407-555-0100.')}
+     ${ta('extra','Good to know','Anything else: snacks, bag storage, comp tickets…')}
+     <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;margin-bottom:12px;cursor:pointer"><input type="checkbox" id="pfoh-role_notes-${pid}" ${c.role_notes?'checked':''} style="accent-color:var(--teal-400)"/>Include each role's notes from its role slot</label>
+     <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:10px">The email also includes their role, the show time, where it is (with a map link), and a link to let you know if they can't make it.</div>
+     <div style="display:flex;gap:6px"><button class="btn btn-primary btn-sm" onclick="saveProdFoh('${pid}')">Save</button><button class="btn btn-secondary btn-sm" onclick="loadProdFoh('${pid}')">Cancel</button></div>
+    </div>`
+  : `<div class="card" style="padding:14px 18px;margin-bottom:16px;display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+     <div style="flex:1;min-width:260px"><div style="font-size:14px;font-weight:800;margin-bottom:2px">Volunteer reminder email</div>
+      ${c.enabled ? `<div style="font-size:13px"><span style="font-weight:700;color:#166534">On.</span> Sends ${c.hours_before} hour${c.hours_before==1?'':'s'} before each performance to everyone signed up for a role. Asks them to arrive ${c.arrive_minutes} minutes early.</div>`
+                  : `<div style="font-size:13px"><span style="font-weight:700;color:#92400e">Off.</span> Set it up once and every performance sends it automatically.</div>`}</div>
+     <div style="display:flex;gap:6px">${preview}<button class="btn btn-${c.enabled?'secondary':'primary'} btn-sm" onclick="loadProdFoh('${pid}',true)">${c.enabled?'Edit':'Set up'}</button></div>
+    </div>`
+ const perfCard = p => {
+   const filled = p.roles.reduce((a,r)=>a+r.people.length,0), slots = p.roles.reduce((a,r)=>a+(r.slots||0),0)
+   const others = perfs.filter(x=>x.id!==p.id && !x.past)
+   return `<div class="card" style="padding:14px 18px;margin-bottom:10px;${p.past?'opacity:.7':''}">
+    <div style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;margin-bottom:${p.roles.length?'10px':'0'}">
+     <div style="flex:1;min-width:220px">
+      <div style="font-size:14px;font-weight:800;color:var(--teal-dark)">${p.date?formatDate(p.date):'No date'}${p.start?' · '+escHtml(p.start):''}</div>
+      <div style="font-size:12.5px;color:var(--text-muted)">${escHtml(p.name)}</div>
+     </div>
+     <div style="text-align:right;font-size:12px;color:var(--text-muted)">
+      ${p.roles.length?`<div><strong style="color:${filled>=slots?'#166534':'#b45309'}">${filled} of ${slots}</strong> spots filled</div>`:''}
+      ${c.enabled && p.signed_up ? `<div>Reminder: ${p.sent ? p.sent+' of '+p.signed_up+' sent' : (p.past?'not sent':'sends '+escHtml(p.sends_at||''))}</div>` : ''}
+     </div>
+    </div>
+    ${p.roles.length ? `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px">${p.roles.map(r=>{
+       const open = Math.max(0,(r.slots||0)-r.people.length)
+       return `<div style="background:var(--bg);border-radius:8px;padding:8px 10px">
+        <div style="display:flex;justify-content:space-between;font-size:12.5px;font-weight:800"><span>${escHtml(r.name)}</span><span style="color:${open?'#b45309':'#166534'}">${r.people.length}/${r.slots}</span></div>
+        <div style="font-size:12px;margin-top:3px;line-height:1.5">${r.people.map(x=>escHtml(x.name)+(x.email?'':' <span style="color:#b45309">(no email)</span>')).join('<br>')||''}${open?`<div style="color:var(--text-muted)">${open} open</div>`:''}</div></div>` }).join('')}</div>`
+      : `<div style="font-size:12.5px;color:var(--text-muted)">No role slots yet.${firstWithRoles?` <a href="#" onclick="event.preventDefault();copyProdFohRoles('${pid}','${firstWithRoles.id}','${p.id}')" style="color:var(--teal-dark);font-weight:700">Copy from ${escHtml(formatDate(firstWithRoles.date))}</a>`:''}</div>`}
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">
+     <button class="btn btn-secondary btn-sm" onclick="openEventDetail('${p.id}')">Open performance</button>
+     ${p.roles.length && others.length ? `<button class="btn btn-secondary btn-sm" onclick="openCopyRolesDialog('${pid}','${p.id}')">Copy these role slots to other performances</button>` : ''}
+     ${c.enabled && !p.past && p.signed_up > p.sent ? `<button class="btn btn-secondary btn-sm" onclick="sendProdFohNow('${pid}','${p.id}')">Send reminder now</button>` : ''}
+    </div></div>`
+ }
+ box.innerHTML = reminder
+  + (perfs.length ? '' : `<div class="card" style="padding:24px;text-align:center;color:var(--text-muted);font-size:13px">No performances on the calendar yet. Add the show dates to the calendar as Performance events and they'll show up here.</div>`)
+  + upcoming.map(perfCard).join('')
+  + (past.length ? `<details style="margin-top:6px"><summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--text-muted);margin-bottom:8px">Past performances (${past.length})</summary>${past.map(perfCard).join('')}</details>` : '')
+}
+async function saveProdFoh(pid){
+ const v = k => document.getElementById(`pfoh-${k}-${pid}`)
+ const body = {enabled: v('enabled').checked, hours_before: v('hours_before').value, arrive_minutes: v('arrive_minutes').value, role_notes: v('role_notes').checked}
+ ;['checkin','wear','parking','contact','extra'].forEach(k=>{ body[k] = v(k).value })
+ const r = await api(`/api/productions/${pid}/foh-reminder`, 'PUT', body)
+ if(!r || r.error){ toast((r&&r.error)||'Could not save','error'); return }
+ toast('Volunteer reminder saved for every performance','success')
+ loadProdFoh(pid)
+}
+function openCopyRolesDialog(pid, fromId){
+ const d = (window._prodFoh||{})[pid]; if(!d) return
+ const src = d.performances.find(p=>p.id===fromId)
+ const targets = d.performances.filter(p=>p.id!==fromId && !p.past)
+ const o = document.createElement('div'); o.id = 'copy-roles-dlg'
+ o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9999;display:flex;align-items:center;justify-content:center;padding:20px'
+ o.innerHTML = `<div style="background:var(--surface);border-radius:14px;width:100%;max-width:460px;padding:20px 22px">
+   <div style="font-size:16px;font-weight:800;margin-bottom:4px">Copy role slots</div>
+   <div style="font-size:12.5px;color:var(--text-muted);margin-bottom:12px">Copies ${src.roles.map(r=>escHtml(r.name)+' ('+r.slots+')').join(', ')} from ${escHtml(formatDate(src.date))}. Roles a performance already has are left as they are, along with anyone signed up for them.</div>
+   <div style="display:flex;flex-direction:column;gap:4px;max-height:50vh;overflow-y:auto;margin-bottom:14px">${targets.map(p=>`<label style="display:flex;align-items:center;gap:9px;padding:8px 10px;background:var(--bg);border-radius:8px;font-size:13.5px;cursor:pointer"><input type="checkbox" value="${p.id}" checked/>${escHtml(formatDate(p.date))}${p.start?' · '+escHtml(p.start):''}<span style="margin-left:auto;font-size:11.5px;color:var(--text-muted)">${p.roles.length?p.roles.length+' role'+(p.roles.length===1?'':'s')+' now':'no roles yet'}</span></label>`).join('')}</div>
+   <div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn btn-secondary" onclick="document.getElementById('copy-roles-dlg').remove()">Cancel</button><button class="btn btn-primary" id="copy-roles-go">Copy</button></div></div>`
+ document.body.appendChild(o)
+ document.getElementById('copy-roles-go').onclick = async () => {
+   const ids = [...o.querySelectorAll('input:checked')].map(x=>x.value)
+   o.remove(); if(!ids.length) return
+   copyProdFohRoles(pid, fromId, ids)
+ }
+}
+async function copyProdFohRoles(pid, fromId, to){
+ const r = await api(`/api/productions/${pid}/foh/copy-roles`, 'POST', {from_event: fromId, to_events: Array.isArray(to)?to:[to]})
+ if(!r || r.error){ toast((r&&r.error)||'Could not copy','error'); return }
+ toast(r.added ? `Added ${r.added} role slot${r.added===1?'':'s'}` : 'Those performances already had these roles','success')
+ loadProdFoh(pid)
+}
+async function sendProdFohNow(pid, eid){
+ if(!confirm('Send the reminder now to everyone signed up for this performance who hasn\'t gotten it?')) return
+ const r = await api(`/api/events/${eid}/foh-reminder/send`, 'POST', {resend:false})
+ if(!r || r.error){ toast((r&&r.error)||'Could not send','error'); return }
+ toast(`Sent ${r.sent.length}`+(r.failed.length?`, ${r.failed.length} failed`:''), r.failed.length?'error':'success')
+ loadProdFoh(pid)
+}
+
 // ── Volunteer shift reminder ("know before you go" for FOH volunteers) ──
 async function loadFohReminder(eid, editing){
  const box = document.getElementById('foh-reminder-'+eid); if(!box) return
@@ -24849,7 +24961,7 @@ async function loadFohReminder(eid, editing){
    : `<div style="font-size:12.5px;color:var(--text-muted);margin-top:8px">No one is signed up for a role yet.</div>`
  if(!editing){
    box.innerHTML = `${head}<div style="background:var(--bg);border:1.5px solid var(--border);border-radius:var(--radius);padding:14px">${status}
-     <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">Settings are shared by every performance of ${escHtml(d.production)}.</div>${list}</div>`
+     <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">Settings are shared by every performance of ${escHtml(d.production)}. <a href="#" onclick="event.preventDefault();openProductionDetailToTab(allEvents.find(x=>x.id==='${eid}')?.production_id,'foh')" style="color:var(--teal-dark);font-weight:700">Manage all performances in Front of House →</a></div>${list}</div>`
    return
  }
  const ta = (k, label, ph) => `<div class="form-group" style="margin:0 0 10px"><label style="font-size:11px">${label}</label><textarea id="fohr-${k}-${eid}" rows="2" placeholder="${ph||''}" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px">${escHtml(c[k]||'')}</textarea></div>`
@@ -29214,7 +29326,7 @@ function openProductionRegistrationSettingsModal(pid){
 
 function switchProductionTab(tab){
  const pid = window._currentProductionDetailId
- const tabs = ['members','youth','schedule','attendance','waivers','info','messages','portal','auditions','registrations','tickets']
+ const tabs = ['members','youth','schedule','attendance','waivers','info','messages','portal','auditions','registrations','tickets','foh']
  tabs.forEach(t=>{
  const el = document.getElementById('prodtab-'+t)
  if(el) el.style.display = t===tab?'':'none'
@@ -29238,6 +29350,7 @@ function switchProductionTab(tab){
  }
  if(tab==='registrations' && pid) loadProductionRegistrations(pid)
  if(tab==='tickets' && pid) loadTicketsTab(pid)
+ if(tab==='foh' && pid) loadProdFoh(pid)
  if(tab==='schedule' && pid){ loadProductionScheduleConflicts(pid); renderProductionRehearsalEvents(pid) }
 }
 

@@ -11392,7 +11392,7 @@ def _board_default(conn, context_type, context_id):
         nm = (r.get('name') or '').strip()
         if nm:
             lanes.append({'id': 'l' + uuid.uuid4().hex[:8], 'name': nm[:60], 'items': [], 'stars': []})
-    return {'lanes': lanes, 'marks': {}, 'notes': {}}
+    return {'lanes': lanes, 'marks': {}, 'notes': {}, 'groups': []}
 
 
 def _board_load(conn, context_type, context_id, lock=False):
@@ -11404,7 +11404,7 @@ def _board_load(conn, context_type, context_id, lock=False):
         data = json.loads(row['data'] or '{}')
     except Exception:
         data = {}
-    data.setdefault('lanes', []); data.setdefault('marks', {}); data.setdefault('notes', {})
+    data.setdefault('lanes', []); data.setdefault('marks', {}); data.setdefault('notes', {}); data.setdefault('groups', [])
     return data, str(row['updated_at']), True
 
 
@@ -11622,7 +11622,38 @@ def audition_board_op(context_type, context_id):
         elif op == 'lane_add':
             nm = (d.get('name') or '').strip()[:60]
             if not nm: return jsonify({'error': 'Give the column a name'}), 400
-            lanes.append({'id': 'l' + uuid.uuid4().hex[:8], 'name': nm, 'items': [], 'stars': []})
+            grp = d.get('group') if any(g['id'] == d.get('group') for g in data['groups']) else None
+            lanes.append({'id': 'l' + uuid.uuid4().hex[:8], 'name': nm, 'items': [], 'stars': [], 'group': grp})
+        # groups of columns (Leads, Ensemble…), shown as tabs on the board
+        elif op == 'group_add':
+            nm = (d.get('name') or '').strip()[:40]
+            if not nm: return jsonify({'error': 'Give the group a name'}), 400
+            g = {'id': 'g' + uuid.uuid4().hex[:8], 'name': nm}
+            data['groups'].append(g)
+            for lid in (d.get('lanes') or []):
+                ln = next((l for l in lanes if l['id'] == lid), None)
+                if ln: ln['group'] = g['id']
+        elif op == 'group_rename':
+            g = next((g for g in data['groups'] if g['id'] == d.get('group')), None)
+            nm = (d.get('name') or '').strip()[:40]
+            if not g or not nm: return jsonify({'error': 'Group not found'}), 404
+            g['name'] = nm
+        elif op == 'group_delete':
+            g = next((g for g in data['groups'] if g['id'] == d.get('group')), None)
+            if not g: return jsonify({'error': 'Group not found'}), 404
+            data['groups'].remove(g)
+            for l in lanes:
+                if l.get('group') == g['id']: l['group'] = None
+        elif op == 'group_move':
+            g = next((g for g in data['groups'] if g['id'] == d.get('group')), None)
+            if not g: return jsonify({'error': 'Group not found'}), 404
+            data['groups'].remove(g)
+            i = idx(); data['groups'].insert(len(data['groups']) if i is None else min(i, len(data['groups'])), g)
+        elif op == 'lane_group':
+            if not lane: return jsonify({'error': 'Column not found'}), 404
+            gid = d.get('group') or None
+            if gid and not any(g['id'] == gid for g in data['groups']): return jsonify({'error': 'Group not found'}), 404
+            lane['group'] = gid
         elif op == 'lane_rename':
             nm = (d.get('name') or '').strip()[:60]
             if not lane or not nm: return jsonify({'error': 'Column not found'}), 404

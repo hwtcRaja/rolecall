@@ -51864,8 +51864,29 @@ def image_storage_check():
     try:
         row = fetchone(conn, 'SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS bytes FROM stored_images')
         out['stored_copies'] = int(row['n']); out['stored_mb'] = round(int(row['bytes']) / 1048576, 1)
+        # Are the server-only files actually on this server's disk right now?
+        refs = []
+        for sql in ("SELECT headshot_file_url AS u, submitted_at AS t FROM audition_submissions WHERE headshot_file_url LIKE '/static/images/%%'",
+                    "SELECT checkin_photo_url AS u, checked_in_at AS t FROM audition_checkins WHERE checkin_photo_url LIKE '/static/images/%%'",
+                    "SELECT banner_image_url AS u, NULL AS t FROM audition_settings WHERE banner_image_url LIKE '/static/images/%%'"):
+            try: refs += fetchall(conn, sql) or []
+            except Exception: conn.rollback()
     finally:
         conn.close()
+    img_dir = os.path.join(app.static_folder, 'images')
+    on_disk = [r for r in refs if os.path.isfile(os.path.join(img_dir, os.path.basename(r['u'] or '')))]
+    missing = [r for r in refs if r not in on_disk]
+    dates = sorted(str(r['t'])[:10] for r in refs if r.get('t'))
+    try: files_now = len(os.listdir(img_dir))
+    except Exception: files_now = None
+    out['disk'] = {
+        'images_folder': img_dir,
+        'is_a_volume': os.path.ismount(img_dir) or os.path.ismount(app.static_folder) or os.path.ismount(os.path.dirname(app.static_folder)),
+        'files_in_folder_now': files_now,
+        'server_only_links': len(refs), 'of_those_on_disk_now': len(on_disk), 'of_those_missing': len(missing),
+        'oldest_server_only_upload': dates[0] if dates else None, 'newest_server_only_upload': dates[-1] if dates else None,
+        'sample_missing': [r['u'] for r in missing[:5]],
+    }
     if not token or out.get('github_status') != 200 or not out.get('can_write'):
         out['verdict'] = 'GitHub uploads are failing, so new images were only saved on the server (wiped by each deploy). They now also keep a database copy; fix GITHUB_TOKEN in Railway to restore GitHub uploads.'
     elif out.get('repo_private'):

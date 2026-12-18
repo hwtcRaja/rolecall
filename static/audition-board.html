@@ -72,6 +72,26 @@ button,input,select,textarea{font-family:inherit}
 .card .num{position:static;display:inline-block;margin-right:4px;font-size:9.5px;padding:0 5px;vertical-align:1px}
 .card .pin{left:12px;margin-left:0}
 .placeholder{height:4px;border-radius:2px;background:#145466;margin:-2px 0}
+.main{flex:1;min-width:0;display:flex;flex-direction:column}
+.main .board{flex:1;min-height:0}
+.gtabs{display:flex;gap:6px;align-items:center;padding:10px 16px 0;background:#e3d8c6;overflow-x:auto;flex-shrink:0}
+.gtab{display:flex;align-items:center;gap:6px;padding:8px 14px;border-radius:10px 10px 0 0;background:rgba(255,255,255,.45);color:#57534e;font-size:13px;font-weight:800;cursor:pointer;white-space:nowrap;border:none;font-family:inherit}
+.gtab .n{font-size:11px;font-weight:800;color:#a8a29e}
+.gtab.on{background:rgba(255,255,255,.9);color:#0d3d4d}
+.gtab.on .n{color:#145466}
+.gtab.spring{box-shadow:0 0 0 2.5px #145466 inset}
+.gtab .gm{background:none;border:none;color:#a8a29e;font-size:15px;line-height:1;cursor:pointer;padding:0 0 0 2px}
+.gtab-add{padding:7px 12px;border-radius:9px;border:1.5px dashed rgba(13,61,77,.3);background:transparent;color:#0d3d4d;font-size:12.5px;font-weight:800;cursor:pointer;white-space:nowrap;font-family:inherit}
+.lane-grp{font-size:10px;font-weight:800;color:#78716c;background:#f0eee9;border-radius:20px;padding:1px 7px;white-space:nowrap}
+.gdlg{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:300;display:flex;align-items:center;justify-content:center;padding:20px}
+.gdlg-box{background:#fff;border-radius:14px;width:100%;max-width:420px;padding:20px 22px;max-height:85vh;display:flex;flex-direction:column}
+.gdlg-box input[type=text]{width:100%;padding:10px 12px;border:1.5px solid #d6d3ce;border-radius:9px;font-size:15px;margin:8px 0 12px}
+.gdlg-list{overflow-y:auto;display:flex;flex-direction:column;gap:4px;margin-bottom:14px}
+.gdlg-list label{display:flex;align-items:center;gap:9px;padding:7px 9px;border-radius:8px;background:#faf8f4;font-size:14px;cursor:pointer}
+.gdlg-list label .cur{margin-left:auto;font-size:11px;color:#a8a29e}
+.gbtns{display:flex;gap:8px;justify-content:flex-end}
+.gbtn{padding:10px 16px;border-radius:9px;border:1.5px solid #d6d3ce;background:#fff;font-weight:800;font-size:13.5px;cursor:pointer;font-family:inherit}
+.gbtn.pri{background:#145466;border-color:#145466;color:#fff}
 .add-lane{width:200px;flex-shrink:0;padding:14px;border:2px dashed rgba(13,61,77,.25);border-radius:14px;background:rgba(255,255,255,.35);color:#0d3d4d;font-weight:800;font-size:13.5px;cursor:pointer}
 .legend{display:flex;gap:12px;align-items:center;font-size:11.5px;color:rgba(255,255,255,.8)}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px;vertical-align:0}
@@ -120,6 +140,9 @@ var SLUG = IS_SLUG_URL ? pathParts[1] : null
 
 var BOARD = {lanes: [], marks: {}, notes: {}}, VERSION = null, PEOPLE = [], BY_ID = {}
 var FILTER = 'all', QUERY = '', OPEN_ID = null, DRAG = null, POLL = null
+var TAB = 'all'   // which group of columns is showing: 'all', 'none' (ungrouped) or a group id
+function tabKey(){ return 'hwtc_board_tab_'+CONTEXT_TYPE+'_'+CONTEXT_ID }
+function saveTab(){ try{ localStorage.setItem(tabKey(), TAB) }catch(e){} }
 var MARK_LABEL = {callback: 'Callback', maybe: 'Maybe', cut: 'Cut'}
 
 function escH(s){ var d = document.createElement('div'); d.textContent = s==null ? '' : String(s); return d.innerHTML }
@@ -151,8 +174,9 @@ async function boot(){
     + '<div class="tray-title"><span>Auditionees</span><span id="tray-count"></span></div>'
     + '<input class="search" id="search" placeholder="Search names…" oninput="QUERY=this.value.toLowerCase();renderTray()"/>'
     + '<div class="filters" id="filters"></div></div><div class="tray-grid" id="tray-grid"></div></div>'
-    + '<div class="board" id="board"></div></div>'
+    + '<div class="main"><div class="gtabs" id="gtabs"></div><div class="board" id="board"></div></div></div>'
     + '<div class="drawer" id="drawer"><button class="dr-close" onclick="closeDrawer()">×</button><div class="dr-body" id="dr-body"></div></div>'
+  try{ TAB = localStorage.getItem(tabKey()) || 'all' }catch(e){}
   await load(true)
   POLL = setInterval(function(){ load(false) }, 5000)
 }
@@ -176,13 +200,97 @@ function requested(p, lane){
   var n = (lane.name||'').trim().toLowerCase()
   return (p.roles||[]).some(function(r){ return (r||'').trim().toLowerCase() === n })
 }
+// A photo that won't load turns into their initial instead of a broken image
+function photoFail(img){
+  var d = document.createElement('div'); d.className = img.className + ' init'
+  d.textContent = (img.getAttribute('data-i') || '?'); img.replaceWith(d)
+  var p = BY_ID[img.getAttribute('data-sid')]; if(p) p.photo = null
+}
 function photoHtml(p, cls){
-  return p.photo ? '<img class="ph '+(cls||'')+'" src="'+escH(p.photo)+'" alt="" draggable="false"/>'
+  var ini = escH((p.name||'?').trim().charAt(0).toUpperCase())
+  return p.photo ? '<img class="ph '+(cls||'')+'" src="'+escH(p.photo)+'" alt="" draggable="false" loading="lazy" data-i="'+ini+'" data-sid="'+p.id+'" onerror="photoFail(this)"/>'
     : '<div class="ph init '+(cls||'')+'">'+escH((p.name||'?').trim().charAt(0).toUpperCase())+'</div>'
 }
 function markCls(sid){ var m = BOARD.marks[sid]; return m ? ' m-'+m : '' }
 
-function renderAll(){ renderStats(); renderTray(); renderBoard(); if(OPEN_ID) renderDrawer() }
+function renderAll(){ renderStats(); renderTray(); renderTabs(); renderBoard(); if(OPEN_ID) renderDrawer() }
+
+// ── Groups of columns, shown as tabs ─────────────────────────────────
+function groups(){ return BOARD.groups || [] }
+function groupById(id){ return groups().find(function(g){ return g.id===id }) }
+function visibleLanes(){
+  if(TAB === 'all') return BOARD.lanes
+  if(TAB === 'none') return BOARD.lanes.filter(function(l){ return !l.group || !groupById(l.group) })
+  return BOARD.lanes.filter(function(l){ return l.group === TAB })
+}
+function renderTabs(){
+  if(TAB !== 'all' && TAB !== 'none' && !groupById(TAB)) TAB = 'all'
+  var ungrouped = BOARD.lanes.filter(function(l){ return !l.group || !groupById(l.group) }).length
+  if(TAB === 'none' && (!groups().length || !ungrouped)) TAB = 'all'
+  var tab = function(id, label, n, menu){
+    return '<button class="gtab'+(TAB===id?' on':'')+'" data-tab="'+id+'" onclick="setTab(\''+id+'\')">'+escH(label)+' <span class="n">'+n+'</span>'
+      + (menu && TAB===id ? '<span class="gm" data-nodrag="1" title="Rename, move or delete this group" onclick="event.stopPropagation();groupMenu(\''+id+'\',this)">⋯</span>' : '') + '</button>'
+  }
+  var html = tab('all', 'All columns', BOARD.lanes.length)
+    + groups().map(function(g){ return tab(g.id, g.name, BOARD.lanes.filter(function(l){ return l.group===g.id }).length, true) }).join('')
+    + (groups().length && ungrouped ? tab('none', 'Not in a group', ungrouped) : '')
+    + '<button class="gtab-add" onclick="newGroup()">+ New group</button>'
+  document.getElementById('gtabs').innerHTML = html
+}
+function setTab(id){ TAB = id; saveTab(); renderTabs(); renderBoard(); document.getElementById('board').scrollLeft = 0 }
+function groupDialog(title, name, checked, onSave){
+  var d = document.createElement('div'); d.className = 'gdlg'; d.id = 'gdlg'
+  d.innerHTML = '<div class="gdlg-box"><div style="font-size:16px;font-weight:800">'+title+'</div>'
+    + '<input type="text" id="gdlg-name" placeholder="e.g. Leads, Featured, Ensemble" value="'+escH(name||'')+'"/>'
+    + '<div style="font-size:12px;font-weight:800;color:#78716c;text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px">Columns in this group</div>'
+    + '<div class="gdlg-list">'+BOARD.lanes.map(function(l){ var g = l.group && groupById(l.group)
+        return '<label><input type="checkbox" value="'+l.id+'" '+(checked.indexOf(l.id)>=0?'checked':'')+'/>'+escH(l.name)+(g && checked.indexOf(l.id)<0 ? '<span class="cur">in '+escH(g.name)+'</span>' : '')+'</label>' }).join('')+'</div>'
+    + '<div class="gbtns"><button class="gbtn" onclick="document.getElementById(\'gdlg\').remove()">Cancel</button><button class="gbtn pri" id="gdlg-save">Save</button></div></div>'
+  document.body.appendChild(d)
+  document.getElementById('gdlg-save').onclick = function(){
+    var nm = document.getElementById('gdlg-name').value.trim(); if(!nm){ document.getElementById('gdlg-name').focus(); return }
+    var ids = Array.prototype.map.call(d.querySelectorAll('.gdlg-list input:checked'), function(x){ return x.value })
+    d.remove(); onSave(nm, ids)
+  }
+  setTimeout(function(){ var n = document.getElementById('gdlg-name'); if(n) n.focus() }, 50)
+}
+function newGroup(){
+  groupDialog('New group', '', TAB!=='all' && TAB!=='none' ? [] : [], async function(nm, ids){
+    var r = await op({op: 'group_add', name: nm, lanes: ids})
+    if(r){ var g = groups()[groups().length-1]; if(g) setTab(g.id) }
+  })
+}
+function editGroup(id){
+  var g = groupById(id); if(!g) return
+  var mine = BOARD.lanes.filter(function(l){ return l.group===id }).map(function(l){ return l.id })
+  groupDialog('Edit group', g.name, mine, async function(nm, ids){
+    if(nm !== g.name) await op({op: 'group_rename', group: id, name: nm})
+    for(var i = 0; i < BOARD.lanes.length; i++){
+      var l = BOARD.lanes[i], want = ids.indexOf(l.id) >= 0, has = l.group === id
+      if(want && !has) await op({op: 'lane_group', lane: l.id, group: id})
+      if(!want && has) await op({op: 'lane_group', lane: l.id, group: ''})
+    }
+  })
+}
+function groupMenu(id, el){
+  closeLaneMenu()
+  var gi = groups().findIndex(function(g){ return g.id===id })
+  var m = document.createElement('div'); m.id = 'lane-menu'
+  var r = el.getBoundingClientRect()
+  m.style.cssText = 'position:fixed;z-index:100;top:'+(r.bottom+6)+'px;left:'+Math.min(r.left-20, window.innerWidth-200)+'px;background:#fff;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.18);padding:6px;width:190px'
+  var it = function(label, fn, col){ return '<div onclick="closeLaneMenu();'+fn+'" style="padding:9px 12px;border-radius:7px;font-size:13.5px;font-weight:600;cursor:pointer;'+(col?'color:'+col:'')+'" onmouseover="this.style.background=\'#f5f3ef\'" onmouseout="this.style.background=\'\'">'+label+'</div>' }
+  m.innerHTML = it('Rename / pick columns', 'editGroup(\''+id+'\')')
+    + (gi>0 ? it('Move tab left', 'op({op:\'group_move\',group:\''+id+'\',index:'+(gi-1)+'})') : '')
+    + (gi<groups().length-1 ? it('Move tab right', 'op({op:\'group_move\',group:\''+id+'\',index:'+(gi+1)+'})') : '')
+    + it('Delete group', 'deleteGroup(\''+id+'\')', '#b91c1c')
+  document.body.appendChild(m)
+  setTimeout(function(){ document.addEventListener('pointerdown', closeLaneMenuOutside) }, 0)
+}
+function deleteGroup(id){ var g = groupById(id); if(g && confirm('Delete the "'+g.name+'" group? Its columns and everyone in them stay on the board.')) op({op: 'group_delete', group: id}) }
+function moveLaneToGroup(laneId, gid){ op({op: 'lane_group', lane: laneId, group: gid}) }
+function newGroupWithLane(laneId){
+  groupDialog('New group', '', [laneId], async function(nm, ids){ await op({op: 'group_add', name: nm, lanes: ids}) })
+}
 
 function renderStats(){
   var m = BOARD.marks, c = {callback: 0, maybe: 0, cut: 0}
@@ -220,10 +328,13 @@ function renderTray(){
 function renderBoard(){
   var el = document.getElementById('board')
   var keep = el.scrollLeft
-  el.innerHTML = BOARD.lanes.map(function(l){
+  var lanes = visibleLanes()
+  el.innerHTML = (lanes.length ? '' : '<div style="padding:30px 10px;color:#78716c;font-size:14px">No columns in this group yet. Use a column\'s ⋯ menu, or edit the group, to add some.</div>')
+    + lanes.map(function(l){
     var items = l.items.filter(function(s){ return BY_ID[s] })
+    var g = TAB === 'all' && l.group ? groupById(l.group) : null
     return '<div class="lane" data-lane="'+l.id+'">'
-      + '<div class="lane-hd"><div class="lane-name" title="'+escH(l.name)+'">'+escH(l.name)+'</div><span class="lane-hint-tag">Requested</span>'
+      + '<div class="lane-hd"><div class="lane-name" title="'+escH(l.name)+'">'+escH(l.name)+'</div>'+(g ? '<span class="lane-grp">'+escH(g.name)+'</span>' : '')+'<span class="lane-hint-tag">Requested</span>'
       + '<span class="lane-count">'+items.length+'</span><button class="lane-menu" onclick="laneMenu(\''+l.id+'\',this)" title="Rename, move or delete">⋯</button></div>'
       + '<div class="lane-drop" data-lane="'+l.id+'">'
       + (items.length ? items.map(function(sid, i){
@@ -278,18 +389,23 @@ function toggleStar(sid, laneId, on){
 }
 function addLane(){
   var nm = prompt('Name for the new column (a role, or a group like "Featured Dancers"):')
-  if(nm && nm.trim()) op({op: 'lane_add', name: nm.trim()}).then(function(){ var b = document.getElementById('board'); b.scrollLeft = b.scrollWidth })
+  if(nm && nm.trim()) op({op: 'lane_add', name: nm.trim(), group: (TAB!=='all' && TAB!=='none') ? TAB : ''}).then(function(){ var b = document.getElementById('board'); b.scrollLeft = b.scrollWidth })
 }
 function laneMenu(laneId, btn){
   closeLaneMenu()
-  var l = laneById(laneId), idx = BOARD.lanes.indexOf(l)
+  var l = laneById(laneId), vis = visibleLanes(), vi = vis.indexOf(l)
+  var prev = vi > 0 ? vis[vi-1] : null, next = vi < vis.length-1 ? vis[vi+1] : null
   var m = document.createElement('div'); m.id = 'lane-menu'
   var r = btn.getBoundingClientRect()
-  m.style.cssText = 'position:fixed;z-index:100;top:'+(r.bottom+4)+'px;left:'+Math.min(r.left-120, window.innerWidth-190)+'px;background:#fff;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.18);padding:6px;width:180px'
+  m.style.cssText = 'position:fixed;z-index:100;top:'+(r.bottom+4)+'px;left:'+Math.min(r.left-120, window.innerWidth-200)+'px;background:#fff;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.18);padding:6px;width:190px;max-height:70vh;overflow-y:auto'
   var it = function(label, fn, col){ return '<div onclick="closeLaneMenu();'+fn+'" style="padding:9px 12px;border-radius:7px;font-size:13.5px;font-weight:600;cursor:pointer;'+(col?'color:'+col:'')+'" onmouseover="this.style.background=\'#f5f3ef\'" onmouseout="this.style.background=\'\'">'+label+'</div>' }
   m.innerHTML = it('Rename', 'renameLane(\''+laneId+'\')')
-    + (idx>0 ? it('Move left', 'op({op:\'lane_move\',lane:\''+laneId+'\',index:'+(idx-1)+'})') : '')
-    + (idx<BOARD.lanes.length-1 ? it('Move right', 'op({op:\'lane_move\',lane:\''+laneId+'\',index:'+(idx+1)+'})') : '')
+    + (prev ? it('Move left', 'op({op:\'lane_move\',lane:\''+laneId+'\',index:'+BOARD.lanes.indexOf(prev)+'})') : '')
+    + (next ? it('Move right', 'op({op:\'lane_move\',lane:\''+laneId+'\',index:'+BOARD.lanes.indexOf(next)+'})') : '')
+    + '<div style="font-size:10.5px;font-weight:800;color:#a8a29e;text-transform:uppercase;letter-spacing:.05em;padding:8px 12px 2px">Group</div>'
+    + groups().map(function(g){ return it((l.group===g.id?'✓ ':'')+escH(g.name), 'moveLaneToGroup(\''+laneId+'\',\''+g.id+'\')') }).join('')
+    + (l.group ? it('No group', 'moveLaneToGroup(\''+laneId+'\',\'\')') : '')
+    + it('+ New group…', 'newGroupWithLane(\''+laneId+'\')')
     + it('Delete column', 'deleteLane(\''+laneId+'\')', '#b91c1c')
   document.body.appendChild(m)
   setTimeout(function(){ document.addEventListener('pointerdown', closeLaneMenuOutside) }, 0)
@@ -348,6 +464,15 @@ function moveDrag(x, y){
   var D = DRAG
   D.ghost.style.left = (x - D.dx)+'px'; D.ghost.style.top = (y - D.dy)+'px'
   var el = document.elementFromPoint(x, y)
+  // hovering over a group tab for a moment switches to it
+  var gt = el && el.closest('.gtab')
+  document.querySelectorAll('.gtab.spring').forEach(function(n){ if(n !== gt) n.classList.remove('spring') })
+  if(gt && gt.dataset.tab !== TAB){
+    if(D.springTab !== gt.dataset.tab){
+      clearTimeout(D.springTimer); D.springTab = gt.dataset.tab; gt.classList.add('spring')
+      D.springTimer = setTimeout(function(){ if(DRAG && DRAG.springTab){ TAB = DRAG.springTab; DRAG.springTab = null; saveTab(); renderTabs(); renderBoard() } }, 450)
+    }
+  } else if(D.springTab){ clearTimeout(D.springTimer); D.springTab = null }
   var drop = el && el.closest('.lane-drop, .lane')
   var tray = el && el.closest('#tray')
   document.querySelectorAll('.drop-hot').forEach(function(n){ n.classList.remove('drop-hot') })
@@ -380,6 +505,8 @@ function moveDrag(x, y){
 function cleanupDrag(){
   var D = DRAG; DRAG = null
   if(!D) return
+  clearTimeout(D.springTimer)
+  document.querySelectorAll('.gtab.spring').forEach(function(n){ n.classList.remove('spring') })
   D.ghost.remove(); if(D.ph) D.ph.remove()
   document.querySelectorAll('.drop-hot, .hint').forEach(function(n){ n.classList.remove('drop-hot'); n.classList.remove('hint') })
   document.querySelectorAll('.dragging-src').forEach(function(n){ n.classList.remove('dragging-src') })
@@ -409,7 +536,7 @@ function renderDrawer(){
   var others = BOARD.lanes.filter(function(l){ return inl.indexOf(l) < 0 })
   var meta = [p.number ? '#'+p.number : '', p.age!=null ? 'Age '+p.age+(p.minor?' (minor)':'') : '', p.pronouns, p.type==='in_person' ? 'In person' : 'Video'].filter(Boolean).join(' · ')
   var answers = Object.keys(p.answers||{}).filter(function(q){ return String(p.answers[q]||'').trim() })
-  body.innerHTML = (p.photo ? '<img class="dr-photo" src="'+escH(p.photo)+'" alt=""/>' : '<div class="dr-photo" style="display:flex;align-items:center;justify-content:center;font-size:54px;font-weight:800;color:#a8a29e">'+escH((p.name||'?').charAt(0))+'</div>')
+  body.innerHTML = (p.photo ? '<img class="dr-photo" src="'+escH(p.photo)+'" alt="" onerror="this.style.visibility=\'hidden\'"/>' : '<div class="dr-photo" style="display:flex;align-items:center;justify-content:center;font-size:54px;font-weight:800;color:#a8a29e">'+escH((p.name||'?').charAt(0))+'</div>')
     + '<div class="dr-name">'+escH(p.name)+'</div><div class="dr-meta">'+escH(meta)+'</div>'
     + ((p.email||p.phone) ? '<div class="dr-meta">'+escH([p.email, p.phone].filter(Boolean).join(' · '))+'</div>' : '')
     + '<div class="dr-h">Your mark</div><div class="marks">'
@@ -422,7 +549,7 @@ function renderDrawer(){
           + '<button class="x" title="Take out of this column" onclick="unplace(\''+p.id+'\',\''+l.id+'\')">×</button></div>' }).join('')
       : '<div style="font-size:13px;color:#a8a29e">Not in any column yet.</div>')
     + (others.length ? '<select class="addto" onchange="if(this.value){ place(\''+p.id+'\', this.value, null, \'\') }"><option value="">+ Add to a column…</option>'
-        + others.map(function(l){ return '<option value="'+l.id+'">'+escH(l.name)+(requested(p,l)?' (asked for)':'')+'</option>' }).join('')+'</select>' : '')
+        + others.map(function(l){ var g = l.group && groupById(l.group); return '<option value="'+l.id+'">'+escH(l.name)+(g?' · '+escH(g.name):'')+(requested(p,l)?' (asked for)':'')+'</option>' }).join('')+'</select>' : '')
     + '<div class="dr-h">Your notes</div><textarea class="note" id="dr-note" placeholder="Only staff see these." oninput="noteChanged(\''+p.id+'\')">'+escH(BOARD.notes[p.id]||'')+'</textarea><div class="saved" id="dr-saved"></div>'
     + ((p.roles||[]).length ? '<div class="dr-h">Asked for</div><div class="chips">'+p.roles.map(function(r){ return '<span class="chip">'+escH(r)+'</span>' }).join('')+'</div>' : '')
     + ((p.crew||[]).length ? '<div class="dr-h">Crew interest</div><div class="chips">'+p.crew.map(function(r){ return '<span class="chip crew">'+escH(r)+'</span>' }).join('')+'</div>' : '')

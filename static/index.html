@@ -23326,6 +23326,7 @@ function renderEventDetailPage(eid){
  </div>
  </div>
  </div>`:''}
+ ${isAdmin && e.production_id && e.rsvp_kind!=='guest' ? `<div id="foh-reminder-${e.id}" style="margin-top:24px"></div>` : ''}
  </div>
 
  </div>`
@@ -24822,6 +24823,70 @@ function setRsvpViewMode(eid, mode){
  if(cached) renderEventRsvps(eid, cached.allRsvps, cached.roles)
 }
 
+
+// ── Volunteer shift reminder ("know before you go" for FOH volunteers) ──
+async function loadFohReminder(eid, editing){
+ const box = document.getElementById('foh-reminder-'+eid); if(!box) return
+ const d = await api(`/api/events/${eid}/foh-reminder`)
+ if(!d || d.error || d.no_production){ box.innerHTML = ''; return }
+ window._fohRem = window._fohRem || {}; window._fohRem[eid] = d
+ const c = d.config, people = d.people || []
+ const unsent = people.filter(p=>!p.sent && p.email).length
+ const head = `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+   <div style="font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-muted)">Volunteer Reminder Email</div>
+   <div style="display:flex;gap:6px">
+    <a class="btn btn-secondary btn-sm" href="/api/events/${eid}/foh-reminder/preview" target="_blank">Preview</a>
+    ${editing?'':`<button class="btn btn-secondary btn-sm" onclick="loadFohReminder('${eid}',true)">Edit</button>`}
+   </div></div>`
+ const status = c.enabled
+   ? `<div style="font-size:13px"><span style="font-weight:700;color:#166534">On.</span> Sends ${c.hours_before} hour${c.hours_before==1?'':'s'} before the show${d.sends_at?' ('+escHtml(d.sends_at)+')':''} to everyone signed up for a role. Asks them to arrive ${c.arrive_minutes} minutes early.</div>`
+   : `<div style="font-size:13px"><span style="font-weight:700;color:#92400e">Off.</span> Turn it on to send volunteers their shift details automatically before each show.</div>`
+ const list = people.length ? `<div style="margin-top:10px;display:flex;flex-direction:column;gap:4px">${people.map(p=>`<div style="display:flex;justify-content:space-between;gap:10px;font-size:12.5px;padding:5px 9px;background:var(--surface);border-radius:6px">
+     <span><strong>${escHtml(p.name)}</strong> <span style="color:var(--text-muted)">· ${escHtml(p.role)}</span></span>
+     <span style="color:${p.sent?'#166534':(p.email?'var(--text-muted)':'#b45309')}">${p.sent?'Sent '+escHtml(p.sent):(p.email?'Not sent yet':'No email')}</span></div>`).join('')}</div>
+     ${unsent?`<button class="btn btn-secondary btn-sm" style="margin-top:8px" onclick="sendFohReminder('${eid}',false)">Send now to ${unsent} not sent yet</button>`:''}
+     ${people.some(p=>p.sent)?`<button class="btn btn-secondary btn-sm" style="margin-top:8px;margin-left:6px" onclick="sendFohReminder('${eid}',true)">Resend to everyone</button>`:''}`
+   : `<div style="font-size:12.5px;color:var(--text-muted);margin-top:8px">No one is signed up for a role yet.</div>`
+ if(!editing){
+   box.innerHTML = `${head}<div style="background:var(--bg);border:1.5px solid var(--border);border-radius:var(--radius);padding:14px">${status}
+     <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">Settings are shared by every performance of ${escHtml(d.production)}.</div>${list}</div>`
+   return
+ }
+ const ta = (k, label, ph) => `<div class="form-group" style="margin:0 0 10px"><label style="font-size:11px">${label}</label><textarea id="fohr-${k}-${eid}" rows="2" placeholder="${ph||''}" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px">${escHtml(c[k]||'')}</textarea></div>`
+ box.innerHTML = `${head}<div style="background:var(--bg);border:1.5px solid var(--border);border-radius:var(--radius);padding:14px">
+   <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin-bottom:12px;cursor:pointer"><input type="checkbox" id="fohr-enabled-${eid}" ${c.enabled?'checked':''} style="accent-color:var(--teal-400)"/>Send volunteers a reminder before each show</label>
+   <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+    <div class="form-group" style="margin:0;width:150px"><label style="font-size:11px">Hours before the show</label><input type="number" id="fohr-hours_before-${eid}" min="1" max="240" value="${c.hours_before}"/></div>
+    <div class="form-group" style="margin:0;width:190px"><label style="font-size:11px">Arrive this many minutes early</label><input type="number" id="fohr-arrive_minutes-${eid}" min="0" max="480" value="${c.arrive_minutes}"/></div>
+   </div>
+   <div style="font-size:11.5px;color:var(--text-muted);margin:-4px 0 10px">A role with its own start time uses that as their arrival time instead.</div>
+   ${ta('checkin','When you get there','e.g. Check in with the House Manager at the box office.')}
+   ${ta('wear','What to wear','e.g. All black, or your HWTC volunteer shirt.')}
+   ${ta('parking','Parking','e.g. Park in the back lot so patrons get the front spaces.')}
+   ${ta('contact','Questions on the day','e.g. Text Melissa at 407-555-0100.')}
+   ${ta('extra','Good to know','Anything else: snacks, bag storage, comp tickets…')}
+   <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;margin-bottom:12px;cursor:pointer"><input type="checkbox" id="fohr-role_notes-${eid}" ${c.role_notes?'checked':''} style="accent-color:var(--teal-400)"/>Include each role's notes from Role Slots</label>
+   <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:10px">The email also includes their role, the show time, where it is (with a map link), and a link to let you know if they can't make it. These settings apply to every performance of ${escHtml(d.production)}.</div>
+   <div style="display:flex;gap:6px"><button class="btn btn-primary btn-sm" onclick="saveFohReminder('${eid}')">Save</button><button class="btn btn-secondary btn-sm" onclick="loadFohReminder('${eid}')">Cancel</button></div>
+  </div>`
+}
+async function saveFohReminder(eid){
+ const v = k => document.getElementById(`fohr-${k}-${eid}`)
+ const body = {enabled: v('enabled').checked, hours_before: v('hours_before').value, arrive_minutes: v('arrive_minutes').value, role_notes: v('role_notes').checked}
+ ;['checkin','wear','parking','contact','extra'].forEach(k=>{ body[k] = v(k).value })
+ const r = await api(`/api/events/${eid}/foh-reminder`, 'PUT', body)
+ if(!r || r.error){ toast((r&&r.error)||'Could not save','error'); return }
+ toast('Volunteer reminder saved','success')
+ loadFohReminder(eid)
+}
+async function sendFohReminder(eid, resend){
+ if(!confirm(resend ? 'Send the reminder again to everyone signed up?' : 'Send the reminder now to everyone who hasn\'t gotten it?')) return
+ const r = await api(`/api/events/${eid}/foh-reminder/send`, 'POST', {resend})
+ if(!r || r.error){ toast((r&&r.error)||'Could not send','error'); return }
+ toast(`Sent ${r.sent.length}`+(r.failed.length?`, ${r.failed.length} failed`:''), r.failed.length?'error':'success')
+ loadFohReminder(eid)
+}
+
 async function loadEventRsvps(eid){
  const el = document.getElementById('event-rsvps-list')
  if(!el) return
@@ -24831,6 +24896,7 @@ async function loadEventRsvps(eid){
  ])
  // Load and display roles summary
  loadEventRoles(eid, roles)
+ loadFohReminder(eid)
 
  const allRsvps = Array.isArray(rsvps) ? rsvps: []
  window._currentEventRsvps = allRsvps // cache for preview duplicate detection

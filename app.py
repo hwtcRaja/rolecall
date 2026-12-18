@@ -13829,6 +13829,128 @@ def decline_audition_submission(sid):
 
 
 
+# ── Files lost while GitHub uploads were failing ────────────────────────
+# A file saved only to the server's disk (because the GitHub upload failed)
+# is gone after a deploy. These find them so the person can be asked to
+# upload again, and so their audition page shows an empty upload box
+# instead of claiming the file is "on file".
+
+def _upload_is_lost(url):
+    url = (url or '').strip()
+    if not url.startswith('/static/images/'):
+        return False
+    name = secure_filename(url[len('/static/images/'):].split('?')[0])
+    if not name or os.path.isfile(os.path.join(app.static_folder, 'images', name)):
+        return False
+    try:
+        conn = get_db()
+        try:
+            row = fetchone(conn, 'SELECT 1 AS x FROM stored_images WHERE name=%s', (name,))
+        finally:
+            conn.close()
+        return not row
+    except Exception:
+        return False
+
+
+def _lost_files_for(sub):
+    lost = []
+    if _upload_is_lost(sub.get('headshot_file_url')): lost.append('headshot')
+    if _upload_is_lost(sub.get('resume_file_url')): lost.append('resume')
+    return lost
+
+
+@app.route('/api/auditions/lost-files/<context_type>/<context_id>', methods=['GET'])
+def audition_lost_files(context_type, context_id):
+    """Auditionees for this audition whose headshot or resume was lost."""
+    err = _require_audition_staff_auth(context_type, context_id)
+    if err: return err
+    conn = get_db()
+    try:
+        subs = fetchall(conn, """SELECT id, submitter_name, submitter_email, headshot_file_url, resume_file_url
+            FROM audition_submissions WHERE context_type=%s AND context_id=%s
+            AND status NOT IN ('declined','withdrawn')
+            AND (headshot_file_url LIKE '/static/images/%%' OR resume_file_url LIKE '/static/images/%%')
+            ORDER BY submitter_name""", (context_type, context_id)) or []
+        sent = fetchone(conn, "SELECT value FROM settings WHERE key='lost_upload_emails'")
+    finally:
+        conn.close()
+    try: sent = json.loads((sent or {}).get('value') or '{}')
+    except Exception: sent = {}
+    people = []
+    for s in subs:
+        lost = _lost_files_for(s)
+        if lost:
+            people.append({'id': s['id'], 'name': s['submitter_name'], 'email': s.get('submitter_email') or '',
+                           'lost': lost, 'emailed': sent.get(s['id'])})
+    return jsonify({'people': people})
+
+
+@app.route('/api/auditions/lost-files/<context_type>/<context_id>/email', methods=['POST'])
+def email_audition_lost_files(context_type, context_id):
+    """Emails each affected person a link that opens their audition, signed
+    in with their access code, so they can upload the file again."""
+    err = _require_audition_staff_auth(context_type, context_id)
+    if err: return err
+    from html import escape as E
+    only = set((request.json or {}).get('ids') or [])
+    resend = bool((request.json or {}).get('resend'))
+    conn = get_db()
+    try:
+        if context_type == 'production':
+            ctx = fetchone(conn, 'SELECT name FROM productions WHERE id=%s', (context_id,)) or {}
+        else:
+            ctx = fetchone(conn, 'SELECT name FROM youth_programs WHERE id=%s', (context_id,)) or {}
+        show = ctx.get('name') or 'our upcoming show'
+        st = fetchone(conn, 'SELECT page_slug FROM audition_settings WHERE context_type=%s AND context_id=%s', (context_type, context_id)) or {}
+        subs = fetchall(conn, """SELECT id, submitter_name, submitter_email, headshot_file_url, resume_file_url, submitter_passphrase, family_id
+            FROM audition_submissions WHERE context_type=%s AND context_id=%s
+            AND status NOT IN ('declined','withdrawn')
+            AND (headshot_file_url LIKE '/static/images/%%' OR resume_file_url LIKE '/static/images/%%')""", (context_type, context_id)) or []
+        row = fetchone(conn, "SELECT value FROM settings WHERE key='lost_upload_emails'")
+        try: sent = json.loads((row or {}).get('value') or '{}')
+        except Exception: sent = {}
+        base = APP_BASE_URL.rstrip('/') + (f"/audition/{st['page_slug']}" if st.get('page_slug') else f'/audition/{context_type}/{context_id}')
+        done, skipped, failed = [], [], []
+        for s in subs:
+            if only and s['id'] not in only: continue
+            lost = _lost_files_for(s)
+            if not lost: continue
+            email = (s.get('submitter_email') or '').strip()
+            if not email:
+                skipped.append({'name': s['submitter_name'], 'why': 'no email on file'}); continue
+            if sent.get(s['id']) and not resend:
+                skipped.append({'name': s['submitter_name'], 'why': 'already emailed ' + sent[s['id']]}); continue
+            code = s.get('submitter_passphrase')
+            if not code:
+                code = secrets.token_hex(4).upper()
+                execute(conn, 'UPDATE audition_submissions SET submitter_passphrase=%s WHERE id=%s', (code, s['id']))
+                conn.commit()
+            what = ' and '.join({'headshot': 'headshot', 'resume': 'resume'}[x] for x in lost)
+            them = 'it' if len(lost) == 1 else 'them'
+            link = f'{base}?code={code}'
+            first = (s.get('submitter_name') or '').split(' ')[0] or 'there'
+            body = (f'<p>Hi {E(first)},</p>'
+                    f'<p>A technical problem on our end lost the {what} you uploaded with your audition for <strong>{E(show)}</strong>. '
+                    f'Your audition itself is fine and nothing else has changed. We just need you to upload {them} again.</p>'
+                    f'<p style="margin:22px 0"><a href="{link}" style="background:#145466;color:#fff;text-decoration:none;padding:12px 22px;border-radius:8px;font-weight:700;display:inline-block">Upload my {what}</a></p>'
+                    f'<p>The button opens your audition with your access code already filled in. Add your {what}, then tap <strong>Save Changes</strong>.</p>'
+                    f'<p style="color:#78716c;font-size:13px">Your access code is <strong>{E(code)}</strong>, if you need it.</p>'
+                    '<p>Sorry for the hassle, and thank you!</p>')
+            subj = f'Please re-upload your {what} for {show} auditions'
+            ok, e = send_email([email], subj, build_hwtc_email_html(subj, body), source='lost_upload')
+            if ok:
+                sent[s['id']] = today_eastern().isoformat(); done.append(s['submitter_name'])
+            else:
+                failed.append({'name': s['submitter_name'], 'why': str(e)[:120]})
+        execute(conn, """INSERT INTO settings (key, value) VALUES ('lost_upload_emails', %s)
+            ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value""", (json.dumps(sent),))
+        conn.commit()
+        return jsonify({'ok': True, 'sent': done, 'skipped': skipped, 'failed': failed})
+    finally:
+        conn.close()
+
+
 @app.route('/api/auditions/my-submission', methods=['GET'])
 def get_my_audition_submission():
     """Check if a family/participant already submitted for a context."""
@@ -13870,6 +13992,10 @@ def get_my_audition_submission():
         if sub.get('video_clip_url'): sub['media'].append({'type': 'file', 'url': sub['video_clip_url'], 'label': '', 'filename': ''})
         if sub.get('video_url'): sub['media'].append({'type': 'link', 'url': sub['video_url'], 'label': '', 'filename': ''})
     if not sub.get('cast_role'): sub['cast_role'] = ''
+    # a file lost while GitHub uploads were failing: show an empty upload box
+    sub['lost_files'] = _lost_files_for(sub)
+    if 'headshot' in sub['lost_files']: sub['headshot_file_url'] = None
+    if 'resume' in sub['lost_files']: sub['resume_file_url'] = None
     resp = jsonify(sub)
     resp.headers['Cache-Control'] = 'no-store'
     return resp
@@ -13972,6 +14098,10 @@ def update_my_audition_submission():
         new_slot_id,
         (d.get('audition_type') or sub.get('audition_type') or 'virtual'),
         sub['id']))
+    new_hs = (d.get('headshot_file_url') or '').strip()
+    if new_hs and sub.get('headshot_file_url') and new_hs != sub['headshot_file_url']:
+        # their talent profile pointed at the old (possibly lost) headshot
+        execute(conn, 'UPDATE talent_people SET headshot_url=%s WHERE headshot_url=%s', (new_hs, sub['headshot_file_url']))
     conn.commit()
 
     # A changed time slot is exactly the kind of edit someone needs written
@@ -51724,7 +51854,8 @@ def delete_registration(pid, rid):
 # /static/images/ file that isn't on disk is answered from that copy (or
 # fetched from the repo), so it shows whether or not a deploy has happened.
 
-STORED_IMAGE_EXTS = {'jpg', 'jpeg', 'png', 'gif', 'webp'}
+# images, plus resumes and short audio (videos are too big to keep in the database)
+STORED_IMAGE_EXTS = {'jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf', 'doc', 'docx', 'mp3', 'm4a', 'wav'}
 STORED_IMAGE_MAX_BYTES = 12 * 1024 * 1024
 
 

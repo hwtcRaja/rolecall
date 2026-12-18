@@ -390,6 +390,7 @@ function render(){
         <div>
           <div style="font-size:12px;font-weight:800;color:#92400e;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:3px"> You're Editing Your Audition</div>
           <div style="font-size:13px;color:#57534e">Everything below is pre-filled with what you submitted. Make your changes and hit "Save Changes" at the bottom — or withdraw if you can't make it after all.</div>
+          ${(EDIT_SUBMISSION && (EDIT_SUBMISSION.lost_files||[]).length) ? '<div style="margin-top:10px;font-size:13.5px;color:#991b1b;background:#fef2f2;border-radius:8px;padding:10px 12px"><strong>Please upload your '+EDIT_SUBMISSION.lost_files.join(' and ')+' again.</strong> A problem on our end lost the copy you sent before. Add it below, then tap Save Changes.</div>' : ''}
         </div>
         <button type="button" onclick="exitEditMode()" style="flex-shrink:0;padding:8px 16px;background:#fff;border:1.5px solid #d6d3ce;border-radius:8px;font-weight:700;font-size:12.5px;cursor:pointer;color:#57534e;font-family:inherit">Cancel</button>
       </div>
@@ -1068,6 +1069,32 @@ function prefillFormFromSubmission(sub){
   }
   markUploaded('resume', sub.resume_file_url)
   markUploaded('headshot', sub.headshot_file_url)
+  // files we lost on our end: an empty, highlighted upload box
+  var firstLost = null
+  ;(sub.lost_files||[]).forEach(function(kind){
+    var dropEl = document.getElementById('drop-'+kind)
+    if(!dropEl) return
+    dropEl.innerHTML = '<strong>Please upload your '+kind+' again</strong><br><span style="font-size:12px">Click to choose the file</span>'
+    dropEl.style.borderColor = '#dc2626'; dropEl.style.background = '#fef2f2'; dropEl.style.color = '#991b1b'
+    if(!firstLost) firstLost = dropEl
+  })
+  if(firstLost) setTimeout(function(){ firstLost.scrollIntoView({behavior:'smooth', block:'center'}) }, 400)
+}
+
+// A link like /audition/<show>?code=ABC123 (from our emails) opens that
+// person's audition straight into edit mode.
+async function autoManageFromLink(){
+  var code = ''
+  try{ code = (new URLSearchParams(window.location.search).get('code') || '').trim() }catch(e){}
+  if(!code || !SETTINGS) return
+  try{
+    var url = '/api/auditions/my-submission?passphrase='+encodeURIComponent(code)+'&context_type='+encodeURIComponent(CONTEXT_TYPE)+'&context_id='+encodeURIComponent(CONTEXT_ID)
+    var sub = await (await fetch(url)).json()
+    if(sub){ enterEditMode(sub, code); return }
+  }catch(e){}
+  openManageLookup()
+  var inp = document.getElementById('manage-code-input'); if(inp) inp.value = code
+  var st = document.getElementById('manage-lookup-status'); if(st) st.textContent = "We couldn't find an audition with that code. It may have been withdrawn."
 }
 
 async function saveAuditionEdits(){
@@ -1135,7 +1162,7 @@ async function withdrawMyAudition(){
   }
 }
 
-boot()
+boot().then(autoManageFromLink)
 </script>
 </body>
 </html>

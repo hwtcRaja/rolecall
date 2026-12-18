@@ -14137,7 +14137,8 @@ function renderAuditionsAdmin(contextType, contextId, containerId, settings, sub
   {id:'all', label:`All Submissions (${total})`},
  ].filter(t=>t.show!==false)
 
- let html = `<div style="display:flex;gap:0;border-bottom:2px solid var(--border);margin-bottom:16px;flex-wrap:wrap">`
+ let html = `<div id="aud-lost-${contextId}"></div>`
+ html += `<div style="display:flex;gap:0;border-bottom:2px solid var(--border);margin-bottom:16px;flex-wrap:wrap">`
   + tabs.map((t,i)=>`<button onclick="switchAudTab('${contextId}','${t.id}')" id="aud-tab-${contextId}-${t.id}"
     style="padding:8px 14px;border:none;background:none;font-family:inherit;font-size:13px;font-weight:${i===0?'700':'600'};cursor:pointer;border-bottom:2px solid ${i===0?'#145466':'transparent'};margin-bottom:-2px;color:${i===0?'#145466':'var(--text-muted)'}">
     ${t.label}</button>`).join('')
@@ -14297,6 +14298,39 @@ function renderAuditionsAdmin(contextType, contextId, containerId, settings, sub
  el.innerHTML = html
  el._submissions = submissions
  el._contextId = contextId
+ loadAudLostFiles(contextType, contextId)
+}
+
+// Auditionees whose headshot or resume was lost while GitHub uploads were
+// failing, with a button to email them a link to upload it again
+async function loadAudLostFiles(contextType, contextId){
+ const box = document.getElementById('aud-lost-'+contextId); if(!box) return
+ const d = await api(`/api/auditions/lost-files/${contextType}/${contextId}`)
+ const people = (d && d.people) || []
+ if(!people.length){ box.innerHTML = ''; return }
+ const waiting = people.filter(p=>!p.emailed && p.email)
+ box.innerHTML = `<div class="card" style="padding:14px 18px;margin-bottom:14px;background:#fef2f2;border-color:#fecaca">
+  <div style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap">
+   <div style="flex:1;min-width:240px">
+    <div style="font-size:13.5px;font-weight:800;color:#991b1b">${people.length} auditionee${people.length===1?'':'s'} need${people.length===1?'s':''} to re-upload a file</div>
+    <div style="font-size:12.5px;color:#7f1d1d;margin-top:2px">These uploads were lost on our end. The email gives each person a link that opens their audition so they can add the file again.</div>
+    <div style="font-size:12.5px;margin-top:8px;line-height:1.7">${people.map(p=>`<span style="white-space:nowrap;margin-right:12px"><strong>${escHtml(p.name)}</strong> · ${p.lost.join(' + ')}${p.emailed?' <span style="color:#166534">· emailed '+escHtml(p.emailed)+'</span>':(p.email?'':' <span style="color:#b45309">· no email</span>')}</span>`).join('')}</div>
+   </div>
+   <div style="display:flex;flex-direction:column;gap:6px;flex-shrink:0">
+    ${waiting.length?`<button class="btn btn-primary btn-sm" onclick="emailAudLostFiles('${contextType}','${contextId}',false)">Email ${waiting.length} ${waiting.length===1?'person':'people'}</button>`:''}
+    ${people.some(p=>p.emailed)?`<button class="btn btn-secondary btn-sm" onclick="emailAudLostFiles('${contextType}','${contextId}',true)">Send reminder to all</button>`:''}
+   </div>
+  </div></div>`
+}
+async function emailAudLostFiles(contextType, contextId, resend){
+ if(!confirm(resend ? 'Send the re-upload email again to everyone still missing a file?' : 'Email everyone listed a link to re-upload their file?')) return
+ const r = await api(`/api/auditions/lost-files/${contextType}/${contextId}/email`, 'POST', {resend})
+ if(!r || r.error){ toast((r&&r.error)||'Could not send','error'); return }
+ let msg = `Sent ${r.sent.length}`
+ if(r.skipped.length) msg += `, skipped ${r.skipped.length}`
+ if(r.failed.length) msg += `, ${r.failed.length} failed`
+ toast(msg, r.failed.length?'error':'success')
+ loadAudLostFiles(contextType, contextId)
 }
 
 function switchAudTab(contextId, tabId){

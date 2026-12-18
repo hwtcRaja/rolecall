@@ -1231,6 +1231,9 @@ def init_db():
         # the printed audition form.
         "ALTER TABLE audition_checkins ADD COLUMN IF NOT EXISTS verified_at TIMESTAMP",
         "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS conflicts TEXT",
+        # Volunteer shift reminder ("know before you go" for FOH volunteers)
+        "ALTER TABLE productions ADD COLUMN IF NOT EXISTS foh_reminder_config TEXT",
+        "ALTER TABLE event_rsvps ADD COLUMN IF NOT EXISTS foh_reminder_sent_at TIMESTAMP",
         # Database copies of uploaded images, so they survive deploys even
         # when the GitHub upload fails; see store_image_copy.
         """CREATE TABLE IF NOT EXISTS stored_images (
@@ -40652,6 +40655,11 @@ def _start_oncall_scheduler():
                     send_due_kbyg_reminders()
             except Exception as e:
                 app.logger.warning(f'Know-before-you-go reminders error: {e}')
+            try:
+                if now_eastern().minute % 10 == 3:
+                    send_due_foh_reminders()
+            except Exception as e:
+                app.logger.warning(f'Volunteer shift reminders error: {e}')
         scheduler.add_job(_daily_ticket_report_tick, CronTrigger(minute='*'), id='daily_ticket_report',
                           max_instances=1, coalesce=True, misfire_grace_time=30)
         scheduler.add_job(sad_auto_open_due_lotteries, CronTrigger(minute='*'), id='sad_auto_open',
@@ -60418,6 +60426,232 @@ def send_due_kbyg_reminders():
                     send_ticket_email(conn, r['id'], 'reminder')
                 except Exception as e:
                     app.logger.warning(f'KBYG email failed for {r["id"]}: {e}')
+    finally:
+        conn.close()
+
+
+# ══ Volunteer reminder for front-of-house shifts ══════════════════════════
+# The volunteer version of "Know before you go": a set number of hours
+# before a show, everyone signed up for a role on that show's calendar
+# event (House Manager, Usher, Concessions…) gets one email with their role,
+# when to arrive, where to go, what to wear and who to call. The settings
+# live on the production, so every performance of a show shares them.
+
+def foh_reminder_config(prod):
+    try: c = json.loads((prod or {}).get('foh_reminder_config') or '{}')
+    except Exception: c = {}
+    d = {'enabled': False, 'hours_before': 24, 'arrive_minutes': 60,
+         'checkin': 'When you arrive, check in with the House Manager.',
+         'wear': 'All black, or your HWTC volunteer shirt if you have one.',
+         'parking': '', 'contact': '', 'extra': '', 'role_notes': True}
+    for k in d:
+        if k in c: d[k] = c[k]
+    return d
+
+
+def _foh_event_start(ev):
+    import datetime as _dt
+    try:
+        dd = _dt.date.fromisoformat(str(ev.get('event_date'))[:10])
+        t = (ev.get('start_time') or '19:00')[:5]
+        return _dt.datetime.combine(dd, _dt.time(int(t[:2]), int(t[3:5])))
+    except Exception:
+        return None
+
+
+def _foh_fmt_time(dt):
+    return dt.strftime('%-I:%M %p').replace(':00 ', ' ')
+
+
+def foh_reminder_email(ev, prod, cfg, rsvp=None, role=None, base=None):
+    """(subject, html) for one volunteer's reminder. rsvp/role may be None
+    for a preview."""
+    import datetime as _dt
+    from html import escape as E
+    base = (base or APP_BASE_URL).rstrip('/')
+    show = (prod or {}).get('name') or ev.get('name') or 'the show'
+    start = _foh_event_start(ev)
+    day = start.strftime('%A, %B %-d') if start else str(ev.get('event_date') or '')
+    role_name = (role or {}).get('name') or (rsvp or {}).get('role_name') or ''
+    first = ((rsvp or {}).get('volunteer_name') or '').split(' ')[0] or 'there'
+    try: arrive_min = max(0, int(cfg.get('arrive_minutes') or 0))
+    except Exception: arrive_min = 0
+    # a role with its own start time uses that as the arrival time
+    arrive = None
+    if role and (role.get('block_time') or '').strip() and start:
+        try:
+            bt = role['block_time'][:5]
+            arrive = start.replace(hour=int(bt[:2]), minute=int(bt[3:5]))
+        except Exception:
+            arrive = None
+    if not arrive and start and arrive_min:
+        arrive = start - _dt.timedelta(minutes=arrive_min)
+    sec = []
+    shift = []
+    if role_name: shift.append(f'You\'re signed up as <strong>{E(role_name)}</strong>.')
+    if arrive: shift.append(f'Please arrive by <strong>{E(_foh_fmt_time(arrive))}</strong>.')
+    if start: shift.append(f'The show starts at {E(_foh_fmt_time(start))}.')
+    if role and (role.get('block_time_end') or '').strip():
+        try:
+            be = role['block_time_end'][:5]; shift.append(f'Your shift ends around {E(_foh_fmt_time(start.replace(hour=int(be[:2]), minute=int(be[3:5]))))}.')
+        except Exception: pass
+    sec.append(('Your shift', ' '.join(shift)))
+    loc = (ev.get('location') or '').strip(); addr = (ev.get('address') or '').strip()
+    if loc or addr:
+        h = E(loc) + ('<br>' if loc and addr else '') + E(addr)
+        if addr:
+            from urllib.parse import quote
+            h += f'<br><a href="https://maps.google.com/?q={quote(addr)}" style="color:#145466">Open in Maps</a>'
+        sec.append(('Where', h))
+    for key, title in (('checkin', 'When you get there'), ('wear', 'What to wear'), ('parking', 'Parking')):
+        if (cfg.get(key) or '').strip(): sec.append((title, message_text_html(cfg[key])))
+    if cfg.get('role_notes') and role and (role.get('description') or '').strip():
+        sec.append((f'About {role_name}' if role_name else 'About your role', message_text_html(role['description'])))
+    if (cfg.get('contact') or '').strip(): sec.append(('Questions on the day', message_text_html(cfg['contact'])))
+    if (cfg.get('extra') or '').strip(): sec.append(('Good to know', message_text_html(cfg['extra'])))
+    body = (f'<p>Hi {E(first)},</p><p>Thank you for volunteering for <strong>{E(show)}</strong> on <strong>{E(day)}</strong>! Here\'s what you need to know before your shift.</p>'
+            + ''.join(f'<div style="margin:0 0 16px"><div style="font-weight:800;color:#0f5566;font-size:13px;text-transform:uppercase;letter-spacing:.04em;margin-bottom:3px">{E(t)}</div>{h}</div>' for t, h in sec))
+    if rsvp and rsvp.get('token'):
+        body += (f'<p style="margin-top:22px;font-size:13px;color:#78716c">Can\'t make it anymore? '
+                 f'<a href="{base}/rsvp/{rsvp["token"]}" style="color:#145466">Let us know here</a> as soon as you can so we can find someone to cover.</p>')
+    body += '<p>See you there!</p>'
+    subject = f'Your volunteer shift for {show}: {day}' if start else f'Your volunteer shift for {show}'
+    return subject, build_hwtc_email_html(subject, body)
+
+
+def _foh_signups(conn, eid, only_unsent=True):
+    q = """SELECT r.*, COALESCE(NULLIF(r.volunteer_email,''), v.email) AS to_email, COALESCE(NULLIF(r.volunteer_name,''), v.name) AS vname
+        FROM event_rsvps r LEFT JOIN volunteers v ON v.id=r.volunteer_id
+        WHERE r.event_id=%s AND r.status IN ('confirmed','interested') AND r.role_id IS NOT NULL"""
+    if only_unsent: q += ' AND r.foh_reminder_sent_at IS NULL'
+    return fetchall(conn, q + ' ORDER BY r.role_name, vname', (eid,)) or []
+
+
+def send_foh_reminders_for_event(conn, ev, prod, only_unsent=True):
+    cfg = foh_reminder_config(prod)
+    roles = {r['id']: r for r in (fetchall(conn, 'SELECT * FROM event_roles WHERE event_id=%s', (ev['id'],)) or [])}
+    sent, failed = [], []
+    for r in _foh_signups(conn, ev['id'], only_unsent):
+        to = (r.get('to_email') or '').strip()
+        if not to: continue
+        if not r.get('token'):
+            r['token'] = str(uuid.uuid4())
+            execute(conn, 'UPDATE event_rsvps SET token=%s WHERE id=%s', (r['token'], r['id'])); conn.commit()
+        r['volunteer_name'] = r.get('vname') or r.get('volunteer_name')
+        subj, html = foh_reminder_email(ev, prod, cfg, r, roles.get(r['role_id']))
+        ok, e = send_email([to], subj, html, source='foh_reminder')
+        if ok:
+            execute(conn, 'UPDATE event_rsvps SET foh_reminder_sent_at=NOW() WHERE id=%s', (r['id'],)); conn.commit()
+            sent.append(r.get('vname') or to)
+        else:
+            failed.append({'name': r.get('vname') or to, 'why': str(e)[:120]})
+    return sent, failed
+
+
+def send_due_foh_reminders():
+    """Every 10 minutes: remind volunteers whose show starts within its
+    production's reminder window."""
+    import datetime as _dt
+    conn = get_db()
+    try:
+        now = now_eastern()
+        evs = fetchall(conn, """SELECT e.*, p.foh_reminder_config, p.name AS prod_name FROM events e JOIN productions p ON p.id=e.production_id
+            WHERE e.event_date BETWEEN %s AND %s AND COALESCE(e.status,'') <> 'cancelled'
+              AND p.foh_reminder_config LIKE '%%"enabled": true%%'
+              AND EXISTS (SELECT 1 FROM event_rsvps r WHERE r.event_id=e.id AND r.role_id IS NOT NULL
+                          AND r.status IN ('confirmed','interested') AND r.foh_reminder_sent_at IS NULL)""",
+            (now.date().isoformat(), (now.date() + _dt.timedelta(days=11)).isoformat())) or []
+        for ev in evs:
+            prod = {'name': ev['prod_name'], 'foh_reminder_config': ev['foh_reminder_config']}
+            cfg = foh_reminder_config(prod)
+            start = _foh_event_start(ev)
+            if not cfg.get('enabled') or not start: continue
+            if start - _dt.timedelta(hours=int(cfg.get('hours_before') or 24)) <= now < start:
+                try:
+                    send_foh_reminders_for_event(conn, ev, prod)
+                except Exception as e:
+                    app.logger.warning(f'FOH reminder failed for event {ev["id"]}: {e}')
+    finally:
+        conn.close()
+
+
+def _foh_event_and_prod(conn, eid):
+    ev = fetchone(conn, 'SELECT * FROM events WHERE id=%s', (eid,))
+    if not ev: return None, None
+    prod = fetchone(conn, 'SELECT * FROM productions WHERE id=%s', (ev['production_id'],)) if ev.get('production_id') else None
+    return ev, prod
+
+
+@app.route('/api/events/<eid>/foh-reminder', methods=['GET', 'PUT'])
+def event_foh_reminder(eid):
+    """The show's volunteer-reminder settings (saved on the production), plus
+    who on this event has been sent it."""
+    err = require_auth()
+    if err: return err
+    conn = get_db()
+    try:
+        ev, prod = _foh_event_and_prod(conn, eid)
+        if not ev: return jsonify({'error': 'Event not found'}), 404
+        if not prod: return jsonify({'no_production': True})
+        if request.method == 'PUT':
+            d = request.json or {}
+            cfg = foh_reminder_config(prod)
+            cfg['enabled'] = bool(d.get('enabled'))
+            for k, lo, hi in (('hours_before', 1, 240), ('arrive_minutes', 0, 480)):
+                try: cfg[k] = max(lo, min(hi, int(d.get(k))))
+                except Exception: pass
+            for k in ('checkin', 'wear', 'parking', 'contact', 'extra'):
+                if k in d: cfg[k] = (d.get(k) or '').strip()[:2000]
+            cfg['role_notes'] = bool(d.get('role_notes', True))
+            execute(conn, 'UPDATE productions SET foh_reminder_config=%s WHERE id=%s', (json.dumps(cfg), prod['id']))
+            conn.commit()
+            prod['foh_reminder_config'] = json.dumps(cfg)
+        cfg = foh_reminder_config(prod)
+        people = [{'name': r.get('vname') or r.get('volunteer_name') or '', 'role': r.get('role_name') or '',
+                   'email': bool((r.get('to_email') or '').strip()),
+                   'sent': datetime.fromisoformat(str(r['foh_reminder_sent_at'])[:19]).strftime('%b %-d, %-I:%M %p') if r.get('foh_reminder_sent_at') else None}
+                  for r in _foh_signups(conn, eid, only_unsent=False)]
+        start = _foh_event_start(ev)
+        import datetime as _dt
+        when = (start - _dt.timedelta(hours=int(cfg['hours_before']))).strftime('%a %b %-d, %-I:%M %p') if start else None
+        return jsonify({'config': cfg, 'production': prod['name'], 'people': people, 'sends_at': when,
+                        'event_start': start.strftime('%-I:%M %p') if start else None})
+    finally:
+        conn.close()
+
+
+@app.route('/api/events/<eid>/foh-reminder/preview', methods=['GET'])
+def event_foh_reminder_preview(eid):
+    err = require_auth()
+    if err: return err
+    conn = get_db()
+    try:
+        ev, prod = _foh_event_and_prod(conn, eid)
+        if not ev or not prod: return 'Not found', 404
+        r = (_foh_signups(conn, eid, only_unsent=False) or [None])[0]
+        role = fetchone(conn, 'SELECT * FROM event_roles WHERE id=%s', (r['role_id'],)) if r else \
+               fetchone(conn, 'SELECT * FROM event_roles WHERE event_id=%s ORDER BY sort_order LIMIT 1', (eid,))
+        if r: r = dict(r); r['volunteer_name'] = r.get('vname') or r.get('volunteer_name'); r.setdefault('token', None)
+        subj, html = foh_reminder_email(ev, prod, foh_reminder_config(prod), r or {'volunteer_name': 'Alex', 'token': 'preview'}, role)
+        from flask import make_response
+        resp = make_response(html); resp.headers['Cache-Control'] = 'no-store'
+        return resp
+    finally:
+        conn.close()
+
+
+@app.route('/api/events/<eid>/foh-reminder/send', methods=['POST'])
+def event_foh_reminder_send(eid):
+    """Send the reminder now: to everyone not sent yet, or to all again."""
+    err = require_auth()
+    if err: return err
+    resend = bool((request.json or {}).get('resend'))
+    conn = get_db()
+    try:
+        ev, prod = _foh_event_and_prod(conn, eid)
+        if not ev or not prod: return jsonify({'error': 'This event isn\'t linked to a production'}), 400
+        sent, failed = send_foh_reminders_for_event(conn, ev, prod, only_unsent=not resend)
+        return jsonify({'ok': True, 'sent': sent, 'failed': failed})
     finally:
         conn.close()
 

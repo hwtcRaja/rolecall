@@ -14558,6 +14558,7 @@ function renderCheckinTab(root, contextType, contextId, checkins, submissions, d
     </div>
     <div style="display:flex;gap:6px;flex-shrink:0;align-items:center">
      ${!c.checkin_photo_url && !isPast?`<button onclick="openCheckinPhotoModal('${c.id}','${contextType}','${contextId}')" style="background:none;border:none;cursor:pointer;font-size:14px;padding:2px" title="Add photo"></button>`:''}
+     ${!isPast?`<button class="btn btn-secondary btn-sm" onclick="openCheckinVerify('${c.id}','${contextType}','${contextId}')" title="${c.verified_at?'Reprint their audition form':'Have them check their info, then print their audition form'}">${c.verified_at?'Reprint form':'Verify &amp; print'}</button>`:''}
      ${actions}
     </div>
    </div>`
@@ -14596,6 +14597,7 @@ async function checkInSubmission(submissionId, contextType, contextId){
  toast('Checked in as #'+res.queue_number,'success')
  const box = document.getElementById('checkin-search-'+contextId); if(box) box.value=''
  loadCheckinTab(contextType, contextId)
+ window._checkinFlow = res.id
  openCheckinPhotoModal(res.id, contextType, contextId)
 }
 
@@ -14612,7 +14614,121 @@ async function submitCheckinWalkIn(contextType, contextId){
  if(res.error){ toast(res.error,'error'); return }
  toast('Checked in as #'+res.queue_number,'success')
  loadCheckinTab(contextType, contextId)
+ window._checkinFlow = res.id
  openCheckinPhotoModal(res.id, contextType, contextId)
+}
+
+// ── Check-in: verify info → print audition form ─────────────────────────
+// After check-in and the photo, the screen is turned to the auditionee: they
+// check their own info, fix anything, and their audition form prints.
+function checkinPhotoDone(checkinId, contextType, contextId){
+ closeCheckinPhotoModal()
+ if(window._checkinFlow === checkinId){ window._checkinFlow = null; openCheckinVerify(checkinId, contextType, contextId) }
+}
+function closeCheckinVerify(){ const el = document.getElementById('checkin-verify-modal'); if(el) el.remove() }
+async function openCheckinVerify(checkinId, contextType, contextId){
+ closeCheckinVerify()
+ const d = await api(`/api/auditions/checkins/${checkinId}/form-data`)
+ if(!d || d.error){ toast((d&&d.error)||'Could not load their info','error'); return }
+ window._checkinVerifyData = d
+ const i = d.info || {}, ask = d.ask || {}
+ const big = 'width:100%;padding:12px 14px;font-size:17px;border:1.5px solid var(--border-md);border-radius:10px;font-family:inherit;background:#fff'
+ const lab = t => `<label style="display:block;font-size:12px;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:.05em;margin:0 0 5px">${t}</label>`
+ const fld = (id, label, val, type, ph) => `<div style="margin-bottom:14px">${lab(label)}<input id="cv-${id}" type="${type||'text'}" value="${escHtml(val||'')}" placeholder="${ph||''}" style="${big}"/></div>`
+ const chk = (cls, name, on) => `<label style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1.5px solid ${on?'#145466':'var(--border)'};border-radius:10px;font-size:15px;cursor:pointer;background:${on?'#f0f8fa':'#fff'}" onchange="this.style.borderColor=this.querySelector('input').checked?'#145466':'var(--border)';this.style.background=this.querySelector('input').checked?'#f0f8fa':'#fff'"><input type="checkbox" class="${cls}" value="${escHtml(name)}" ${on?'checked':''} style="width:20px;height:20px"/>${escHtml(name)}</label>`
+ let roles = d.roles || []
+ ;(i.roles_requested||[]).forEach(r=>{ if(roles.indexOf(r)<0) roles = roles.concat([r]) })
+ const showRoles = ask.roles || (i.roles_requested||[]).length
+ const overlay = document.createElement('div')
+ overlay.id = 'checkin-verify-modal'
+ overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:9999;display:flex;align-items:flex-start;justify-content:center;padding:24px 16px;overflow:auto'
+ overlay.innerHTML = `<div style="background:var(--surface);border-radius:16px;width:100%;max-width:640px;overflow:hidden">
+  <div style="display:flex;align-items:center;gap:14px;padding:18px 22px;background:#145466;color:#fff">
+   ${d.photo?`<img src="${d.photo}" alt="" style="width:64px;height:64px;border-radius:12px;object-fit:cover;border:2px solid rgba(255,255,255,.5)"/>`:''}
+   <div style="flex:1;min-width:0"><div style="font-size:12px;font-weight:700;opacity:.8;letter-spacing:.06em;text-transform:uppercase">#${d.queue_number} · ${escHtml(d.context_name||'')}</div>
+    <div style="font-size:22px;font-weight:800;line-height:1.2">Check your information</div>
+    <div style="font-size:13.5px;opacity:.9">Please look this over and fix anything that's wrong. It prints on the form you'll bring into the audition.</div></div>
+   <button onclick="closeCheckinVerify()" style="background:none;border:none;color:rgba(255,255,255,.75);font-size:26px;cursor:pointer;align-self:flex-start">×</button>
+  </div>
+  <div style="padding:20px 22px">
+   ${fld('name','Full name',i.submitter_name)}
+   <div style="display:flex;gap:12px;flex-wrap:wrap"><div style="flex:1 1 240px">${fld('email','Email',i.submitter_email,'email','name@example.com')}</div>
+    ${(ask.phone||i.phone)?`<div style="flex:1 1 180px">${fld('phone','Phone',i.phone,'tel')}</div>`:''}</div>
+   <div style="display:flex;gap:12px;flex-wrap:wrap"><div style="flex:1 1 200px">${fld('birthday','Birthday',i.birthday,'date')}</div>
+    ${(ask.pronouns||i.pronouns)?`<div style="flex:1 1 180px">${fld('pronouns','Pronouns',i.pronouns,'text','e.g. she/her')}</div>`:''}</div>
+   ${(ask.age_check||i.is_minor!=null)?`<label style="display:flex;align-items:center;gap:10px;font-size:15px;margin:-2px 0 14px;cursor:pointer"><input type="checkbox" id="cv-minor" ${i.is_minor?'checked':''} style="width:20px;height:20px"/>I'm under 18</label>`:''}
+   ${showRoles?`<div style="margin-bottom:14px">${lab('Roles you\'re auditioning for')}<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px">${roles.map(r=>chk('cv-role', r, (i.roles_requested||[]).indexOf(r)>=0)).join('')}</div></div>`:''}
+   ${(ask.crew||i.crew_interest)?`<div style="margin-bottom:14px">${lab('Also interested in crew?')}<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px">${(d.crew_roles||[]).map(r=>chk('cv-crew', r, (i.crew_roles_requested||[]).indexOf(r)>=0)).join('')}</div></div>`:''}
+   ${(d.questions||[]).map((q,n)=>`<div style="margin-bottom:14px">${lab(escHtml(q))}<textarea class="cv-q" data-q="${escHtml(q)}" rows="2" style="${big};resize:vertical">${escHtml((i.custom_answers||{})[q]||'')}</textarea></div>`).join('')}
+   ${(ask.how_heard||i.how_heard)?fld('heard','How did you hear about us?',i.how_heard):''}
+   ${d.walk_in?'<div style="font-size:13px;color:var(--text-muted);margin-bottom:12px">You\'re a walk-in, so this creates your audition record.</div>':''}
+   <div style="display:flex;gap:10px;margin-top:6px">
+    <button class="btn btn-secondary" style="flex:0 0 auto;padding:14px 18px;font-size:15px" onclick="closeCheckinVerify()">Not now</button>
+    <button class="btn btn-primary" id="cv-go" style="flex:1;padding:14px 18px;font-size:16px;font-weight:800" onclick="submitCheckinVerify('${checkinId}','${contextType}','${contextId}')">Looks good · Print my form</button>
+   </div>
+  </div></div>`
+ document.body.appendChild(overlay)
+}
+async function submitCheckinVerify(checkinId, contextType, contextId){
+ const v = id => (document.getElementById('cv-'+id)||{}).value
+ const body = {
+  submitter_name: v('name'), submitter_email: v('email'), phone: v('phone'), birthday: v('birthday'),
+  pronouns: v('pronouns'), how_heard: v('heard'),
+  roles_requested: [...document.querySelectorAll('#checkin-verify-modal .cv-role:checked')].map(x=>x.value),
+  crew_roles_requested: [...document.querySelectorAll('#checkin-verify-modal .cv-crew:checked')].map(x=>x.value),
+  custom_answers: Object.fromEntries([...document.querySelectorAll('#checkin-verify-modal .cv-q')].map(x=>[x.dataset.q, x.value])),
+ }
+ const m = document.getElementById('cv-minor'); if(m) body.is_minor = m.checked
+ // keep anything not shown on this screen as it was
+ const prev = (window._checkinVerifyData||{}).info || {}
+ ;['phone','pronouns','how_heard'].forEach(k=>{ if(body[k]===undefined) body[k] = prev[k] })
+ if(!document.querySelector('#checkin-verify-modal .cv-role')) body.roles_requested = prev.roles_requested || []
+ if(!document.querySelector('#checkin-verify-modal .cv-crew')) body.crew_roles_requested = prev.crew_roles_requested || []
+ if(!(body.submitter_name||'').trim()){ toast('Please enter your name','error'); return }
+ // Open the print tab right away (still part of the tap) so it isn't
+ // blocked as a pop-up, then point it at the form once it's saved.
+ const w = window.open('', '_blank')
+ const btn = document.getElementById('cv-go'); if(btn){ btn.disabled = true; btn.textContent = 'Saving…' }
+ const r = await api(`/api/auditions/checkins/${checkinId}/verify`, 'POST', body)
+ if(!r || r.error){
+  if(w) w.close()
+  toast((r&&r.error)||'Could not save','error'); if(btn){ btn.disabled = false; btn.textContent = 'Looks good · Print my form' }
+  return
+ }
+ if(w) w.location.href = r.print_url
+ else window.location.href = r.print_url
+ closeCheckinVerify()
+ toast('Saved. Printing their form.','success')
+ loadCheckinTab(contextType, contextId)
+}
+
+// Conflicts written on the printed form, typed in by staff afterward
+function openAudConflictsModal(sid, contextId){
+ const s = (window._audSubs||{})[sid] || null
+ const cur = (s && s.conflicts) || ''
+ const overlay = document.createElement('div')
+ overlay.id = 'aud-conflicts-modal'
+ overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:9999;display:flex;align-items:center;justify-content:center;padding:20px'
+ overlay.innerHTML = `<div style="background:var(--surface);border-radius:14px;width:100%;max-width:520px;padding:20px 22px">
+  <div style="font-size:16px;font-weight:800;margin-bottom:4px">Conflicts${s?' · '+escHtml(s.submitter_name||''):''}</div>
+  <div style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px">Type in what they marked on their printed form, one per line (e.g. "Feb 13 · Dance rehearsal · out of town").</div>
+  <textarea id="aud-conflicts-text" rows="7" style="width:100%;padding:10px 12px;border:1.5px solid var(--border-md);border-radius:8px;font-family:inherit;font-size:13.5px">${escHtml(cur)}</textarea>
+  <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
+   <button class="btn btn-secondary" onclick="document.getElementById('aud-conflicts-modal').remove()">Cancel</button>
+   <button class="btn btn-primary" onclick="saveAudConflicts('${sid}','${contextId}')">Save</button></div></div>`
+ document.body.appendChild(overlay)
+ setTimeout(()=>document.getElementById('aud-conflicts-text')?.focus(), 50)
+}
+async function saveAudConflicts(sid, contextId){
+ const txt = document.getElementById('aud-conflicts-text')?.value || ''
+ const r = await api(`/api/auditions/submissions/${sid}/conflicts`, 'PUT', {conflicts: txt})
+ if(!r || r.error){ toast((r&&r.error)||'Could not save','error'); return }
+ document.getElementById('aud-conflicts-modal')?.remove()
+ toast('Conflicts saved','success')
+ if((window._audSubs||{})[sid]) window._audSubs[sid].conflicts = txt.trim()
+ const box = document.getElementById('aud-conf-'+sid)
+ if(box){ box.style.display = txt.trim() ? '' : 'none'; box.querySelector('.txt').textContent = txt.trim() }
+ const b = document.getElementById('aud-conf-btn-'+sid); if(b) b.textContent = txt.trim() ? 'Edit Conflicts' : '+ Conflicts'
 }
 
 // ── Check-in photo capture ──────────────────────────────────────────────
@@ -14671,7 +14787,7 @@ async function openCheckinPhotoModal(checkinId, contextType, contextId){
  <button type="button" onclick="flipCheckinCamera()" title="Switch camera" style="position:absolute;top:10px;right:10px;background:rgba(0,0,0,0.55);color:#fff;border:1px solid rgba(255,255,255,0.35);border-radius:999px;padding:7px 12px;font-size:12px;font-weight:700;cursor:pointer">⟲ Flip camera</button>
  </div>
  <div style="padding:16px 20px;display:flex;gap:10px" id="checkin-photo-actions">
- <button class="btn btn-secondary" style="flex:1" onclick="closeCheckinPhotoModal()">Skip</button>
+ <button class="btn btn-secondary" style="flex:1" onclick="checkinPhotoDone('${checkinId}','${contextType}','${contextId}')">Skip</button>
  <button class="btn btn-primary" style="flex:1" id="checkin-photo-capture-btn" onclick="captureCheckinPhoto('${checkinId}','${contextType}','${contextId}')" disabled>Capture</button>
  </div>
  </div>`
@@ -14705,7 +14821,7 @@ async function saveCheckinPhoto(checkinId, contextType, contextId){
  const res = await fetch(`/api/auditions/checkins/${checkinId}/photo`, {method:'POST', body:fd}).then(r=>r.json())
  if(res.error){ toast(res.error,'error') } else { toast('Photo added!','success') }
  } catch(e){ toast('Photo upload failed','error') }
- closeCheckinPhotoModal()
+ checkinPhotoDone(checkinId, contextType, contextId)
  loadCheckinTab(contextType, contextId)
  }, 'image/jpeg', 0.85)
 }
@@ -14753,6 +14869,8 @@ function copyQueueDisplayLink(url){
 }
 
 function renderAuditionList(submissions, contextId, filterStatus){
+ window._audSubs = window._audSubs || {}
+ ;(submissions||[]).forEach(x=>{ window._audSubs[x.id] = x })
  if(!submissions.length)
  return '<div style="text-align:center;padding:28px;color:var(--text-muted)"><div style="font-size:28px;margin-bottom:8px"></div><div>No submissions yet</div></div>'
  const filtered = filterStatus ? submissions.filter(s=>s.status===filterStatus): submissions
@@ -14836,6 +14954,9 @@ function renderAuditionList(submissions, contextId, filterStatus){
  <button onclick="openAuditionNotesModal('${s.id}','${contextId}')"
  style="padding:5px 10px;font-size:11px;font-weight:600;border:1.5px solid var(--border-md);border-radius:var(--radius);background:var(--surface);cursor:pointer;font-family:inherit">
  ${s.admin_notes?' Edit Notes':'+ Add Notes'}</button>
+ <button id="aud-conf-btn-${s.id}" onclick="openAudConflictsModal('${s.id}','${contextId}')"
+ style="padding:5px 10px;font-size:11px;font-weight:600;border:1.5px solid var(--border-md);border-radius:var(--radius);background:var(--surface);cursor:pointer;font-family:inherit">
+ ${s.conflicts?'Edit Conflicts':'+ Conflicts'}</button>
  <button onclick="deleteAuditionSubmission('${s.id}','${contextId}')"
  style="background:none;border:none;cursor:pointer;font-size:11px;color:var(--text-muted);padding:2px">× Remove</button>
  </div>
@@ -14845,6 +14966,7 @@ function renderAuditionList(submissions, contextId, filterStatus){
  <iframe width="100%" height="200" src="https://www.youtube.com/embed/${videoEmbed}" frameborder="0" allowfullscreen style="display:block"></iframe>
  </div>`:''}
  ${s.admin_notes?`<div style="margin-top:8px;font-size:12px;background:var(--teal-50);color:var(--teal-dark);padding:8px 10px;border-radius:6px"><strong>Notes:</strong> ${escHtml(s.admin_notes)}</div>`:''}
+ <div id="aud-conf-${s.id}" style="${s.conflicts?'':'display:none;'}margin-top:8px;font-size:12px;background:#fef3c7;color:#78350f;padding:8px 10px;border-radius:6px"><strong>Conflicts:</strong> <span class="txt" style="white-space:pre-wrap">${escHtml(s.conflicts||'')}</span></div>
  </div>`
  }).join('')
 }

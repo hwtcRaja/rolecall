@@ -45,6 +45,14 @@ body{font-family:'DM Sans',-apple-system,sans-serif;background:#f7f7f5;color:#1c
 .queue-call-hint{font-size:11px;color:#145466;font-weight:700;opacity:0;transition:opacity .1s}
 .queue-item:hover .queue-call-hint{opacity:1}
 .empty-list{text-align:center;padding:20px;color:#a8a29e;font-size:13px}
+.conf-box{margin-top:12px;background:#fef3c7;border-radius:8px;padding:10px 12px;font-size:13.5px;color:#78350f}
+.conf-box b{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.5px;margin-bottom:2px}
+.conf-text{white-space:pre-wrap}
+.mini-btn{background:none;border:none;color:#145466;font-family:inherit;font-size:12.5px;font-weight:700;cursor:pointer;padding:0;text-decoration:underline}
+.cf-overlay{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:100;display:flex;align-items:center;justify-content:center;padding:20px}
+.cf-box{background:#fff;border-radius:14px;width:100%;max-width:520px;padding:20px 22px}
+.cf-box textarea{width:100%;padding:10px 12px;border:1.5px solid #d6d3ce;border-radius:8px;font-family:inherit;font-size:14px;margin-top:10px}
+.queue-conf{font-size:10.5px;font-weight:700;background:#fef3c7;color:#92400e;padding:1px 7px;border-radius:20px;margin-left:4px}
 .login-gate{max-width:420px;margin:100px auto;text-align:center;padding:40px 30px}
 .login-gate a{display:inline-block;margin-top:16px;background:#145466;color:#fff;text-decoration:none;padding:12px 28px;border-radius:8px;font-weight:700}
 </style>
@@ -59,6 +67,7 @@ var CONTEXT_TYPE = IS_SLUG_URL ? null : pathParts[1]
 var CONTEXT_ID = IS_SLUG_URL ? pathParts[1] : pathParts[2]
 var SLUG = IS_SLUG_URL ? pathParts[1] : null
 var pollTimer = null
+var CHECKINS = []
 
 function escH(s){ var d=document.createElement('div'); d.textContent=s==null?'':String(s); return d.innerHTML }
 
@@ -150,6 +159,7 @@ function roleChips(c){
 async function refresh(){
   var checkins = await api('/api/auditions/checkins/'+CONTEXT_TYPE+'/'+CONTEXT_ID)
   if(!Array.isArray(checkins)) return
+  CHECKINS = checkins
   var called = checkins.find(function(c){ return c.status==='called' })
   var waiting = checkins.filter(function(c){ return c.status==='waiting' }).sort(function(a,b){ return a.queue_number-b.queue_number })
 
@@ -164,6 +174,10 @@ async function refresh(){
         ${roleChips(called)}
         ${linkRow(called)}
         ${called.notes?'<div class="notes-box">"'+escH(called.notes)+'"</div>':''}
+        ${called.submission_id ? (called.conflicts
+          ? '<div class="conf-box"><b>Conflicts</b><div class="conf-text">'+escH(called.conflicts)+'</div><div style="margin-top:6px"><button class="mini-btn" onclick="editConflicts(\''+called.submission_id+'\')">Edit conflicts</button></div></div>'
+          : '<div style="margin-top:12px;font-size:13px;color:#78716c">No conflicts entered yet. <button class="mini-btn" onclick="editConflicts(\''+called.submission_id+'\')">Type them in from their form</button></div>') : ''}
+        <div style="margin-top:10px"><a class="mini-btn" href="/audition-form-print/${called.id}" target="_blank">Reprint their audition form</a></div>
         <div class="action-row">
           ${waiting.length
             ? `<button class="btn-call" onclick="callNext()">Complete &amp; Call Next →</button>
@@ -187,7 +201,7 @@ async function refresh(){
         <div style="display:flex;align-items:center;gap:10px;min-width:0">
           <div class="queue-num">#${c.queue_number}</div>
           ${photoHtml}
-          <div class="queue-name">${escH(c.display_name||'')}${c.age!=null?' <span class="queue-age">(Age '+c.age+')</span>':''}${!c.submission_id?' <span class="queue-walkin">(walk-in)</span>':''}</div>
+          <div class="queue-name">${escH(c.display_name||'')}${c.age!=null?' <span class="queue-age">(Age '+c.age+')</span>':''}${!c.submission_id?' <span class="queue-walkin">(walk-in)</span>':''}${c.conflicts?' <span class="queue-conf" title="'+escH(c.conflicts)+'">Conflicts</span>':''}</div>
         </div>
         <div class="queue-call-hint">Call →</div>
       </div>`
@@ -205,6 +219,27 @@ async function callSpecific(cid){
 }
 async function markComplete(cid){
   await api('/api/auditions/checkins/'+cid+'/complete','POST',{})
+  refresh()
+}
+
+// Conflicts they wrote on the printed form, typed in from the room
+function editConflicts(sid){
+  var c = CHECKINS.find(function(x){ return x.submission_id===sid }) || {}
+  var o = document.createElement('div'); o.className = 'cf-overlay'; o.id = 'cf-modal'
+  o.innerHTML = '<div class="cf-box"><div style="font-size:16px;font-weight:800">Conflicts · '+escH(c.display_name||'')+'</div>'
+    + '<div style="font-size:12.5px;color:#78716c;margin-top:2px">Type in what they marked on their form, one per line (e.g. "Feb 13 · Dance rehearsal · out of town").</div>'
+    + '<textarea id="cf-text" rows="7">'+escH(c.conflicts||'')+'</textarea>'
+    + '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">'
+    + '<button class="btn-secondary" style="padding:12px 18px" onclick="document.getElementById(\'cf-modal\').remove()">Cancel</button>'
+    + '<button class="btn-call" style="flex:0 0 auto;padding:12px 24px;font-size:15px" onclick="saveConflicts(\''+sid+'\')">Save</button></div></div>'
+  document.body.appendChild(o)
+  setTimeout(function(){ document.getElementById('cf-text')?.focus() }, 50)
+}
+async function saveConflicts(sid){
+  var txt = document.getElementById('cf-text')?.value || ''
+  var r = await api('/api/auditions/submissions/'+sid+'/conflicts', 'PUT', {conflicts: txt})
+  if(r && r.error){ alert(r.error); return }
+  document.getElementById('cf-modal')?.remove()
   refresh()
 }
 

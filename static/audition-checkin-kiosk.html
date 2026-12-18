@@ -65,6 +65,22 @@ input{user-select:text}
 .sched-name{flex:1;font-size:15.5px;font-weight:700}
 .sched-pill{font-size:11.5px;font-weight:800;padding:4px 10px;border-radius:20px;white-space:nowrap}
 .sched-btn{padding:10px 14px;border-radius:10px;border:none;font-family:inherit;font-size:13px;font-weight:800;cursor:pointer}
+.vf-overlay{position:fixed;inset:0;background:rgba(0,0,0,0.65);z-index:160;display:flex;align-items:flex-start;justify-content:center;padding:20px 14px;overflow:auto}
+.vf-box{background:#fff;border-radius:18px;width:100%;max-width:640px;overflow:hidden}
+.vf-hdr{display:flex;align-items:center;gap:14px;padding:18px 22px;background:#145466;color:#fff}
+.vf-hdr img{width:64px;height:64px;border-radius:12px;object-fit:cover;border:2px solid rgba(255,255,255,0.5)}
+.vf-body{padding:20px 22px}
+.vf-label{display:block;font-size:12px;font-weight:700;color:#78716c;text-transform:uppercase;letter-spacing:.05em;margin-bottom:5px}
+.vf-input{width:100%;padding:13px 14px;font-size:17px;border:1.5px solid #d6d3ce;border-radius:10px;font-family:inherit;background:#fff;user-select:text}
+.vf-input:focus{outline:none;border-color:#145466}
+.vf-field{margin-bottom:14px}
+.vf-row{display:flex;gap:12px;flex-wrap:wrap}.vf-row>div{flex:1 1 200px}
+.vf-chips{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px}
+.vf-chip{display:flex;align-items:center;gap:10px;padding:11px 12px;border:1.5px solid #e7e2d9;border-radius:10px;font-size:15px;cursor:pointer;background:#fff}
+.vf-chip.on{border-color:#145466;background:#f0f8fa}
+.vf-chip input,.vf-check input{width:20px;height:20px}
+.vf-check{display:flex;align-items:center;gap:10px;font-size:15px;margin:-2px 0 14px;cursor:pointer}
+.recent-print{padding:8px 12px;border-radius:8px;border:1.5px solid #d6d3ce;background:#fff;font-family:inherit;font-size:12.5px;font-weight:700;color:#145466;cursor:pointer;white-space:nowrap}
 .login-gate a{display:inline-block;margin-top:16px;background:#145466;color:#fff;text-decoration:none;padding:12px 28px;border-radius:8px;font-weight:700}
 </style>
 </head>
@@ -81,6 +97,7 @@ var ALL_SUBMISSIONS = []
 var CHECKED_IN_IDS = new Set()
 var RECENT = [] // most-recently-checked-in-here this session, newest first
 var _camStream = null
+var FLOW_ID = null // the check-in whose photo → verify → print steps are running
 
 function escH(s){ var d=document.createElement('div'); d.textContent=s==null?'':String(s); return d.innerHTML }
 
@@ -297,6 +314,7 @@ async function doKioskCheckin(payload, displayName){
   renderRecent()
   var _sb = document.getElementById('kiosk-search'); if(_sb) _sb.value = ''
   await loadKioskData()
+  FLOW_ID = res.id
   openCamModal(res.id)
 }
 
@@ -314,7 +332,7 @@ function renderRecent(){
   if(!RECENT.length){ el.innerHTML = '<div class="empty-hint">No one yet this session</div>'; return }
   el.innerHTML = RECENT.map(function(r){
     var photoHtml = r.photo ? `<img class="recent-photo" src="${r.photo}" alt=""/>` : `<div class="recent-photo" style="display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:#a8a29e">${escH((r.name||'?').charAt(0).toUpperCase())}</div>`
-    return `<div class="recent-row">${photoHtml}<div class="recent-num">#${r.queue_number}</div><div class="recent-name">${escH(r.name||'')}</div></div>`
+    return `<div class="recent-row">${photoHtml}<div class="recent-num">#${r.queue_number}</div><div class="recent-name">${escH(r.name||'')}</div><button class="recent-print" onclick="openKioskVerify('${r.id}')">${r.printed?'Reprint form':'Verify &amp; print'}</button></div>`
   }).join('')
 }
 
@@ -338,7 +356,7 @@ async function openCamModal(checkinId){
       <button type="button" onclick="flipKioskCamera()" title="Switch camera" style="position:absolute;top:10px;right:10px;z-index:2;background:rgba(0,0,0,0.55);color:#fff;border:1px solid rgba(255,255,255,0.35);border-radius:999px;padding:8px 14px;font-size:13px;font-weight:700;cursor:pointer">⟲ Flip camera</button>
     </div>
     <div class="modal-actions" id="kiosk-cam-actions">
-      <button class="btn btn-secondary" onclick="closeCamModal()">Skip</button>
+      <button class="btn btn-secondary" onclick="kioskPhotoDone('${checkinId}')">Skip</button>
       <button class="btn btn-primary" id="kiosk-cam-capture-btn" onclick="captureKioskPhoto('${checkinId}')" disabled>Capture</button>
     </div>
   </div>`
@@ -401,8 +419,91 @@ async function saveKioskPhoto(checkinId){
         if(rec){ rec.photo = res.url; renderRecent() }
       }
     } catch(e){}
-    closeCamModal()
+    kioskPhotoDone(checkinId)
   }, 'image/jpeg', 0.85)
+}
+
+
+// ── After the photo: they check their own info, then their form prints ──
+// Same steps as the admin Check-In tab. Staff turn the screen around; the
+// auditionee fixes anything wrong and taps print. Walk-ins fill it in here,
+// which creates their audition record.
+function kioskPhotoDone(checkinId){
+  closeCamModal()
+  if(FLOW_ID === checkinId){ FLOW_ID = null; openKioskVerify(checkinId) }
+}
+function closeKioskVerify(){ document.getElementById('kiosk-verify')?.remove(); document.getElementById('kiosk-search')?.focus() }
+var VERIFY_DATA = null
+async function openKioskVerify(checkinId){
+  closeKioskVerify()
+  var d = await api('/api/auditions/checkins/'+checkinId+'/form-data')
+  if(!d || d.error){ alert((d&&d.error)||'Couldn\'t load their info'); return }
+  VERIFY_DATA = d
+  var i = d.info || {}, ask = d.ask || {}
+  function fld(id, label, val, type, ph){ return '<div class="vf-field"><label class="vf-label">'+label+'</label><input class="vf-input" id="vf-'+id+'" type="'+(type||'text')+'" value="'+escH(val||'')+'" placeholder="'+(ph||'')+'"/></div>' }
+  function chip(cls, name, on){ return '<label class="vf-chip'+(on?' on':'')+'"><input type="checkbox" class="'+cls+'" value="'+escH(name)+'" '+(on?'checked':'')+' onchange="this.parentNode.classList.toggle(\'on\',this.checked)"/>'+escH(name)+'</label>' }
+  var roles = (d.roles||[]).slice()
+  ;(i.roles_requested||[]).forEach(function(r){ if(roles.indexOf(r)<0) roles.push(r) })
+  var html = '<div class="vf-box"><div class="vf-hdr">'
+    + (d.photo ? '<img src="'+escH(d.photo)+'" alt=""/>' : '')
+    + '<div style="flex:1;min-width:0"><div style="font-size:12px;font-weight:700;opacity:.8;letter-spacing:.06em;text-transform:uppercase">#'+d.queue_number+' · '+escH(d.context_name||'')+'</div>'
+    + '<div style="font-size:22px;font-weight:800;line-height:1.2">Check your information</div>'
+    + '<div style="font-size:13.5px;opacity:.9">Please look this over and fix anything that\'s wrong. It prints on the form you\'ll bring into the audition.</div></div>'
+    + '<button onclick="closeKioskVerify()" style="background:none;border:none;color:rgba(255,255,255,.75);font-size:26px;cursor:pointer;align-self:flex-start">×</button></div>'
+    + '<div class="vf-body">'
+    + fld('name','Full name',i.submitter_name)
+    + '<div class="vf-row"><div>'+fld('email','Email',i.submitter_email,'email','name@example.com')+'</div>'
+    + ((ask.phone||i.phone) ? '<div>'+fld('phone','Phone',i.phone,'tel')+'</div>' : '') + '</div>'
+    + '<div class="vf-row"><div>'+fld('birthday','Birthday',i.birthday,'date')+'</div>'
+    + ((ask.pronouns||i.pronouns) ? '<div>'+fld('pronouns','Pronouns',i.pronouns,'text','e.g. she/her')+'</div>' : '') + '</div>'
+    + ((ask.age_check||i.is_minor!=null) ? '<label class="vf-check"><input type="checkbox" id="vf-minor" '+(i.is_minor?'checked':'')+'/>I\'m under 18</label>' : '')
+    + ((ask.roles||(i.roles_requested||[]).length) ? '<div class="vf-field"><label class="vf-label">Roles you\'re auditioning for</label><div class="vf-chips">'+roles.map(function(r){ return chip('vf-role', r, (i.roles_requested||[]).indexOf(r)>=0) }).join('')+'</div></div>' : '')
+    + ((ask.crew||i.crew_interest) ? '<div class="vf-field"><label class="vf-label">Also interested in crew?</label><div class="vf-chips">'+(d.crew_roles||[]).map(function(r){ return chip('vf-crew', r, (i.crew_roles_requested||[]).indexOf(r)>=0) }).join('')+'</div></div>' : '')
+    + (d.questions||[]).map(function(q){ return '<div class="vf-field"><label class="vf-label">'+escH(q)+'</label><textarea class="vf-input vf-q" data-q="'+escH(q)+'" rows="2" style="resize:vertical">'+escH((i.custom_answers||{})[q]||'')+'</textarea></div>' }).join('')
+    + ((ask.how_heard||i.how_heard) ? fld('heard','How did you hear about us?',i.how_heard) : '')
+    + (d.walk_in ? '<div style="font-size:13px;color:#78716c;margin-bottom:12px">You\'re a walk-in, so this creates your audition record.</div>' : '')
+    + '<div style="display:flex;gap:10px;margin-top:6px">'
+    + '<button class="btn" style="flex:0 0 auto;background:#f0eee9;color:#57534e;padding:16px 18px" onclick="closeKioskVerify()">Not now</button>'
+    + '<button class="btn btn-primary" id="vf-go" style="font-size:16px;font-weight:800" onclick="submitKioskVerify(\''+checkinId+'\')">Looks good · Print my form</button>'
+    + '</div></div></div>'
+  var overlay = document.createElement('div')
+  overlay.id = 'kiosk-verify'; overlay.className = 'vf-overlay'
+  overlay.innerHTML = html
+  document.body.appendChild(overlay)
+}
+async function submitKioskVerify(checkinId){
+  function v(id){ var el = document.getElementById('vf-'+id); return el ? el.value : undefined }
+  var box = document.getElementById('kiosk-verify')
+  var prev = (VERIFY_DATA||{}).info || {}
+  var body = {
+    submitter_name: v('name'), submitter_email: v('email'), phone: v('phone'), birthday: v('birthday'),
+    pronouns: v('pronouns'), how_heard: v('heard'),
+    roles_requested: Array.prototype.map.call(box.querySelectorAll('.vf-role:checked'), function(x){ return x.value }),
+    crew_roles_requested: Array.prototype.map.call(box.querySelectorAll('.vf-crew:checked'), function(x){ return x.value }),
+    custom_answers: {}
+  }
+  Array.prototype.forEach.call(box.querySelectorAll('.vf-q'), function(x){ body.custom_answers[x.dataset.q] = x.value })
+  var m = document.getElementById('vf-minor'); if(m) body.is_minor = m.checked
+  // anything not shown on this screen stays as it was
+  ;['phone','pronouns','how_heard'].forEach(function(k){ if(body[k]===undefined) body[k] = prev[k] })
+  if(!box.querySelector('.vf-role')) body.roles_requested = prev.roles_requested || []
+  if(!box.querySelector('.vf-crew')) body.crew_roles_requested = prev.crew_roles_requested || []
+  if(!(body.submitter_name||'').trim()){ alert('Please enter your name'); return }
+  // open the print tab during the tap so it isn't blocked as a pop-up
+  var w = window.open('', '_blank')
+  var btn = document.getElementById('vf-go'); if(btn){ btn.disabled = true; btn.textContent = 'Saving…' }
+  var r = await api('/api/auditions/checkins/'+checkinId+'/verify', 'POST', body)
+  if(!r || r.error){
+    if(w) w.close()
+    alert((r&&r.error)||'Couldn\'t save'); if(btn){ btn.disabled = false; btn.textContent = 'Looks good · Print my form' }
+    return
+  }
+  if(w) w.location.href = r.print_url
+  else window.location.href = r.print_url
+  var rec = RECENT.find(function(x){ return x.id===checkinId })
+  if(rec){ rec.printed = true; rec.name = body.submitter_name; renderRecent() }
+  closeKioskVerify()
+  loadKioskData()
 }
 
 boot()

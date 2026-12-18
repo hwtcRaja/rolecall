@@ -24888,13 +24888,137 @@ async function loadProdFoh(pid, editing){
      <button class="btn btn-secondary btn-sm" onclick="openEventDetail('${p.id}')">Open performance</button>
      ${p.roles.length && others.length ? `<button class="btn btn-secondary btn-sm" onclick="openCopyRolesDialog('${pid}','${p.id}')">Copy these role slots to other performances</button>` : ''}
      ${c.enabled && !p.past && p.signed_up > p.sent ? `<button class="btn btn-secondary btn-sm" onclick="sendProdFohNow('${pid}','${p.id}')">Send reminder now</button>` : ''}
-    </div></div>`
+     ${!p.past ? `<button class="btn btn-secondary btn-sm" onclick="pfohCustomForm('${pid}','${p.id}')">${Object.keys(p.override||{}).length?'Edit this show\'s email':'Customize email for this show'}</button>` : ''}
+     ${p.roles.length ? `<a class="btn btn-secondary btn-sm" href="/api/events/${p.id}/foh-reminder/preview" target="_blank">Preview</a>` : ''}
+    </div>
+    ${Object.keys(p.override||{}).length ? `<div style="font-size:12px;color:#6d28d9;margin-top:8px">This show's email has its own ${Object.keys(p.override).map(k=>({arrive_minutes:'arrival time',checkin:'check-in info',wear:'what to wear',parking:'parking',contact:'day-of contact',extra:'notes'})[k]).join(', ')}.</div>` : ''}
+    <div id="pfoh-custom-${p.id}"></div></div>`
  }
- box.innerHTML = reminder
+ const hm = `<div class="card" style="padding:14px 18px;margin-bottom:16px;display:flex;gap:14px;align-items:center;flex-wrap:wrap;background:#f0f8fa;border-color:#cfe6ec">
+   <div style="flex:1;min-width:240px"><div style="font-size:14px;font-weight:800">House Manager</div>
+    <div style="font-size:12.5px;color:var(--text-muted)">Show night: live check-in, seat map, door sales, volunteer sign-in, and the usher scanner link.</div></div>
+   <a class="btn btn-primary btn-sm" href="/house" target="_blank">Open House Manager</a></div>`
+ box.innerHTML = hm + reminder + (upcoming.length ? prodFohRolesCard(pid, upcoming) : '')
   + (perfs.length ? '' : `<div class="card" style="padding:24px;text-align:center;color:var(--text-muted);font-size:13px">No performances on the calendar yet. Add the show dates to the calendar as Performance events and they'll show up here.</div>`)
   + upcoming.map(perfCard).join('')
   + (past.length ? `<details style="margin-top:6px"><summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--text-muted);margin-bottom:8px">Past performances (${past.length})</summary>${past.map(perfCard).join('')}</details>` : '')
 }
+
+// Role slots for the whole run: one list, applied to every upcoming performance
+function prodFohRolesCard(pid, upcoming){
+ const by = {}
+ upcoming.forEach(p=>p.roles.forEach(r=>{
+   const k = r.name.trim().toLowerCase()
+   const x = by[k] = by[k] || {name:r.name, slots:new Set(), desc:r.description, time:r.block_time, timeEnd:r.block_time_end, training:r.training, count:0, filled:0, total:0}
+   x.slots.add(r.slots); x.count++; x.filled += r.people.length; x.total += r.slots
+ }))
+ const roles = Object.values(by)
+ window._pfohRoles = window._pfohRoles || {}; window._pfohRoles[pid] = by
+ const n = upcoming.length
+ const t12 = t => { if(!t) return ''; const [h,m] = t.split(':').map(Number); return ((h%12)||12)+(m?':'+String(m).padStart(2,'0'):'')+(h>=12?' PM':' AM') }
+ const rows = roles.map(r=>{
+   const k = r.name.trim().toLowerCase().replace(/'/g,"\\'")
+   const sl = r.slots.size===1 ? [...r.slots][0]+' per show' : 'varies by show'
+   return `<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:9px 0;border-top:1px solid var(--border)" id="pfohrole-${pid}-${btoa(unescape(encodeURIComponent(r.name))).replace(/[^a-z0-9]/gi,'')}">
+     <div style="flex:1;min-width:200px">
+      <div style="font-size:13.5px;font-weight:800">${escHtml(r.name)} <span style="font-weight:600;color:var(--text-muted);font-size:12px">· ${sl}${r.time?' · arrive '+t12(r.time):''}${r.training?' · training required':''}</span></div>
+      ${r.desc?`<div style="font-size:12px;color:var(--text-muted)">${escHtml(r.desc)}</div>`:''}
+      <div style="font-size:11.5px;color:var(--text-muted)">${r.filled} of ${r.total} spots filled${r.count<n?` · on ${r.count} of ${n} performances`:''}</div>
+     </div>
+     <div style="display:flex;gap:6px">
+      ${r.count<n?`<button class="btn btn-secondary btn-sm" onclick="pfohRoleSave('${pid}','${k}','POST')">Add to the other ${n-r.count}</button>`:''}
+      <button class="btn btn-secondary btn-sm" onclick="pfohRoleForm('${pid}','${k}')">Edit</button>
+      <button class="btn btn-secondary btn-sm" style="color:#b91c1c" onclick="pfohRoleDelete('${pid}','${k}')">Remove</button>
+     </div></div>`
+ }).join('')
+ return `<div class="card" style="padding:16px 18px;margin-bottom:16px">
+   <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+    <div><div style="font-size:14px;font-weight:800">Role slots</div>
+     <div style="font-size:12.5px;color:var(--text-muted)">Added to all ${n} upcoming performance${n===1?'':'s'}. Change one performance on its own from its event page.</div></div>
+    <button class="btn btn-primary btn-sm" onclick="pfohRoleForm('${pid}','')">+ Add a role</button>
+   </div>
+   <div id="pfoh-roleform-${pid}"></div>
+   <div style="margin-top:8px">${rows || '<div style="font-size:12.5px;color:var(--text-muted);padding:8px 0">No roles yet. Add House Manager, Ushers, Concessions and so on, and they go on every performance.</div>'}</div>
+  </div>`
+}
+function pfohRoleForm(pid, key){
+ const r = key ? (window._pfohRoles[pid]||{})[key] : null
+ const el = document.getElementById('pfoh-roleform-'+pid); if(!el) return
+ const inp = 'padding:7px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;width:100%;box-sizing:border-box'
+ el.innerHTML = `<div style="background:var(--bg);border:1.5px solid var(--border);border-radius:var(--radius);padding:14px;margin-top:12px">
+   ${r?'':`<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">${['House Manager','Usher','Concessions','Ticket Scanning','Box Office'].map(x=>`<button type="button" class="btn btn-secondary btn-sm" style="font-size:11px;padding:3px 10px" onclick="document.getElementById('pfr-name-${pid}').value='${x}'">${x}</button>`).join('')}</div>`}
+   <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+    <div class="form-group" style="margin:0;flex:2;min-width:150px"><label style="font-size:11px">Role *</label><input id="pfr-name-${pid}" value="${escHtml(r?r.name:'')}" placeholder="e.g. Usher" style="${inp}"/></div>
+    <div class="form-group" style="margin:0;width:110px"><label style="font-size:11px">Spots per show *</label><input type="number" id="pfr-slots-${pid}" min="1" value="${r?([...r.slots][0]||1):1}" style="${inp}"/></div>
+    <div class="form-group" style="margin:0;width:120px"><label style="font-size:11px">Arrive by (optional)</label><input type="time" id="pfr-time-${pid}" value="${r?(r.time||''):''}" style="${inp}"/></div>
+   </div>
+   <div class="form-group" style="margin:10px 0 0"><label style="font-size:11px">Notes (shown at sign-up and in the reminder)</label><input id="pfr-desc-${pid}" value="${escHtml(r?(r.desc||''):'')}" placeholder="What this role does" style="${inp}"/></div>
+   <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted);margin:10px 0;cursor:pointer"><input type="checkbox" id="pfr-train-${pid}" ${(!r||r.training)?'checked':''} style="accent-color:var(--teal-400)"/>Require FOH Support Training to sign up</label>
+   <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:10px">${r?'Changes apply to every upcoming performance that has this role. People already signed up stay signed up.':'Leave "Arrive by" blank to use the default arrival time from the reminder settings.'}</div>
+   <div style="display:flex;gap:6px"><button class="btn btn-primary btn-sm" onclick="pfohRoleSave('${pid}','${key}','${r?'PUT':'POST'}',true)">${r?'Save for every performance':'Add to every performance'}</button>
+    <button class="btn btn-secondary btn-sm" onclick="document.getElementById('pfoh-roleform-${pid}').innerHTML=''">Cancel</button></div>
+  </div>`
+ document.getElementById('pfr-name-'+pid)?.focus()
+}
+async function pfohRoleSave(pid, key, method, fromForm){
+ const r = key ? (window._pfohRoles[pid]||{})[key] : null
+ let body
+ if(fromForm){
+   const g = id => document.getElementById(id+'-'+pid)
+   const name = g('pfr-name').value.trim(); if(!name){ toast('Enter a role name','error'); return }
+   body = {name: r ? r.name : name, new_name: name, slots: g('pfr-slots').value, block_time: g('pfr-time').value, description: g('pfr-desc').value, requires_foh_training: g('pfr-train').checked}
+   if(r) body.block_time_end = r.timeEnd || ''
+ } else {
+   body = {name: r.name, slots: [...r.slots][0]||1, block_time: r.time||'', block_time_end: r.timeEnd||'', description: r.desc||'', requires_foh_training: r.training}
+ }
+ const res = await api(`/api/productions/${pid}/foh/roles`, method, body)
+ if(!res || res.error){ toast((res&&res.error)||'Could not save','error'); return }
+ toast(method==='PUT' ? `Updated on ${res.changed} performance${res.changed===1?'':'s'}` : (res.changed ? `Added to ${res.changed} performance${res.changed===1?'':'s'}` : 'Every performance already has that role'),'success')
+ loadProdFoh(pid)
+}
+async function pfohRoleDelete(pid, key){
+ const r = (window._pfohRoles[pid]||{})[key]; if(!r) return
+ if(!confirm(`Remove ${r.name} from every upcoming performance? Performances where someone is already signed up for it keep it.`)) return
+ const res = await api(`/api/productions/${pid}/foh/roles?name=${encodeURIComponent(r.name)}`, 'DELETE')
+ if(!res || res.error){ toast((res&&res.error)||'Could not remove','error'); return }
+ toast(`Removed from ${res.changed}`+(res.skipped.length?`; kept on ${res.skipped.length} with sign-ups`:''), 'success')
+ loadProdFoh(pid)
+}
+
+
+// One performance's own wording for parts of the reminder email
+function pfohCustomForm(pid, eid){
+ const d = (window._prodFoh||{})[pid]; if(!d) return
+ const p = d.performances.find(x=>x.id===eid); const el = document.getElementById('pfoh-custom-'+eid); if(!p || !el) return
+ const c = Object.assign({}, d.config, p.override||{}), ov = p.override||{}
+ const mark = k => k in ov ? ' <span style="color:#6d28d9;font-weight:700">· changed for this show</span>' : ''
+ const ta = (k, label) => `<div class="form-group" style="margin:0 0 10px"><label style="font-size:11px">${label}${mark(k)}</label><textarea id="pfc-${k}-${eid}" rows="2" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px">${escHtml(c[k]||'')}</textarea></div>`
+ el.innerHTML = `<div style="background:#faf5ff;border:1.5px solid #e9d5ff;border-radius:var(--radius);padding:14px;margin-top:12px">
+   <div style="font-size:13px;font-weight:800;margin-bottom:2px">Reminder email for ${escHtml(formatDate(p.date))}${p.start?' · '+escHtml(p.start):''}</div>
+   <div style="font-size:12px;color:var(--text-muted);margin-bottom:12px">Change only what's different for this performance. Anything you leave as is keeps following the show's settings.</div>
+   <div class="form-group" style="margin:0 0 10px;width:220px"><label style="font-size:11px">Arrive this many minutes early${mark('arrive_minutes')}</label><input type="number" id="pfc-arrive_minutes-${eid}" min="0" max="480" value="${c.arrive_minutes}"/></div>
+   ${ta('checkin','When you get there')}${ta('wear','What to wear')}${ta('parking','Parking')}${ta('contact','Questions on the day')}${ta('extra','Good to know')}
+   <div style="display:flex;gap:6px;flex-wrap:wrap">
+    <button class="btn btn-primary btn-sm" onclick="pfohCustomSave('${pid}','${eid}')">Save for this show</button>
+    ${Object.keys(ov).length?`<button class="btn btn-secondary btn-sm" onclick="pfohCustomReset('${pid}','${eid}')">Use the show's settings again</button>`:''}
+    <button class="btn btn-secondary btn-sm" onclick="document.getElementById('pfoh-custom-${eid}').innerHTML=''">Cancel</button>
+   </div></div>`
+}
+async function pfohCustomSave(pid, eid){
+ const body = {}
+ ;['arrive_minutes','checkin','wear','parking','contact','extra'].forEach(k=>{ const f = document.getElementById(`pfc-${k}-${eid}`); if(f) body[k] = f.value })
+ const r = await api(`/api/events/${eid}/foh-reminder/override`, 'PUT', body)
+ if(!r || r.error){ toast((r&&r.error)||'Could not save','error'); return }
+ toast(Object.keys(r.override||{}).length ? 'Saved for this show' : 'Nothing differs from the show\'s settings, so it uses those','success')
+ loadProdFoh(pid)
+}
+async function pfohCustomReset(pid, eid){
+ const r = await api(`/api/events/${eid}/foh-reminder/override`, 'DELETE')
+ if(!r || r.error){ toast((r&&r.error)||'Could not reset','error'); return }
+ toast('Back to the show\'s settings','success')
+ loadProdFoh(pid)
+}
+
 async function saveProdFoh(pid){
  const v = k => document.getElementById(`pfoh-${k}-${pid}`)
  const body = {enabled: v('enabled').checked, hours_before: v('hours_before').value, arrive_minutes: v('arrive_minutes').value, role_notes: v('role_notes').checked}
@@ -41342,7 +41466,6 @@ async function loadTicketsTab(pid){
     + '<div style="font-size:15px;font-weight:700;margin-right:auto">Performances</div>'
     + menu('tk-night-'+pid, 'Show night', [
         mi('', 'Door scanner', 'Scan tickets at the door (phone or handheld scanner)', '/tickets/scan'),
-        mi('', 'House Manager', 'Live check-in, seat map, door sales, volunteers', '/house'),
         mi('', 'Find a cast family', 'If a child backstage needs a parent: who’s in the audience, their seats, Call/Text', '/shows/families'),
         mi("openProductionSales('"+pid+"')", 'Concessions &amp; sales', 'Square sales at each performance: concessions, merch, raffle'),
         mi("openSquareItemLookup('')", 'Square item lookup', 'Which of several same-named Square items actually sold'),

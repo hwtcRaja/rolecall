@@ -14491,6 +14491,7 @@ function renderCheckinTab(root, contextType, contextId, checkins, submissions, d
     <button class="btn btn-secondary btn-sm" onclick="copyQueueDisplayLink('${queueUrl}')" title="Or just open ${window.location.host}/tv on the TV — it shows today's audition automatically">Copy Lobby Display Link</button>
     <button class="btn btn-secondary btn-sm" onclick="copyQueueDisplayLink('${kioskUrl}')">Copy Check-In Kiosk Link</button>
     <button class="btn btn-secondary btn-sm" onclick="copyQueueDisplayLink('${roomControlUrl}')">Copy Room Control Link</button>
+    <a class="btn btn-secondary btn-sm" href="/audition-board/${contextType}/${contextId}" target="_blank" title="Drag auditionee photos into role columns">Open Casting Board</a>
     <button class="btn btn-primary" onclick="callNextCheckin('${contextType}','${contextId}')" ${waiting.length?'':'disabled style="opacity:0.5"'}>${called?'Complete & Call Next':'Call Next'}</button>
    </div>
   </div>

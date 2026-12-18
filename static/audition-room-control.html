@@ -110,7 +110,7 @@ async function boot(){
         <div class="topbar-title">Audition Room Control</div>
         <div class="topbar-sub" id="room-ctx-name"></div>
       </div>
-      <div class="topbar-user">${escH(me.user.name||me.user.email||'')} &middot; <a href="/">Back to RoleCall</a></div>
+      <div class="topbar-user"><a href="/audition-board/${CONTEXT_TYPE}/${CONTEXT_ID}" target="_blank">Casting Board</a> &middot; ${escH(me.user.name||me.user.email||'')} &middot; <a href="/">Back to RoleCall</a></div>
     </div>
     <div class="wrap">
       <div class="grid">

@@ -1231,6 +1231,14 @@ def init_db():
         # the printed audition form.
         "ALTER TABLE audition_checkins ADD COLUMN IF NOT EXISTS verified_at TIMESTAMP",
         "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS conflicts TEXT",
+        # Database copies of uploaded images, so they survive deploys even
+        # when the GitHub upload fails; see store_image_copy.
+        """CREATE TABLE IF NOT EXISTS stored_images (
+            name TEXT PRIMARY KEY,
+            data BYTEA NOT NULL,
+            mime TEXT,
+            size INTEGER,
+            created_at TIMESTAMP DEFAULT NOW())""",
         # Casting board: one JSON document per audition (role columns,
         # marks, the director's notes); see audition_board_op.
         """CREATE TABLE IF NOT EXISTS audition_boards (
@@ -11419,9 +11427,15 @@ def _board_people(conn, context_type, context_id):
             photo = hu
         try: answers = json.loads(s.get('custom_answers') or '{}')
         except Exception: answers = {}
+        # served through /api/auditions/photo, which finds the file wherever
+        # it actually lives; the v= part changes when the photo does
+        photo_src = None
+        if photo:
+            import hashlib
+            photo_src = f"/api/auditions/photo/{s['id']}?v=" + hashlib.md5(photo.encode()).hexdigest()[:8]
         out.append({
             'id': s['id'], 'name': s.get('submitter_name') or '', 'age': compute_age(s.get('birthday')) if s.get('birthday') else None,
-            'minor': bool(s.get('is_minor')), 'pronouns': s.get('pronouns') or '', 'photo': photo or None,
+            'minor': bool(s.get('is_minor')), 'pronouns': s.get('pronouns') or '', 'photo': photo_src,
             'number': c.get('queue_number'), 'checkin_id': c.get('id'), 'checked_in': bool(c),
             'roles': [r for r in _aud_json_list(s.get('roles_requested')) if r],
             'crew': [r for r in _aud_json_list(s.get('crew_roles_requested')) if r] if s.get('crew_interest') else [],
@@ -11431,6 +11445,89 @@ def _board_people(conn, context_type, context_id):
             'email': s.get('submitter_email') or '', 'phone': s.get('phone') or '',
         })
     return out
+
+
+def _aud_photo_bytes(url):
+    """Finds an audition photo wherever it actually lives. Uploads go to the
+    GitHub repo (and so into static/images on the next deploy), or straight
+    to static/images when GitHub was unavailable, which Railway clears on
+    every deploy. Returns (bytes, mimetype) or (None, reason)."""
+    import mimetypes
+    url = (url or '').strip()
+    if not url:
+        return None, 'no photo'
+    name = None
+    gh_path = None
+    m = re.match(r'^https://raw\.githubusercontent\.com/([^/]+/[^/]+)/([^/]+)/(.+)$', url)
+    if m:
+        gh_path = m.group(3)
+        if gh_path.startswith('static/images/'):
+            name = gh_path[len('static/images/'):]
+    elif url.startswith('/static/images/'):
+        name = url[len('/static/images/'):]
+        gh_path = 'static/images/' + name
+    elif url.startswith('http'):
+        return None, 'external'
+    if name:
+        name = secure_filename(name.split('?')[0])
+        local = os.path.join(app.static_folder, 'images', name)
+        if os.path.isfile(local):
+            with open(local, 'rb') as fp:
+                return fp.read(), mimetypes.guess_type(name)[0] or 'image/jpeg'
+        data, mime = _stored_image_lookup(name)
+        if data is not None:
+            return data, mime
+        return None, 'missing (not on the server, in the database, or in GitHub)'
+    if gh_path:
+        token = os.environ.get('GITHUB_TOKEN', '')
+        repo = os.environ.get('GITHUB_REPO', 'hwtcRaja/rolecall')
+        branch = os.environ.get('GITHUB_BRANCH', 'main')
+        try:
+            hdr = {'Accept': 'application/vnd.github.raw'}
+            if token: hdr['Authorization'] = f'token {token}'
+            r = requests.get(f'https://api.github.com/repos/{repo}/contents/{gh_path}?ref={branch}', headers=hdr, timeout=10)
+            if r.status_code == 200 and r.content:
+                data = r.content
+                if name:   # keep a copy so the next request is instant
+                    try:
+                        with open(os.path.join(app.static_folder, 'images', name), 'wb') as fp: fp.write(data)
+                    except Exception: pass
+                return data, mimetypes.guess_type(gh_path)[0] or 'image/jpeg'
+            return None, f'github {r.status_code}'
+        except Exception as e:
+            return None, f'github error: {e}'
+    return None, 'not found'
+
+
+@app.route('/api/auditions/photo/<sid>', methods=['GET'])
+def audition_photo(sid):
+    """An auditionee's photo for the casting board: their check-in photo if
+    there is one, else their uploaded headshot. 404 means show their initial."""
+    from flask import Response, redirect
+    conn = get_db()
+    try:
+        s = fetchone(conn, 'SELECT context_type, context_id, headshot_file_url, headshot_url FROM audition_submissions WHERE id=%s', (sid,))
+        if not s: return jsonify({'error': 'Not found'}), 404
+        err = _require_audition_staff_auth(s['context_type'], s['context_id'])
+        if err: return err
+        ci = fetchone(conn, """SELECT checkin_photo_url FROM audition_checkins WHERE submission_id=%s AND checkin_photo_url IS NOT NULL
+            ORDER BY checked_in_at DESC LIMIT 1""", (sid,))
+    finally:
+        conn.close()
+    tried = []
+    for u in [(ci or {}).get('checkin_photo_url'), s.get('headshot_file_url'), s.get('headshot_url')]:
+        if not u: continue
+        data, why = _aud_photo_bytes(u)
+        if data:
+            resp = Response(data, mimetype=why)
+            resp.headers['Cache-Control'] = 'private, max-age=3600'
+            return resp
+        if why == 'external' and re.search(r'\.(jpe?g|png|webp|gif)(\?|$)', u, re.I):
+            return redirect(u)
+        tried.append(why)
+    resp = jsonify({'error': 'No photo', 'tried': tried})
+    resp.status_code = 404
+    return resp
 
 
 @app.route('/api/auditions/board/<context_type>/<context_id>', methods=['GET'])
@@ -51618,9 +51715,144 @@ def delete_registration(pid, rid):
 
 # ── Program cover image upload ────────────────────────────────────────────────
 
+# ── Uploaded images that survive deploys ────────────────────────────────
+# Uploads are committed to the GitHub repo, so they land in static/images
+# with the next deploy. If that GitHub upload fails (expired or missing
+# token, GitHub down), the image used to be written only to this server's
+# disk, which Railway wipes on every deploy, and the photo broke. Now every
+# uploaded image also keeps a copy in the database, and a request for a
+# /static/images/ file that isn't on disk is answered from that copy (or
+# fetched from the repo), so it shows whether or not a deploy has happened.
+
+STORED_IMAGE_EXTS = {'jpg', 'jpeg', 'png', 'gif', 'webp'}
+STORED_IMAGE_MAX_BYTES = 12 * 1024 * 1024
+
+
+def store_image_copy(name, data):
+    """Keeps a database copy of an uploaded image (images only, not video)."""
+    try:
+        name = secure_filename(name or '')
+        ext = os.path.splitext(name)[1].lower().lstrip('.')
+        if not name or ext not in STORED_IMAGE_EXTS or not data or len(data) > STORED_IMAGE_MAX_BYTES:
+            return False
+        import mimetypes
+        conn = get_db()
+        try:
+            execute(conn, """INSERT INTO stored_images (name, data, mime, size) VALUES (%s,%s,%s,%s)
+                ON CONFLICT (name) DO UPDATE SET data=EXCLUDED.data, mime=EXCLUDED.mime, size=EXCLUDED.size, created_at=NOW()""",
+                (name, psycopg2.Binary(data), mimetypes.guess_type(name)[0] or 'image/jpeg', len(data)))
+            conn.commit()
+        finally:
+            conn.close()
+        return True
+    except Exception as e:
+        app.logger.warning(f'stored image copy failed for {name}: {e}')
+        return False
+
+
+def _stored_image_lookup(name):
+    """(bytes, mime) for an image missing from disk: the database copy, else
+    the GitHub repo. A found file is written back to disk for next time."""
+    name = secure_filename(name or '')
+    if not name:
+        return None, None
+    data, mime = None, None
+    try:
+        conn = get_db()
+        try:
+            row = fetchone(conn, 'SELECT data, mime FROM stored_images WHERE name=%s', (name,))
+        finally:
+            conn.close()
+        if row and row.get('data') is not None:
+            data, mime = bytes(row['data']), row.get('mime') or 'image/jpeg'
+    except Exception as e:
+        app.logger.warning(f'stored image lookup failed for {name}: {e}')
+    if data is None:
+        token = os.environ.get('GITHUB_TOKEN', '')
+        repo = os.environ.get('GITHUB_REPO', 'hwtcRaja/rolecall')
+        branch = os.environ.get('GITHUB_BRANCH', 'main')
+        try:
+            hdr = {'Accept': 'application/vnd.github.raw'}
+            if token: hdr['Authorization'] = f'token {token}'
+            r = requests.get(f'https://api.github.com/repos/{repo}/contents/static/images/{name}?ref={branch}', headers=hdr, timeout=10)
+            if r.status_code == 200 and r.content:
+                import mimetypes
+                data, mime = r.content, mimetypes.guess_type(name)[0] or 'image/jpeg'
+                store_image_copy(name, data)
+        except Exception as e:
+            app.logger.warning(f'github image fetch failed for {name}: {e}')
+    if data is not None:
+        try:
+            with open(os.path.join(app.static_folder, 'images', name), 'wb') as fp:
+                fp.write(data)
+        except Exception:
+            pass
+    return data, mime
+
+
+@app.before_request
+def _serve_missing_static_image():
+    p = request.path or ''
+    if not p.startswith('/static/images/') or request.method not in ('GET', 'HEAD'):
+        return None
+    name = p[len('/static/images/'):]
+    if '/' in name or not name:
+        return None
+    if os.path.isfile(os.path.join(app.static_folder, 'images', name)):
+        return None                       # normal static file, served as usual
+    data, mime = _stored_image_lookup(name)
+    if data is None:
+        return None                       # falls through to the usual 404
+    from flask import Response
+    resp = Response(data, mimetype=mime)
+    resp.headers['Cache-Control'] = 'public, max-age=86400'
+    return resp
+
+
+@app.route('/api/admin/image-storage-check', methods=['GET'])
+def image_storage_check():
+    """Why uploads might be landing on the server's disk instead of GitHub:
+    is GITHUB_TOKEN set, can it see the repo, can it write, is the repo
+    private (which breaks raw.githubusercontent.com links in browsers)."""
+    if session.get('role') != 'admin':
+        return jsonify({'error': 'Admins only'}), 403
+    token = os.environ.get('GITHUB_TOKEN', '')
+    repo = os.environ.get('GITHUB_REPO', 'hwtcRaja/rolecall')
+    out = {'repo': repo, 'branch': os.environ.get('GITHUB_BRANCH', 'main'), 'token_set': bool(token)}
+    if token:
+        try:
+            r = requests.get(f'https://api.github.com/repos/{repo}', headers={'Authorization': f'token {token}',
+                             'Accept': 'application/vnd.github.v3+json'}, timeout=10)
+            out['github_status'] = r.status_code
+            if r.status_code == 200:
+                j = r.json()
+                out['repo_private'] = j.get('private')
+                out['can_write'] = bool((j.get('permissions') or {}).get('push'))
+            else:
+                out['github_message'] = (r.json() or {}).get('message') if r.headers.get('content-type', '').startswith('application/json') else r.text[:200]
+        except Exception as e:
+            out['github_error'] = str(e)
+    conn = get_db()
+    try:
+        row = fetchone(conn, 'SELECT COUNT(*) AS n, COALESCE(SUM(size),0) AS bytes FROM stored_images')
+        out['stored_copies'] = int(row['n']); out['stored_mb'] = round(int(row['bytes']) / 1048576, 1)
+    finally:
+        conn.close()
+    if not token or out.get('github_status') != 200 or not out.get('can_write'):
+        out['verdict'] = 'GitHub uploads are failing, so new images were only saved on the server (wiped by each deploy). They now also keep a database copy; fix GITHUB_TOKEN in Railway to restore GitHub uploads.'
+    elif out.get('repo_private'):
+        out['verdict'] = 'The repo is private, so raw.githubusercontent.com image links will not load in browsers.'
+    else:
+        out['verdict'] = 'GitHub uploads look healthy.'
+    return jsonify(out)
+
+
 def upload_image_to_github(filename, file_bytes):
     """Upload an image to GitHub repo and return the raw URL. Falls back to local if no token."""
     import base64 as _b64
+    # a database copy first, so the image survives even if GitHub fails
+    # and the caller falls back to the server's (temporary) disk
+    store_image_copy(filename, file_bytes)
     GITHUB_TOKEN = os.environ.get('GITHUB_TOKEN', '')
     GITHUB_REPO = os.environ.get('GITHUB_REPO', 'hwtcRaja/rolecall')
     GITHUB_BRANCH = os.environ.get('GITHUB_BRANCH', 'main')

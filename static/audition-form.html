@@ -844,11 +844,27 @@ function collectAuditionFormPayload(){
   }
 }
 
+// A submission has to come with something to audition with: a booked
+// in-person time or at least one video/link (when the show offers either).
+function auditionChoiceMissing(payload){
+  var s = SETTINGS || {}
+  var hasSlots = !!(s.allow_slots && (s.slots||[]).length)
+  var hasVideo = s.allow_video_link!==false
+  if(!hasSlots && !hasVideo) return ''
+  if(payload.slot_id || (payload.media||[]).length) return ''
+  if(EDIT_MODE && s.virtual_closed) return ''
+  if(hasSlots && hasVideo) return s.virtual_closed ? 'Please pick an in-person audition time.' : 'Please pick an in-person audition time or add at least one audition video or link.'
+  if(hasSlots) return 'Please pick an audition time.'
+  return 'Please add at least one audition video or link.'
+}
+
 async function submitAudition(){
   var statusEl = document.getElementById('submit-status')
   if(MEDIA.some(function(m){ return m.uploading })){ statusEl.textContent = 'Please wait for your videos to finish uploading.'; statusEl.className = 'status-msg error'; return }
   var payload = collectAuditionFormPayload()
   if(!payload.submitter_name){ statusEl.textContent = 'Please enter your name.'; statusEl.className = 'status-msg error'; return }
+  var _miss = auditionChoiceMissing(payload)
+  if(_miss){ statusEl.textContent = _miss; statusEl.className = 'status-msg error'; return }
   payload.context_type = CONTEXT_TYPE
   payload.context_id = CONTEXT_ID
 
@@ -1101,6 +1117,8 @@ async function saveAuditionEdits(){
   var statusEl = document.getElementById('submit-status')
   var payload = collectAuditionFormPayload()
   if(!payload.submitter_name){ statusEl.textContent = 'Please enter your name.'; statusEl.className = 'status-msg error'; return }
+  var _miss = auditionChoiceMissing(payload)
+  if(_miss){ statusEl.textContent = _miss; statusEl.className = 'status-msg error'; return }
   payload.context_type = CONTEXT_TYPE
   payload.context_id = CONTEXT_ID
   payload.passphrase = EDIT_PASSPHRASE

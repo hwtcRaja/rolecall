@@ -1231,6 +1231,15 @@ def init_db():
         # the printed audition form.
         "ALTER TABLE audition_checkins ADD COLUMN IF NOT EXISTS verified_at TIMESTAMP",
         "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS conflicts TEXT",
+        # Casting board: one JSON document per audition (role columns,
+        # marks, the director's notes); see audition_board_op.
+        """CREATE TABLE IF NOT EXISTS audition_boards (
+            context_type TEXT NOT NULL,
+            context_id TEXT NOT NULL,
+            data TEXT NOT NULL DEFAULT '{}',
+            updated_at TIMESTAMP DEFAULT NOW(),
+            updated_by TEXT,
+            PRIMARY KEY (context_type, context_id))""",
         # ── Studio After Dark: monthly volunteer lottery event ──────────────
         # One row per monthly occurrence (first Saturday). Tracks the whole
         # lifecycle as a simple status string rather than a scheduler, since
@@ -10562,7 +10571,7 @@ def save_audition_settings(context_type, context_id):
         import re as _re
         page_slug = _re.sub(r'[^a-z0-9]+', '-', (d.get('page_slug') or '').lower()).strip('-')[:60]
         if page_slug:
-            if page_slug in ('schedule', 'queue', 'checkin', 'room-control'):
+            if page_slug in ('schedule', 'queue', 'checkin', 'room-control', 'board'):
                 conn.close()
                 return jsonify({'error': f'"{page_slug}" can\'t be used as a page link.'}), 400
             taken = fetchone(conn, "SELECT 1 AS x FROM audition_settings WHERE page_slug=%s AND NOT (context_id=%s AND context_type=%s)",
@@ -11265,7 +11274,10 @@ def audition_form_print(cid):
     nowrap = request.args.get('noprint') == '1'
     page = f'''<!DOCTYPE html><html><head><meta charset="utf-8"><title>Audition Form · {E(name)}</title>
 <style>
-@page {{ size: letter; margin: 0.45in; }}
+/* zero page margin = no room for the browser's date/URL header and footer;
+   the sheet carries its own margin instead */
+@page {{ size: letter; margin: 0; }}
+@media print {{ html, body {{ margin: 0; padding: 0; }} .sheet {{ padding: 0.4in 0.5in 0.3in; max-width: none; }} }}
 * {{ box-sizing: border-box; }}
 body {{ font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; color: #111; font-size: 10.5pt; margin: 0; }}
 .sheet {{ max-width: 7.6in; margin: 0 auto; }}
@@ -11275,7 +11287,7 @@ body {{ font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; co
 .top .who {{ flex: 1; min-width: 0; }}
 .org {{ display: flex; align-items: center; gap: 12px; font-size: 8.5pt; color: #145466; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }}
 .org img {{ height: 0.55in; max-width: 2in; object-fit: contain; }}
-.org .lbl {{ border-left: 1.5px solid #145466; padding-left: 12px; line-height: 1.35; }}
+.org .lbl {{ border-left: 1.5px solid #145466; padding-left: 12px; line-height: 1.35; font-size: 11pt; }}
 h1 {{ font-size: 20pt; margin: 6px 0 2px; line-height: 1.1; }}
 .show-name {{ font-size: 11pt; color: #444; }}
 .num {{ text-align: center; border: 2.5px solid #111; border-radius: 10px; padding: 4px 10px; min-width: 0.9in; }}
@@ -11293,15 +11305,15 @@ table.info td {{ padding: 3px 0; word-break: break-word; }}
 .pill.crew {{ border-color: #777; color: #444; }}
 .qa {{ margin-bottom: 5px; }} .q {{ font-size: 8.5pt; color: #555; }} .a {{ white-space: pre-wrap; }}
 .muted {{ color: #888; }}
-.panel {{ border: 1.5px dashed #999; border-radius: 8px; min-height: 1.6in; height: 100%; padding: 6px 8px; font-size: 8pt; color: #777; text-transform: uppercase; letter-spacing: .05em; font-weight: 700; }}
+.panel {{ border: 1.5px dashed #999; border-radius: 8px; min-height: 1.4in; height: 100%; padding: 6px 8px; font-size: 8pt; color: #777; text-transform: uppercase; letter-spacing: .05em; font-weight: 700; }}
 .conf {{ border-top: 2.5px solid #145466; margin-top: 10px; padding-top: 6px; }}
 .cals, .legend, .sched {{ break-inside: avoid; }}
-.cals {{ display: flex; flex-wrap: wrap; gap: 12px; }}
-.month {{ width: 2.35in; }}
+.cals {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.15in; }}
+.month {{ min-width: 0; }}
 .mname {{ font-weight: 800; font-size: 9.5pt; margin-bottom: 2px; }}
 table.cal {{ border-collapse: collapse; width: 100%; table-layout: fixed; }}
 table.cal th {{ font-size: 7pt; color: #666; padding: 1px 0; }}
-table.cal td {{ border: 1px solid #bbb; height: 0.25in; vertical-align: top; padding: 1px 2px; }}
+table.cal td {{ border: 1px solid #bbb; height: 0.22in; vertical-align: top; padding: 1px 2px; }}
 table.cal td.empty {{ border: none; }}
 table.cal td.reh {{ background: #d9e9ee; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
 table.cal td.show {{ background: #145466; color: #fff; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
@@ -11312,7 +11324,7 @@ table.cal td.show {{ background: #145466; color: #fff; -webkit-print-color-adjus
 .sched {{ columns: 2; column-gap: 18px; font-size: 8.5pt; margin: 4px 0 6px; }} .sl {{ break-inside: avoid; margin-bottom: 1px; }}
 table.lines {{ border-collapse: collapse; width: 100%; margin-top: 4px; }}
 table.lines th {{ text-align: left; font-size: 8pt; text-transform: uppercase; letter-spacing: .05em; color: #555; padding: 2px 4px; border-bottom: 1px solid #999; }}
-table.lines td {{ border-bottom: 1px solid #bbb; height: 0.27in; }}
+table.lines td {{ border-bottom: 1px solid #bbb; height: 0.26in; }}
 .sign {{ display: flex; gap: 24px; margin-top: 10px; font-size: 8.5pt; color: #555; }}
 .sign div {{ flex: 1; border-top: 1px solid #555; padding-top: 2px; }}
 .foot {{ margin-top: 8px; font-size: 7.5pt; color: #888; display: flex; justify-content: space-between; }}
@@ -11321,7 +11333,7 @@ table.lines td {{ border-bottom: 1px solid #bbb; height: 0.27in; }}
 <div class="sheet">
  <div class="top">
   <div class="who">
-   <div class="org"><img src="/static/images/hwtc_logo_teal.png" alt="Horizon West Theater Company" onerror="this.remove()"/><div class="lbl">Horizon West Theater Company<br>Audition Form</div></div>
+   <div class="org"><img src="/static/images/hwtc_logo_teal.png" alt="Horizon West Theater Company" onerror="this.nextElementSibling.querySelector('.fallback').style.display='inline';this.remove()"/><div class="lbl"><span class="fallback" style="display:none">Horizon West Theater Company<br></span>Audition Form</div></div>
    <h1>{E(name)}</h1>
    <div class="show-name">{E(b['context_name'])}</div>
   </div>
@@ -11350,6 +11362,207 @@ table.lines td {{ border-bottom: 1px solid #bbb; height: 0.27in; }}
     resp = make_response(page)
     resp.headers['Cache-Control'] = 'no-store'
     return resp
+
+
+# ── Casting board ───────────────────────────────────────────────────────
+# A director's bulletin board for an audition: every auditionee as a photo
+# tile, dragged into role columns as candidates (the same person can be a
+# candidate for several roles), ranked within a column, with a star for the
+# first choice and a mark of callback / maybe / cut. It's a private planning
+# space: nothing here changes anyone's audition status or sends anything.
+# The whole board is one JSON row per audition; every change is a small
+# operation applied under a row lock, so two people moving tiles at once
+# don't overwrite each other.
+
+BOARD_MARKS = ('callback', 'maybe', 'cut')
+
+
+def _board_default(conn, context_type, context_id):
+    st = fetchone(conn, 'SELECT roles FROM audition_settings WHERE context_type=%s AND context_id=%s', (context_type, context_id)) or {}
+    lanes = []
+    for r in _normalize_audition_roles(st.get('roles')):
+        nm = (r.get('name') or '').strip()
+        if nm:
+            lanes.append({'id': 'l' + uuid.uuid4().hex[:8], 'name': nm[:60], 'items': [], 'stars': []})
+    return {'lanes': lanes, 'marks': {}, 'notes': {}}
+
+
+def _board_load(conn, context_type, context_id, lock=False):
+    row = fetchone(conn, 'SELECT data, updated_at FROM audition_boards WHERE context_type=%s AND context_id=%s' + (' FOR UPDATE' if lock else ''),
+                   (context_type, context_id))
+    if not row:
+        return _board_default(conn, context_type, context_id), None, False
+    try:
+        data = json.loads(row['data'] or '{}')
+    except Exception:
+        data = {}
+    data.setdefault('lanes', []); data.setdefault('marks', {}); data.setdefault('notes', {})
+    return data, str(row['updated_at']), True
+
+
+def _board_people(conn, context_type, context_id):
+    subs = fetchall(conn, """SELECT id, submitter_name, birthday, is_minor, pronouns, roles_requested, crew_interest,
+        crew_roles_requested, audition_type, status, conflicts, custom_answers, admin_notes, notes, headshot_file_url,
+        headshot_url, submitter_email, phone, cast_role, submitted_at
+        FROM audition_submissions WHERE context_type=%s AND context_id=%s
+        AND COALESCE(status,'') NOT IN ('withdrawn') ORDER BY submitter_name""", (context_type, context_id)) or []
+    cis = fetchall(conn, """SELECT DISTINCT ON (submission_id) submission_id, id, queue_number, checkin_photo_url, checkin_date
+        FROM audition_checkins WHERE context_type=%s AND context_id=%s AND submission_id IS NOT NULL
+        ORDER BY submission_id, (checkin_photo_url IS NULL), checked_in_at DESC""", (context_type, context_id)) or []
+    by_sub = {c['submission_id']: c for c in cis}
+    out = []
+    for s in subs:
+        c = by_sub.get(s['id']) or {}
+        photo = c.get('checkin_photo_url') or s.get('headshot_file_url')
+        hu = (s.get('headshot_url') or '').strip()
+        if not photo and re.search(r'\.(jpe?g|png|webp|gif)(\?|$)', hu, re.I):
+            photo = hu
+        try: answers = json.loads(s.get('custom_answers') or '{}')
+        except Exception: answers = {}
+        out.append({
+            'id': s['id'], 'name': s.get('submitter_name') or '', 'age': compute_age(s.get('birthday')) if s.get('birthday') else None,
+            'minor': bool(s.get('is_minor')), 'pronouns': s.get('pronouns') or '', 'photo': photo or None,
+            'number': c.get('queue_number'), 'checkin_id': c.get('id'), 'checked_in': bool(c),
+            'roles': [r for r in _aud_json_list(s.get('roles_requested')) if r],
+            'crew': [r for r in _aud_json_list(s.get('crew_roles_requested')) if r] if s.get('crew_interest') else [],
+            'type': s.get('audition_type') or 'virtual', 'status': s.get('status') or 'pending',
+            'conflicts': s.get('conflicts') or '', 'answers': answers if isinstance(answers, dict) else {},
+            'staff_notes': s.get('admin_notes') or '', 'their_notes': s.get('notes') or '',
+            'email': s.get('submitter_email') or '', 'phone': s.get('phone') or '',
+        })
+    return out
+
+
+@app.route('/api/auditions/board/<context_type>/<context_id>', methods=['GET'])
+def get_audition_board(context_type, context_id):
+    err = _require_audition_staff_auth(context_type, context_id)
+    if err: return err
+    conn = get_db()
+    try:
+        data, version, exists = _board_load(conn, context_type, context_id)
+        if not exists:
+            # save the starting columns right away so their ids stay put
+            execute(conn, """INSERT INTO audition_boards (context_type, context_id, data, updated_at)
+                VALUES (%s,%s,%s,clock_timestamp()) ON CONFLICT (context_type, context_id) DO NOTHING""",
+                (context_type, context_id, json.dumps(data)))
+            conn.commit()
+            data, version, _ = _board_load(conn, context_type, context_id)
+        if request.args.get('since') and version and request.args.get('since') == version and request.args.get('people') != '1':
+            return jsonify({'changed': False, 'version': version})
+        if context_type == 'production':
+            ctx = fetchone(conn, 'SELECT name FROM productions WHERE id=%s', (context_id,)) or {}
+        else:
+            ctx = fetchone(conn, 'SELECT name FROM youth_programs WHERE id=%s', (context_id,)) or {}
+        resp = jsonify({'changed': True, 'version': version, 'board': data, 'context_name': ctx.get('name') or '',
+                        'people': _board_people(conn, context_type, context_id)})
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+    finally:
+        conn.close()
+
+
+@app.route('/api/auditions/board/<context_type>/<context_id>/op', methods=['POST'])
+def audition_board_op(context_type, context_id):
+    """One change to the board. Ops:
+      place {sid, lane, index, from_lane?}  add to a column at a spot (moves it if from_lane)
+      unplace {sid, lane}                   take out of a column
+      mark {sid, mark}                      callback / maybe / cut, or '' to clear
+      star {sid, lane, on}                  first choice for that column
+      note {sid, text}                      director's private note
+      lane_add {name} / lane_rename {lane, name} / lane_delete {lane} / lane_move {lane, index}"""
+    err = _require_audition_staff_auth(context_type, context_id)
+    if err: return err
+    d = request.json or {}
+    op = d.get('op')
+    conn = get_db()
+    try:
+        data, _, exists = _board_load(conn, context_type, context_id, lock=True)
+        lanes = data['lanes']
+        lane = next((l for l in lanes if l['id'] == d.get('lane')), None)
+        sid = str(d.get('sid') or '')
+        valid_sids = None
+        if op in ('place', 'mark', 'star', 'note'):
+            valid_sids = {r['id'] for r in (fetchall(conn, 'SELECT id FROM audition_submissions WHERE context_type=%s AND context_id=%s',
+                                                     (context_type, context_id)) or [])}
+            if sid not in valid_sids:
+                return jsonify({'error': 'Auditionee not found'}), 404
+        def idx():
+            try: return max(0, int(d.get('index')))
+            except Exception: return None
+        if op == 'place':
+            if not lane: return jsonify({'error': 'Column not found'}), 404
+            src = next((l for l in lanes if l['id'] == d.get('from_lane')), None)
+            was_star = False
+            if src and sid in src['items']:
+                src['items'].remove(sid)
+                if sid in src.get('stars', []) and src is not lane:
+                    src['stars'].remove(sid); was_star = False
+            if sid in lane['items']:
+                lane['items'].remove(sid)
+            i = idx()
+            lane['items'].insert(len(lane['items']) if i is None else min(i, len(lane['items'])), sid)
+        elif op == 'unplace':
+            if not lane: return jsonify({'error': 'Column not found'}), 404
+            if sid in lane['items']: lane['items'].remove(sid)
+            if sid in lane.get('stars', []): lane['stars'].remove(sid)
+        elif op == 'mark':
+            m = d.get('mark') or ''
+            if m and m not in BOARD_MARKS: return jsonify({'error': 'Unknown mark'}), 400
+            if m: data['marks'][sid] = m
+            else: data['marks'].pop(sid, None)
+        elif op == 'star':
+            if not lane: return jsonify({'error': 'Column not found'}), 404
+            stars = lane.setdefault('stars', [])
+            if d.get('on'):
+                if sid not in lane['items']: lane['items'].insert(0, sid)
+                if sid not in stars: stars.append(sid)
+            elif sid in stars:
+                stars.remove(sid)
+        elif op == 'note':
+            t = (d.get('text') or '').strip()[:2000]
+            if t: data['notes'][sid] = t
+            else: data['notes'].pop(sid, None)
+        elif op == 'lane_add':
+            nm = (d.get('name') or '').strip()[:60]
+            if not nm: return jsonify({'error': 'Give the column a name'}), 400
+            lanes.append({'id': 'l' + uuid.uuid4().hex[:8], 'name': nm, 'items': [], 'stars': []})
+        elif op == 'lane_rename':
+            nm = (d.get('name') or '').strip()[:60]
+            if not lane or not nm: return jsonify({'error': 'Column not found'}), 404
+            lane['name'] = nm
+        elif op == 'lane_delete':
+            if not lane: return jsonify({'error': 'Column not found'}), 404
+            lanes.remove(lane)
+        elif op == 'lane_move':
+            if not lane: return jsonify({'error': 'Column not found'}), 404
+            lanes.remove(lane)
+            i = idx(); lanes.insert(len(lanes) if i is None else min(i, len(lanes)), lane)
+        else:
+            return jsonify({'error': 'Unknown change'}), 400
+        who = session.get('name') or session.get('user_name') or ''
+        if exists:
+            execute(conn, 'UPDATE audition_boards SET data=%s, updated_at=clock_timestamp(), updated_by=%s WHERE context_type=%s AND context_id=%s',
+                    (json.dumps(data), who, context_type, context_id))
+        else:
+            execute(conn, """INSERT INTO audition_boards (context_type, context_id, data, updated_at, updated_by)
+                VALUES (%s,%s,%s,clock_timestamp(),%s)
+                ON CONFLICT (context_type, context_id) DO UPDATE SET data=EXCLUDED.data, updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by""",
+                (context_type, context_id, json.dumps(data), who))
+        row = fetchone(conn, 'SELECT updated_at FROM audition_boards WHERE context_type=%s AND context_id=%s', (context_type, context_id))
+        conn.commit()
+        return jsonify({'ok': True, 'board': data, 'version': str(row['updated_at']) if row else None})
+    finally:
+        conn.close()
+
+
+@app.route('/audition/<slug>/board')
+def audition_board_page_by_slug(slug):
+    """The casting board (staff login required, like room-control)."""
+    return send_from_directory('static', 'audition-board.html')
+
+@app.route('/audition-board/<context_type>/<context_id>')
+def audition_board_page(context_type, context_id):
+    return send_from_directory('static', 'audition-board.html')
 
 
 @app.route('/api/auditions/schedule/<context_type>/<context_id>', methods=['GET'])

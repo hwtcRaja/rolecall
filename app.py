@@ -1227,6 +1227,10 @@ def init_db():
         # kiosk so whoever's running the room can visually match a face to
         # a number, especially useful for a walk-in with no submission at all.
         "ALTER TABLE audition_checkins ADD COLUMN IF NOT EXISTS checkin_photo_url TEXT",
+        # Check-in "verify your info" step, and conflicts staff type in from
+        # the printed audition form.
+        "ALTER TABLE audition_checkins ADD COLUMN IF NOT EXISTS verified_at TIMESTAMP",
+        "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS conflicts TEXT",
         # ── Studio After Dark: monthly volunteer lottery event ──────────────
         # One row per monthly occurrence (first Saturday). Tracks the whole
         # lifecycle as a simple status string rather than a scheduler, since
@@ -10854,7 +10858,7 @@ def get_audition_submissions(context_type, context_id):
             s.resume_file_url, s.headshot_file_url, s.video_clip_url, COALESCE(s.media, '[]') AS media,
             s.crew_interest, COALESCE(s.crew_roles_requested, '[]') as crew_roles_requested, s.crew_experience,
             s.submitter_passphrase, COALESCE(s.custom_answers, '{}') as custom_answers,
-            s.talent_person_id,
+            s.talent_person_id, s.conflicts,
             sl.slot_date, sl.start_time, sl.end_time, sl.location as slot_location
             FROM audition_submissions s
             LEFT JOIN audition_slots sl ON sl.id=s.slot_id
@@ -10954,6 +10958,398 @@ def checkin_for_audition():
     conn.commit()
     conn.close()
     return jsonify({'ok': True, 'id': cid, 'queue_number': qnum})
+
+
+# ── Check-in: verify info + printed audition form ────────────────────────
+# Like signing in to vote: once someone's checked in (and photographed),
+# they look over their own info on the check-in screen, fix anything that's
+# wrong, and a one-page audition form prints with their photo, everything
+# they submitted, and a conflict calendar of the rehearsal/show dates to fill
+# in by hand. They carry it into the audition room.
+
+AUD_VERIFY_FIELDS = ('submitter_name', 'submitter_email', 'phone', 'birthday', 'pronouns', 'how_heard')
+
+
+def _aud_checkin_bundle(conn, cid):
+    """The check-in, its submission (if any), and the audition settings."""
+    ci = fetchone(conn, 'SELECT * FROM audition_checkins WHERE id=%s', (cid,))
+    if not ci:
+        return None
+    sub = fetchone(conn, 'SELECT * FROM audition_submissions WHERE id=%s', (ci['submission_id'],)) if ci.get('submission_id') else None
+    st = fetchone(conn, 'SELECT * FROM audition_settings WHERE context_type=%s AND context_id=%s', (ci['context_type'], ci['context_id'])) or {}
+    roles = [r for r in _normalize_audition_roles(st.get('roles')) if (r.get('name') or '').strip()]
+    crew_roles = [r['name'] for r in _normalize_audition_roles(st.get('crew_roles'), simple=True) if (r.get('name') or '').strip()]
+    try: questions = [q for q in json.loads(st.get('custom_questions') or '[]') if isinstance(q, dict) and (q.get('question') or '').strip()]
+    except Exception: questions = []
+    if ci['context_type'] == 'production':
+        ctx = fetchone(conn, 'SELECT name FROM productions WHERE id=%s', (ci['context_id'],)) or {}
+    else:
+        ctx = fetchone(conn, 'SELECT name FROM youth_programs WHERE id=%s', (ci['context_id'],)) or {}
+    slot = None
+    if sub and sub.get('slot_id'):
+        slot = fetchone(conn, 'SELECT * FROM audition_slots WHERE id=%s', (sub['slot_id'],))
+    return {'checkin': ci, 'submission': sub, 'settings': st, 'roles': roles, 'crew_roles': crew_roles,
+            'questions': questions, 'context_name': ctx.get('name') or '', 'slot': slot}
+
+
+def _aud_json_list(v):
+    if isinstance(v, list): return v
+    try:
+        x = json.loads(v or '[]')
+        return x if isinstance(x, list) else []
+    except Exception:
+        return []
+
+
+@app.route('/api/auditions/checkins/<cid>/form-data', methods=['GET'])
+def get_checkin_form_data(cid):
+    """What the 'check your information' screen shows after check-in."""
+    conn = get_db()
+    try:
+        b = _aud_checkin_bundle(conn, cid)
+        if not b: return jsonify({'error': 'Not found'}), 404
+        err = _require_audition_staff_auth(b['checkin']['context_type'], b['checkin']['context_id'])
+        if err: return err
+        sub, st, ci = b['submission'] or {}, b['settings'], b['checkin']
+        try: answers = json.loads(sub.get('custom_answers') or '{}') if sub else {}
+        except Exception: answers = {}
+        return jsonify({
+            'checkin_id': ci['id'], 'queue_number': ci['queue_number'], 'photo': ci.get('checkin_photo_url'),
+            'walk_in': not ci.get('submission_id'), 'verified_at': str(ci['verified_at']) if ci.get('verified_at') else None,
+            'context_name': b['context_name'],
+            'info': {
+                'submitter_name': sub.get('submitter_name') or ci.get('walk_in_name') or '',
+                'submitter_email': sub.get('submitter_email') or '', 'phone': sub.get('phone') or '',
+                'birthday': str(sub.get('birthday') or '')[:10], 'pronouns': sub.get('pronouns') or '',
+                'how_heard': sub.get('how_heard') or '', 'is_minor': sub.get('is_minor'),
+                'roles_requested': [r for r in _aud_json_list(sub.get('roles_requested')) if r],
+                'crew_interest': bool(sub.get('crew_interest')),
+                'crew_roles_requested': [r for r in _aud_json_list(sub.get('crew_roles_requested')) if r],
+                'custom_answers': answers if isinstance(answers, dict) else {},
+            },
+            'ask': {'roles': bool(st.get('ask_roles', True)) and bool(b['roles']), 'pronouns': bool(st.get('collect_pronouns')),
+                    'phone': bool(st.get('collect_phone')), 'how_heard': bool(st.get('collect_how_heard')),
+                    'age_check': bool(st.get('collect_age_check')), 'crew': bool(st.get('allow_crew_interest')) and bool(b['crew_roles'])},
+            'roles': [r['name'] for r in b['roles']], 'crew_roles': b['crew_roles'],
+            'questions': [q['question'] for q in b['questions']],
+        })
+    finally:
+        conn.close()
+
+
+@app.route('/api/auditions/checkins/<cid>/verify', methods=['POST'])
+def verify_checkin_info(cid):
+    """Saves what the auditionee confirmed or corrected at check-in. A walk-in
+    gets a real submission here, so they print and show up like everyone else."""
+    d = request.json or {}
+    conn = get_db()
+    try:
+        b = _aud_checkin_bundle(conn, cid)
+        if not b: return jsonify({'error': 'Not found'}), 404
+        ci = b['checkin']
+        err = _require_audition_staff_auth(ci['context_type'], ci['context_id'])
+        if err: return err
+        name = (d.get('submitter_name') or '').strip()[:120]
+        if not name:
+            return jsonify({'error': 'Name is required'}), 400
+        email = (d.get('submitter_email') or '').strip()[:200]
+        if email and not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
+            return jsonify({'error': 'That email address doesn\'t look right'}), 400
+        bday = (d.get('birthday') or '').strip()[:10] or None
+        if bday:
+            try: datetime.strptime(bday, '%Y-%m-%d')
+            except Exception: return jsonify({'error': 'Birthday should be a date'}), 400
+        allowed_roles = {r['name'] for r in b['roles']}
+        roles = [r for r in (d.get('roles_requested') or []) if isinstance(r, str) and (r in allowed_roles or r == 'Other / Not sure yet')]
+        crew_roles = [r for r in (d.get('crew_roles_requested') or []) if isinstance(r, str) and r in set(b['crew_roles'])]
+        qs = {q['question'] for q in b['questions']}
+        answers = {k: str(v)[:2000] for k, v in (d.get('custom_answers') or {}).items() if k in qs}
+        is_minor = d.get('is_minor') if d.get('is_minor') in (True, False) else None
+        vals = (name, email or None, (d.get('phone') or '').strip()[:40] or None, bday,
+                (d.get('pronouns') or '').strip()[:40] or None, (d.get('how_heard') or '').strip()[:200] or None,
+                is_minor, json.dumps(roles), json.dumps(roles), bool(d.get('crew_interest')) or bool(crew_roles),
+                json.dumps(crew_roles), json.dumps(answers))
+        sub = b['submission']
+        if sub:
+            sid = sub['id']
+            # keep any custom answers for questions not shown at check-in
+            try: old = json.loads(sub.get('custom_answers') or '{}')
+            except Exception: old = {}
+            if isinstance(old, dict):
+                old.update(answers); answers = old
+            vals = vals[:-1] + (json.dumps(answers),)
+            execute(conn, """UPDATE audition_submissions SET submitter_name=%s, submitter_email=%s, phone=%s, birthday=%s,
+                pronouns=%s, how_heard=%s, is_minor=%s, role_requested=%s, roles_requested=%s, crew_interest=%s,
+                crew_roles_requested=%s, custom_answers=%s, updated_at=NOW() WHERE id=%s""", vals + (sid,))
+        else:
+            sid = str(uuid.uuid4())
+            execute(conn, """INSERT INTO audition_submissions (id, context_type, context_id, submitter_name, submitter_email,
+                phone, birthday, pronouns, how_heard, is_minor, role_requested, roles_requested, crew_interest,
+                crew_roles_requested, custom_answers, audition_type, status, submitter_passphrase, admin_notes)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'in_person','pending',%s,%s)""",
+                (sid, ci['context_type'], ci['context_id']) + vals + (secrets.token_hex(4).upper(), 'Walk-in, info entered at check-in'))
+            execute(conn, 'UPDATE audition_checkins SET submission_id=%s WHERE id=%s', (sid, cid))
+        execute(conn, 'UPDATE audition_checkins SET verified_at=NOW() WHERE id=%s', (cid,))
+        conn.commit()
+        try:
+            link_submission_to_talent(conn, {'id': sid, 'submitter_name': name, 'submitter_email': email,
+                'phone': (d.get('phone') or '').strip(), 'birthday': bday or '', 'pronouns': (d.get('pronouns') or '').strip(),
+                'headshot_file_url': (sub or {}).get('headshot_file_url'), 'headshot_url': (sub or {}).get('headshot_url')})
+            conn.commit()
+        except Exception as e:
+            app.logger.warning(f'talent link on check-in verify failed: {e}')
+            try: conn.rollback()
+            except Exception: pass
+        return jsonify({'ok': True, 'submission_id': sid, 'print_url': f'/audition-form-print/{cid}'})
+    finally:
+        conn.close()
+
+
+@app.route('/api/auditions/submissions/<sid>/conflicts', methods=['PUT'])
+def save_audition_conflicts(sid):
+    """Staff type in the conflicts someone wrote on their printed form."""
+    conn = get_db()
+    try:
+        sub = fetchone(conn, 'SELECT context_type, context_id FROM audition_submissions WHERE id=%s', (sid,))
+        if not sub: return jsonify({'error': 'Not found'}), 404
+        err = _require_audition_staff_auth(sub['context_type'], sub['context_id'])
+        if err: return err
+        txt = ((request.json or {}).get('conflicts') or '').strip()[:4000]
+        execute(conn, 'UPDATE audition_submissions SET conflicts=%s, updated_at=NOW() WHERE id=%s', (txt or None, sid))
+        conn.commit()
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
+def _aud_fmt_time(t):
+    if not t: return ''
+    try:
+        h, m = [int(x) for x in str(t)[:5].split(':')]
+    except Exception:
+        return str(t)
+    return f"{(h % 12) or 12}{':%02d' % m if m else ''} {'PM' if h >= 12 else 'AM'}"
+
+
+def _aud_schedule_summary(events):
+    """Turns a list of rehearsals into short lines people can scan:
+    'Rehearsal: Mon & Wed, 6:30–8:30 PM' for anything that repeats on the
+    same weekday and time, and one line per date for one-offs."""
+    import calendar as _cal
+    groups = {}
+    for e in events:
+        try: dt = datetime.strptime(str(e['event_date'])[:10], '%Y-%m-%d')
+        except Exception: continue
+        key = ((e.get('name') or 'Rehearsal').strip(), str(e.get('start_time') or '')[:5], str(e.get('end_time') or '')[:5])
+        groups.setdefault(key, []).append(dt)
+    rows, singles = [], {}
+    for (name, st, en), dates in groups.items():
+        tm = _aud_fmt_time(st) + ('–' + _aud_fmt_time(en) if en else '')
+        if len(dates) >= 3:
+            wds = sorted({d.weekday() for d in dates})
+            days = ' & '.join(_cal.day_abbr[w] for w in wds)
+            rows.append((min(dates), st, name, f"{days}{', ' + tm if tm else ''} ({min(dates).strftime('%b %-d')} – {max(dates).strftime('%b %-d')})"))
+        else:
+            for d_ in dates:
+                singles.setdefault(name, []).append((d_, st, f"{d_.strftime('%a %b %-d')}{', ' + tm if tm else ''}"))
+    # one-offs with the same name share a line: "Performance: Fri Mar 12, 7 PM; Sat Mar 13, 2 PM"
+    for name, items in singles.items():
+        items.sort(key=lambda x: (x[0], x[1]))
+        rows.append((items[0][0], items[0][1], name, '; '.join(x[2] for x in items)))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    return [(n, t) for _, _, n, t in rows]
+
+
+@app.route('/audition-form-print/<cid>')
+def audition_form_print(cid):
+    """One letter-size page to carry into the audition room: check-in photo,
+    queue number, everything they submitted, and a conflict calendar of the
+    rehearsal and show dates for them to mark by hand. Opens the print
+    dialog on its own (add ?noprint=1 to just look at it)."""
+    from html import escape as E
+    import calendar as _cal
+    conn = get_db()
+    try:
+        b = _aud_checkin_bundle(conn, cid)
+        if not b: return 'Check-in not found', 404
+        ci = b['checkin']
+        err = _require_audition_staff_auth(ci['context_type'], ci['context_id'])
+        if err: return 'Please log in to RoleCall to print audition forms.', 401
+        sub = b['submission'] or {}
+        field = 'production_id' if ci['context_type'] == 'production' else 'program_id'
+        events = [dict(e) for e in (fetchall(conn, f"""SELECT e.name, e.event_date, e.start_time, e.end_time, et.name AS type_name
+            FROM events e LEFT JOIN event_types et ON et.id=e.event_type_id
+            WHERE e.{field}=%s AND e.event_date >= %s AND COALESCE(e.status,'') != 'cancelled'
+            ORDER BY e.event_date, e.start_time""", (ci['context_id'], today_eastern().isoformat())) or [])]
+    finally:
+        conn.close()
+
+    def is_show(e):
+        t = ((e.get('type_name') or '') + ' ' + (e.get('name') or '')).lower()
+        return 'performance' in t or t.strip().startswith('show') or ' show' in t
+    shows = [e for e in events if is_show(e)]
+    rehearsals = [e for e in events if not is_show(e)]
+
+    name = sub.get('submitter_name') or ci.get('walk_in_name') or 'Walk-in'
+    photo = ci.get('checkin_photo_url') or sub.get('headshot_file_url') or sub.get('headshot_url') or ''
+    age = compute_age(sub.get('birthday')) if sub.get('birthday') else None
+    roles = [r for r in _aud_json_list(sub.get('roles_requested')) if r]
+    crew = [r for r in _aud_json_list(sub.get('crew_roles_requested')) if r]
+    try: answers = json.loads(sub.get('custom_answers') or '{}')
+    except Exception: answers = {}
+    slot = b['slot'] or {}
+    slot_txt = ''
+    if slot:
+        try: slot_txt = datetime.strptime(str(slot.get('slot_date'))[:10], '%Y-%m-%d').strftime('%a %b %-d')
+        except Exception: slot_txt = str(slot.get('slot_date') or '')
+        slot_txt += (' · ' + _aud_fmt_time(slot.get('start_time'))) if slot.get('start_time') else ''
+        if slot.get('audition_label'): slot_txt += ' · ' + str(slot['audition_label'])
+    checked_txt = ''
+    try:
+        from zoneinfo import ZoneInfo
+        checked = ci.get('checked_in_at')
+        if checked and not isinstance(checked, datetime):
+            checked = datetime.fromisoformat(str(checked)[:19])
+        if checked:
+            # the app's database connection runs in Eastern time, so a plain
+            # timestamp is already Eastern
+            if checked.tzinfo is not None:
+                checked = checked.astimezone(ZoneInfo('America/New_York'))
+            checked_txt = checked.strftime('%a %b %-d, %-I:%M %p')
+    except Exception:
+        checked_txt = ''
+
+    def row(label, val):
+        return f'<tr><th>{E(label)}</th><td>{val}</td></tr>' if val else ''
+    info_rows = (row('Pronouns', E(sub.get('pronouns') or ''))
+        + row('Age', f"{age}{' (minor)' if sub.get('is_minor') else ''}" if age is not None else ('Under 18' if sub.get('is_minor') else ''))
+        + row('Email', E(sub.get('submitter_email') or '')) + row('Phone', E(sub.get('phone') or ''))
+        + row('Audition time', E(slot_txt)) + row('How they heard', E(sub.get('how_heard') or '')))
+    roles_html = ''.join(f'<span class="pill">{E(r)}</span>' for r in roles) or '<span class="muted">Not specified</span>'
+    crew_html = (('<div class="sub-h">Also interested in crew</div>' + ''.join(f'<span class="pill crew">{E(r)}</span>' for r in crew))
+                 if (crew or sub.get('crew_interest')) else '')
+    ans_html = ''.join(f'<div class="qa"><div class="q">{E(q)}</div><div class="a">{E(str(a))}</div></div>'
+                       for q, a in (answers.items() if isinstance(answers, dict) else []) if str(a).strip())
+
+    # month grids for every month with rehearsals or shows
+    by_date = {}
+    for e in events:
+        by_date.setdefault(str(e['event_date'])[:10], []).append(e)
+    months = sorted({k[:7] for k in by_date})
+    def month_grid(ym):
+        y, m = int(ym[:4]), int(ym[5:7])
+        cal = _cal.Calendar(firstweekday=6)
+        out = f'<div class="month"><div class="mname">{_cal.month_name[m]} {y}</div><table class="cal"><tr>' + ''.join(f'<th>{d}</th>' for d in 'SMTWTFS') + '</tr>'
+        for week in cal.monthdayscalendar(y, m):
+            out += '<tr>'
+            for dnum in week:
+                if not dnum:
+                    out += '<td class="empty"></td>'; continue
+                key = f'{y:04d}-{m:02d}-{dnum:02d}'
+                evs = by_date.get(key) or []
+                cls = 'show' if any(is_show(e) for e in evs) else ('reh' if evs else '')
+                out += f'<td class="{cls}"><span class="dn">{dnum}</span></td>'
+            out += '</tr>'
+        return out + '</table></div>'
+    cal_html = ''.join(month_grid(ym) for ym in months)
+    sched_lines = _aud_schedule_summary(rehearsals) + _aud_schedule_summary(shows)
+    sched_html = ''.join(f'<div class="sl"><b>{E(n)}:</b> {E(t)}</div>' for n, t in sched_lines)
+    if not months:
+        cal_block = '<div class="muted" style="padding:6px 0">The rehearsal schedule hasn\'t been posted yet. List any dates you already know you can\'t make below.</div>'
+    else:
+        cal_block = (f'<div class="cals">{cal_html}</div>'
+            '<div class="legend"><span class="key reh"></span> Rehearsal <span class="key show"></span> Performance'
+            ' &nbsp;·&nbsp; <b>Put an X on any date you can\'t make.</b> If you can only miss part of it, write the times below.</div>'
+            + (f'<div class="sched">{sched_html}</div>' if sched_html else ''))
+    lines = ''.join('<tr><td></td><td></td><td></td></tr>' for _ in range(4))
+    nowrap = request.args.get('noprint') == '1'
+    page = f'''<!DOCTYPE html><html><head><meta charset="utf-8"><title>Audition Form · {E(name)}</title>
+<style>
+@page {{ size: letter; margin: 0.45in; }}
+* {{ box-sizing: border-box; }}
+body {{ font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; color: #111; font-size: 10.5pt; margin: 0; }}
+.sheet {{ max-width: 7.6in; margin: 0 auto; }}
+@media screen {{ body {{ background: #e7e5e4; padding: 20px; }} .sheet {{ background: #fff; padding: 0.45in; box-shadow: 0 2px 12px rgba(0,0,0,.15); }} .bar {{ max-width: 7.6in; margin: 0 auto 12px; display: flex; gap: 8px; justify-content: flex-end; }} .bar button {{ font: inherit; font-weight: 700; padding: 8px 16px; border-radius: 8px; border: 1px solid #145466; background: #145466; color: #fff; cursor: pointer; }} }}
+@media print {{ .bar {{ display: none; }} }}
+.top {{ display: flex; gap: 16px; align-items: flex-start; border-bottom: 2.5px solid #145466; padding-bottom: 10px; }}
+.top .who {{ flex: 1; min-width: 0; }}
+.org {{ display: flex; align-items: center; gap: 12px; font-size: 8.5pt; color: #145466; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }}
+.org img {{ height: 0.55in; max-width: 2in; object-fit: contain; }}
+.org .lbl {{ border-left: 1.5px solid #145466; padding-left: 12px; line-height: 1.35; }}
+h1 {{ font-size: 20pt; margin: 6px 0 2px; line-height: 1.1; }}
+.show-name {{ font-size: 11pt; color: #444; }}
+.num {{ text-align: center; border: 2.5px solid #111; border-radius: 10px; padding: 4px 10px; min-width: 0.9in; }}
+.num .n {{ font-size: 28pt; font-weight: 800; line-height: 1; }}
+.num .l {{ font-size: 7pt; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }}
+.photo {{ width: 1.35in; height: 1.35in; border-radius: 8px; object-fit: cover; border: 1px solid #ccc; background: #f3f3f3; display: flex; align-items: center; justify-content: center; color: #999; font-size: 8pt; text-align: center; }}
+.grid {{ display: flex; gap: 18px; margin-top: 10px; }}
+.grid > div {{ flex: 1; min-width: 0; }}
+table.info {{ border-collapse: collapse; width: 100%; }}
+table.info th {{ text-align: left; font-size: 8pt; text-transform: uppercase; letter-spacing: .05em; color: #555; padding: 3px 8px 3px 0; width: 1.05in; vertical-align: top; }}
+table.info td {{ padding: 3px 0; word-break: break-word; }}
+.h {{ font-size: 8.5pt; font-weight: 800; text-transform: uppercase; letter-spacing: .07em; color: #145466; margin: 10px 0 4px; }}
+.sub-h {{ font-size: 8pt; color: #555; margin: 6px 0 2px; }}
+.pill {{ display: inline-block; border: 1px solid #145466; color: #145466; border-radius: 20px; padding: 1px 8px; margin: 0 4px 4px 0; font-size: 9.5pt; font-weight: 600; }}
+.pill.crew {{ border-color: #777; color: #444; }}
+.qa {{ margin-bottom: 5px; }} .q {{ font-size: 8.5pt; color: #555; }} .a {{ white-space: pre-wrap; }}
+.muted {{ color: #888; }}
+.panel {{ border: 1.5px dashed #999; border-radius: 8px; min-height: 1.6in; height: 100%; padding: 6px 8px; font-size: 8pt; color: #777; text-transform: uppercase; letter-spacing: .05em; font-weight: 700; }}
+.conf {{ border-top: 2.5px solid #145466; margin-top: 10px; padding-top: 6px; }}
+.cals, .legend, .sched {{ break-inside: avoid; }}
+.cals {{ display: flex; flex-wrap: wrap; gap: 12px; }}
+.month {{ width: 2.35in; }}
+.mname {{ font-weight: 800; font-size: 9.5pt; margin-bottom: 2px; }}
+table.cal {{ border-collapse: collapse; width: 100%; table-layout: fixed; }}
+table.cal th {{ font-size: 7pt; color: #666; padding: 1px 0; }}
+table.cal td {{ border: 1px solid #bbb; height: 0.25in; vertical-align: top; padding: 1px 2px; }}
+table.cal td.empty {{ border: none; }}
+table.cal td.reh {{ background: #d9e9ee; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+table.cal td.show {{ background: #145466; color: #fff; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+.dn {{ font-size: 7.5pt; font-weight: 700; }}
+.legend {{ font-size: 8.5pt; margin: 6px 0 4px; }}
+.key {{ display: inline-block; width: 11px; height: 11px; border: 1px solid #999; vertical-align: -1px; margin-left: 6px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+.key.reh {{ background: #d9e9ee; }} .key.show {{ background: #145466; }}
+.sched {{ columns: 2; column-gap: 18px; font-size: 8.5pt; margin: 4px 0 6px; }} .sl {{ break-inside: avoid; margin-bottom: 1px; }}
+table.lines {{ border-collapse: collapse; width: 100%; margin-top: 4px; }}
+table.lines th {{ text-align: left; font-size: 8pt; text-transform: uppercase; letter-spacing: .05em; color: #555; padding: 2px 4px; border-bottom: 1px solid #999; }}
+table.lines td {{ border-bottom: 1px solid #bbb; height: 0.27in; }}
+.sign {{ display: flex; gap: 24px; margin-top: 10px; font-size: 8.5pt; color: #555; }}
+.sign div {{ flex: 1; border-top: 1px solid #555; padding-top: 2px; }}
+.foot {{ margin-top: 8px; font-size: 7.5pt; color: #888; display: flex; justify-content: space-between; }}
+</style></head><body>
+<div class="bar"><button onclick="window.print()">Print</button></div>
+<div class="sheet">
+ <div class="top">
+  <div class="who">
+   <div class="org"><img src="/static/images/hwtc_logo_teal.png" alt="Horizon West Theater Company" onerror="this.remove()"/><div class="lbl">Horizon West Theater Company<br>Audition Form</div></div>
+   <h1>{E(name)}</h1>
+   <div class="show-name">{E(b['context_name'])}</div>
+  </div>
+  <div class="num"><div class="l">Number</div><div class="n">{ci['queue_number']}</div></div>
+  {f'<img class="photo" src="{E(photo)}" alt=""/>' if photo else '<div class="photo">No photo</div>'}
+ </div>
+ <div class="grid">
+  <div>
+   <table class="info">{info_rows}</table>
+   <div class="h">Auditioning for</div>{roles_html}{crew_html}
+   {('<div class="h">Their answers</div>' + ans_html) if ans_html else ''}
+  </div>
+  <div style="flex:0 0 2.3in"><div class="panel">Panel notes</div></div>
+ </div>
+ <div class="conf">
+  <div class="h" style="margin-top:0">Conflict calendar</div>
+  {cal_block}
+  <table class="lines"><tr><th style="width:1.3in">Date</th><th style="width:1.6in">Time I'd miss</th><th>Reason</th></tr>{lines}</table>
+  <div class="sign"><div>Signature{' (parent/guardian if under 18)' if sub.get('is_minor') or (age is not None and age < 18) else ''}</div><div style="flex:0 0 1.6in">Date</div></div>
+ </div>
+ <div class="foot"><span>Checked in {E(checked_txt)}</span><span>The rehearsal schedule is subject to change.</span></div>
+</div>
+{'' if nowrap else '<script>window.addEventListener("load",function(){setTimeout(function(){window.print()},300)})</script>'}
+</body></html>'''
+    from flask import make_response
+    resp = make_response(page)
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
 
 
 @app.route('/api/auditions/schedule/<context_type>/<context_id>', methods=['GET'])
@@ -11072,7 +11468,7 @@ def get_audition_checkins(context_type, context_id):
         s.submitter_email, s.notes, s.roles_requested, s.role_requested,
         s.video_url, s.video_clip_url, s.resume_url, s.resume_file_url,
         s.headshot_url, s.headshot_file_url, s.pronouns, s.phone,
-        s.crew_interest, s.crew_roles_requested, s.crew_experience, s.birthday
+        s.crew_interest, s.crew_roles_requested, s.crew_experience, s.birthday, s.conflicts
         FROM audition_checkins c
         LEFT JOIN audition_submissions s ON s.id=c.submission_id
         WHERE c.context_type=%s AND c.context_id=%s AND c.checkin_date=%s

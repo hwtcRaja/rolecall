@@ -56342,15 +56342,20 @@ def perf_online_sales_closed(p):
     close = None
     sc = str(p.get('sales_close_at') or '').strip()
     if sc:
-        try: close = _dtc.datetime.fromisoformat(sc.replace('Z', '')[:16])
+        # "YYYY-MM-DD" (12:00 AM that day) or "YYYY-MM-DDTHH:MM"
+        try: close = _dtc.datetime.fromisoformat(sc.replace('Z', '').replace(' ', 'T')[:16])
         except Exception: close = None
+    show = None
+    try:
+        d = _dtc.date.fromisoformat(str(p.get('performance_date'))[:10])
+        t = str(p.get('performance_time') or '')[:5]
+        show = _dtc.datetime.combine(d, _dtc.time.fromisoformat(t)) if len(t) == 5 else _dtc.datetime.combine(d, _dtc.time(23, 59))
+    except Exception:
+        show = None
+    if close is None or (show is not None and close > show):
+        close = show   # never sell online past showtime
     if close is None:
-        try:
-            d = _dtc.date.fromisoformat(str(p.get('performance_date'))[:10])
-            t = str(p.get('performance_time') or '')[:5]
-            close = _dtc.datetime.combine(d, _dtc.time.fromisoformat(t)) if len(t) == 5 else _dtc.datetime.combine(d, _dtc.time(23, 59))
-        except Exception:
-            return False
+        return False
     return now >= close
 
 

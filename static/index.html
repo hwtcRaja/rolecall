@@ -41431,8 +41431,10 @@ function auditLine(created_at, created_by_name, updated_at, updated_by_name){
       </div>
       <div class="form-row">
         <div class="form-group"><label>Sales Open</label><input type="date" id="tk-perf-sopen"/></div>
-        <div class="form-group"><label>Sales Close</label><input type="date" id="tk-perf-sclose"/></div>
+        <div class="form-group"><label>Sales Close <span style="font-weight:400;text-transform:none;color:var(--text-muted)">(date, time optional)</span></label>
+          <div style="display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:6px"><input type="date" id="tk-perf-sclose"/><input type="time" id="tk-perf-sclose-time"/></div></div>
       </div>
+      <div style="font-size:12px;color:var(--text-muted);margin:-6px 0 14px;line-height:1.5">Online sales stop at this date and time. With a date but no time, they stop at 12:00 AM that day. Leave both blank to sell until showtime. <a href="#" onclick="tkCloseAtDoors();return false" style="color:var(--teal);font-weight:700">Close when the house opens</a></div>
       <div class="form-group"><label>Notes</label><textarea id="tk-perf-notes" placeholder="Internal notes…"></textarea></div>
     </div>
     <div class="modal-footer">
@@ -43030,7 +43032,7 @@ async function ticketPerfModal(pid, perfId){
     + _tkVenues.map(function(v){ return '<option value="'+v.id+'">'+escHtml(v.name)+'</option>'; }).join('');
 
   // Reset fields
-  ['tk-perf-name','tk-perf-date','tk-perf-time','tk-perf-doors','tk-perf-ga','tk-perf-sopen','tk-perf-sclose','tk-perf-notes']
+  ['tk-perf-name','tk-perf-date','tk-perf-time','tk-perf-doors','tk-perf-ga','tk-perf-sopen','tk-perf-sclose','tk-perf-sclose-time','tk-perf-notes']
     .forEach(function(id){ document.getElementById(id).value=''; });
   document.getElementById('tk-perf-status').value='draft';
   document.getElementById('tk-perf-reserved').checked = true;
@@ -43048,7 +43050,9 @@ async function ticketPerfModal(pid, perfId){
       document.getElementById('tk-perf-reserved').checked = !!p.reserved_seating;
       document.getElementById('tk-perf-ga').value = p.ga_capacity||'';
       document.getElementById('tk-perf-sopen').value = p.sales_open_at||'';
-      document.getElementById('tk-perf-sclose').value = p.sales_close_at||'';
+      var _sc = String(p.sales_close_at||'').replace(' ','T')
+      document.getElementById('tk-perf-sclose').value = _sc.slice(0,10);
+      document.getElementById('tk-perf-sclose-time').value = _sc.length > 10 ? _sc.slice(11,16) : '';
       document.getElementById('tk-perf-notes').value = p.notes||'';
       await tkLoadSeatMapsForPerf(p.seat_map_id||'');
     }
@@ -43057,6 +43061,19 @@ async function ticketPerfModal(pid, perfId){
   }
   tkToggleReserved();
   openModal('modal-tk-perf');
+}
+
+function tkSalesCloseValue(){
+  var d = document.getElementById('tk-perf-sclose').value, t = document.getElementById('tk-perf-sclose-time').value
+  if(t && !d) d = document.getElementById('tk-perf-date').value
+  return d ? (t ? d+'T'+t.slice(0,5) : d) : ''
+}
+function tkCloseAtDoors(){
+  var doors = document.getElementById('tk-perf-doors').value, date = document.getElementById('tk-perf-date').value
+  if(!doors){ toast('Set the doors (house open) time first','error'); return }
+  if(!date){ toast('Set the performance date first','error'); return }
+  document.getElementById('tk-perf-sclose').value = date
+  document.getElementById('tk-perf-sclose-time').value = doors.slice(0,5)
 }
 
 function tkToggleReserved(){
@@ -43095,11 +43112,14 @@ async function tkSavePerf(){
     seat_map_id: reserved ? (document.getElementById('tk-perf-seatmap').value || null) : null,
     ga_capacity: reserved ? null : parseInt(document.getElementById('tk-perf-ga').value||'0'),
     sales_open_at: document.getElementById('tk-perf-sopen').value,
-    sales_close_at: document.getElementById('tk-perf-sclose').value,
+    sales_close_at: tkSalesCloseValue(),
     notes: document.getElementById('tk-perf-notes').value.trim()
   };
   if(!body.performance_date){ toast('Please choose a date','error'); return; }
   if(reserved && !body.seat_map_id){ toast('Reserved seating needs a seat map','error'); return; }
+  if(body.sales_close_at && body.sales_close_at.length > 10 && body.performance_time && body.sales_close_at > body.performance_date+'T'+body.performance_time.slice(0,5)){
+    toast('Sales close is after the show starts. Online sales will stop at showtime.','info')
+  }
   var res = id
     ? await api('/api/performances/'+id, 'PUT', body)
     : await api('/api/productions/'+pid+'/performances', 'POST', body);

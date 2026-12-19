@@ -1231,6 +1231,10 @@ def init_db():
         # the printed audition form.
         "ALTER TABLE audition_checkins ADD COLUMN IF NOT EXISTS verified_at TIMESTAMP",
         "ALTER TABLE audition_submissions ADD COLUMN IF NOT EXISTS conflicts TEXT",
+        "ALTER TABLE refund_requests ADD COLUMN IF NOT EXISTS exchange_performance_id TEXT",
+        "ALTER TABLE refund_requests ADD COLUMN IF NOT EXISTS exchange_token TEXT",
+        "ALTER TABLE refund_requests ADD COLUMN IF NOT EXISTS exchange_link_sent_at TIMESTAMP",
+        "ALTER TABLE refund_requests ADD COLUMN IF NOT EXISTS exchanged_at TIMESTAMP",
         # Volunteer shift reminder ("know before you go" for FOH volunteers)
         "ALTER TABLE productions ADD COLUMN IF NOT EXISTS foh_reminder_config TEXT",
         "ALTER TABLE event_rsvps ADD COLUMN IF NOT EXISTS foh_reminder_sent_at TIMESTAMP",
@@ -34084,6 +34088,8 @@ def public_ticket_request():
              f'Tickets: {info["show"]} ({when})', info['order_id'], f'${amount/100:,.2f}', info['date'],
              'ticket_exchange' if kind == 'exchange' else 'ticket_refund', amount if kind == 'refund' else None,
              (d.get('reason_category') or ('exchange' if kind == 'exchange' else 'other'))[:60], detail[:4000], kind == 'refund'))
+        if kind == 'exchange':
+            execute(conn, 'UPDATE refund_requests SET exchange_performance_id=%s WHERE ref_number=%s', (d.get('new_performance_id'), ref))
         conn.commit()
         try:
             send_email([email], f'We got your ticket {kind} request ({ref})', build_hwtc_email_html(f'Ticket {kind} request received',
@@ -34099,6 +34105,335 @@ def public_ticket_request():
         except Exception as e:
             app.logger.warning(f'ticket request emails failed: {e}')
         return jsonify({'ok': True, 'ref': ref})
+    finally:
+        conn.close()
+
+
+# ══ Ticket exchanges: move a paid order to another performance ═══════════
+# A "Ticket Exchange" request (from /ticket-policy) is finished one of two
+# ways: staff email the buyer a link to pick their own seats for the new
+# date (/ticket-exchange/<token>), or staff open that same page themselves
+# and pick for them. Either way the order and its tickets move in place to
+# the new performance: same order, same payment, same confirmation codes
+# (now good only for the new date), new seats. The old seats go back on
+# sale because no ticket points at them any more.
+def _exch_when(p):
+    import datetime as _dte
+    try:
+        d = _dte.date.fromisoformat(str(p.get('performance_date'))[:10])
+        txt = d.strftime('%a, %b ') + str(d.day)
+    except Exception:
+        txt = str(p.get('performance_date') or '')[:10]
+    t = _fmt_time12(p.get('performance_time') or '')
+    return txt + (' at ' + t if t else '')
+
+
+def _exch_perf_open_to_patron(p):
+    return bool(p) and (p.get('status') in ('on_sale', 'presale', 'sold_out')) and not perf_online_sales_closed(p)
+
+
+def _exch_open_seats(conn, perf, staff=False):
+    """(set of seat ids someone could move into, {seat id: seat row})."""
+    fid = perf['id']
+    _clear_expired_holds(conn, fid)
+    seats = fetchall(conn, 'SELECT * FROM seat_map_seats WHERE seat_map_id=%s AND COALESCE(active,TRUE)=TRUE', (perf['seat_map_id'],)) or []
+    sold = {r['seat_id'] for r in (fetchall(conn, '''SELECT t.seat_id FROM tickets t JOIN ticket_orders o ON o.id=t.ticket_order_id
+        WHERE t.performance_id=%s AND t.seat_id IS NOT NULL AND o.status NOT IN ('refunded','cancelled')''', (fid,)) or [])}
+    held = {r['seat_id']: (r['session_token'] if not r.get('rush_ref') else '__rush__')
+            for r in (fetchall(conn, 'SELECT seat_id, session_token, rush_ref FROM seat_holds WHERE performance_id=%s', (fid,)) or [])}
+    out = {s['id'] for s in seats if s['id'] not in sold and s['id'] not in held}
+    if not staff:
+        out -= set(active_seat_blocks(conn, fid).keys())
+        try:
+            comp, _, _ = companion_seat_states(conn, perf, seats, sold, held, '')
+            out -= {k for k, v in comp.items() if v == 'held_for_access'}
+        except Exception:
+            pass
+        try:
+            rs = rush_state(conn, perf)
+            if rs and rs.get('block_ids'):
+                out -= set(rs['block_ids'])
+        except Exception:
+            pass
+    return out, {s['id']: s for s in seats}
+
+
+def _exch_order_tickets(conn, oid):
+    return fetchall(conn, '''SELECT t.*, tt.name AS type_name, COALESCE(tt.is_rush,FALSE) AS is_rush
+        FROM tickets t LEFT JOIN ticket_types tt ON tt.id=t.ticket_type_id WHERE t.ticket_order_id=%s ORDER BY t.seat_label''', (oid,)) or []
+
+
+def _exchange_ticket_order(conn, oid, new_pid, seat_ids, staff=False):
+    """Moves a paid order to another performance. Returns (result, error)."""
+    o = fetchone(conn, 'SELECT * FROM ticket_orders WHERE id=%s', (oid,))
+    if not o or o.get('status') != 'completed':
+        return None, 'This isn\'t a paid ticket order, so it can\'t be exchanged.'
+    old = fetchone(conn, 'SELECT * FROM performances WHERE id=%s', (o['performance_id'],))
+    new = fetchone(conn, 'SELECT * FROM performances WHERE id=%s', (new_pid,)) if new_pid else None
+    if not new or not old or new['production_id'] != old['production_id']:
+        return None, 'Pick another performance of the same show.'
+    if new['id'] == old['id']:
+        return None, 'These tickets are already for that performance.'
+    if new.get('status') == 'cancelled':
+        return None, 'That performance is cancelled.'
+    if not staff and not _exch_perf_open_to_patron(new):
+        return None, 'That performance isn\'t available for exchanges. Pick another date.'
+    tix = _exch_order_tickets(conn, oid)
+    if not tix:
+        return None, 'This order has no tickets to move.'
+    if any(t.get('checked_in_at') for t in tix):
+        return None, 'These tickets were already scanned at the door, so they can\'t be exchanged.'
+    if any(t.get('is_rush') for t in tix):
+        return None, 'This order includes rush tickets, which are final sale. Exchange it by hand if you want to make an exception.'
+    n = len(tix)
+    if new.get('reserved_seating') and new.get('seat_map_id'):
+        ids = list(dict.fromkeys([str(x) for x in (seat_ids or []) if x]))
+        if len(ids) != n:
+            return None, f'Pick {n} seat{"s" if n != 1 else ""}.'
+        open_ids, by_id = _exch_open_seats(conn, new, staff)
+        bad = [(by_id.get(i) or {}).get('seat_label') or 'A seat' for i in ids if i not in open_ids]
+        if bad:
+            return None, ', '.join(bad) + (' is' if len(bad) == 1 else ' are') + ' no longer available. Pick different seats.'
+        new_seats = [by_id[i] for i in ids]
+    else:
+        rem = ga_remaining(conn, new)
+        if rem is not None and rem < n:
+            return None, f'Only {rem} ticket{"s" if rem != 1 else ""} left for that performance.'
+        new_seats = [None] * n
+    old_labels = [t.get('seat_label') or '' for t in tix]
+    seats_json = []
+    for t, s in zip(tix, new_seats):
+        label = s['seat_label'] if s else (t.get('type_name') or 'General admission')
+        execute(conn, '''UPDATE tickets SET performance_id=%s, seat_id=%s, seat_label=%s, section=%s,
+                obstructed_view=%s, view_note=%s WHERE id=%s''',
+                (new['id'], s['id'] if s else None, label, (s.get('section') if s else '') or '',
+                 bool(s.get('obstructed_view')) if s else False, (s.get('view_note') if s else '') or '', t['id']))
+        seats_json.append({'seat_id': s['id'] if s else None, 'ticket_type_id': t.get('ticket_type_id'),
+                           'seat_label': label, 'price_cents': int(t.get('price_cents') or 0)})
+    old_when, new_when = _exch_when(old), _exch_when(new)
+    stamp = f' · Exchanged from {old_when} to {new_when} on {now_eastern().strftime("%b %d").replace(" 0", " ")}' \
+            + (f' by {session.get("name")}' if staff and session.get('name') else '') \
+            + (f' (was {", ".join(old_labels)})' if any(old_labels) else '')
+    execute(conn, '''UPDATE ticket_orders SET performance_id=%s, seats_json=%s, kbyg_sent_at=NULL, tickets_email_sent_at=NULL,
+            notes=COALESCE(notes,'') || %s WHERE id=%s''', (new['id'], json.dumps(seats_json), stamp, oid))
+    execute(conn, 'UPDATE cast_family_links SET performance_id=%s WHERE ticket_order_id=%s', (new['id'], oid))
+    if any(new_seats):
+        execute(conn, 'DELETE FROM seat_holds WHERE performance_id=%s AND seat_id = ANY(%s)', (new['id'], [s['id'] for s in new_seats if s]))
+    conn.commit()
+    for pid_ in (old['id'], new['id']):
+        try:
+            update_ga_sold_out(conn, pid_)
+        except Exception:
+            pass
+    conn.commit()
+    emailed = False
+    try:
+        emailed = bool(send_ticket_email(conn, oid, 'confirmation'))
+    except Exception as e:
+        app.logger.warning(f'exchange ticket email failed: {e}')
+    return {'old_when': old_when, 'new_when': new_when, 'old_seats': old_labels,
+            'new_seats': [x['seat_label'] for x in seats_json if x['seat_id']], 'emailed': emailed,
+            'email': o.get('guardian_email') or ''}, None
+
+
+def _exch_request(conn, rid=None, token=None):
+    if token:
+        return fetchone(conn, "SELECT * FROM refund_requests WHERE exchange_token=%s AND request_type='ticket_exchange'", (token,))
+    return fetchone(conn, 'SELECT * FROM refund_requests WHERE id=%s', (rid,))
+
+
+def _exch_suggested_perf(rr, perfs):
+    if rr.get('exchange_performance_id') and any(p['id'] == rr['exchange_performance_id'] for p in perfs):
+        return rr['exchange_performance_id']
+    m = re.search(r'Exchange to: (\d{4}-\d{2}-\d{2})(?: ([0-9:]+ [AP]M))?', rr.get('reason_detail') or '')
+    if m:
+        for p in perfs:
+            if p['date'] == m.group(1) and (not m.group(2) or _fmt_time12(p.get('time') or '') == m.group(2)):
+                return p['id']
+    return None
+
+
+def _exch_bundle(conn, rr, staff=False):
+    """What the exchange screens need for one request."""
+    oid = (rr.get('square_order_id') or '').strip()
+    o = fetchone(conn, 'SELECT * FROM ticket_orders WHERE id=%s', (oid,)) if oid else None
+    if not o:
+        return None, 'This request isn\'t linked to a ticket order.'
+    old = fetchone(conn, '''SELECT pf.*, p.name AS show_name FROM performances pf JOIN productions p ON p.id=pf.production_id
+        WHERE pf.id=%s''', (o['performance_id'],))
+    perfs = fetchall(conn, '''SELECT * FROM performances WHERE production_id=%s AND id<>%s AND COALESCE(status,'')<>'cancelled'
+        ORDER BY performance_date, performance_time''', (old['production_id'], old['id'])) or []
+    tix = _exch_order_tickets(conn, oid)
+    out_perfs = []
+    for p in perfs:
+        open_to_patron = _exch_perf_open_to_patron(p)
+        if not staff and not open_to_patron:
+            continue
+        if p.get('reserved_seating') and p.get('seat_map_id'):
+            left = len(_exch_open_seats(conn, p, staff)[0])
+        else:
+            left = ga_remaining(conn, p)
+        out_perfs.append({'id': p['id'], 'when': _exch_when(p), 'date': str(p['performance_date'])[:10],
+                          'time': p.get('performance_time') or '', 'reserved': bool(p.get('reserved_seating') and p.get('seat_map_id')),
+                          'seats_left': left, 'status': p.get('status') or '', 'past': perf_online_sales_closed(p),
+                          'open_to_patron': open_to_patron})
+    base = APP_BASE_URL.rstrip('/')
+    return {'request_id': rr['id'], 'ref': rr.get('ref_number'), 'order_id': oid, 'status': o.get('status'),
+            'name': o.get('guardian_name') or rr.get('requester_name') or '', 'email': o.get('guardian_email') or rr.get('requester_email') or '',
+            'show': old['show_name'], 'current': {'id': old['id'], 'when': _exch_when(old), 'started': perf_online_sales_closed(old)},
+            'tickets': [{'label': t.get('seat_label') or '', 'type': t.get('type_name') or '', 'checked_in': bool(t.get('checked_in_at')),
+                         'rush': bool(t.get('is_rush'))} for t in tix],
+            'performances': out_perfs, 'suggested_performance_id': _exch_suggested_perf(rr, out_perfs),
+            'link_sent_at': str(rr.get('exchange_link_sent_at') or '')[:19] or None,
+            'exchanged_at': str(rr.get('exchanged_at') or '')[:19] or None,
+            'link': (base + '/ticket-exchange/' + rr['exchange_token']) if rr.get('exchange_token') else None}, None
+
+
+def _exch_ensure_token(conn, rr, perf_id=None):
+    import secrets
+    tok = rr.get('exchange_token') or secrets.token_urlsafe(24)
+    execute(conn, '''UPDATE refund_requests SET exchange_token=%s, exchange_performance_id=COALESCE(%s, exchange_performance_id),
+        status=CASE WHEN status='pending' THEN 'approved' ELSE status END WHERE id=%s''', (tok, perf_id, rr['id']))
+    conn.commit()
+    return tok
+
+
+def _exch_mark_done(conn, rr, res, by):
+    note = f'Exchanged to {res["new_when"]}' + (f' (seats {", ".join(res["new_seats"])})' if res.get('new_seats') else '') + f' by {by}.'
+    execute(conn, '''UPDATE refund_requests SET status='processed', exchanged_at=NOW(), reviewed_by=%s, reviewed_at=NOW(),
+        admin_notes=TRIM(COALESCE(admin_notes,'') || ' ' || %s) WHERE id=%s''', (by, note, rr['id']))
+    conn.commit()
+
+
+@app.route('/api/refund-requests/<rid>/exchange', methods=['GET'])
+def refund_request_exchange_info(rid):
+    err = require_permission('refund_requests', 'view')
+    if err: return err
+    conn = get_db()
+    try:
+        rr = _exch_request(conn, rid)
+        if not rr:
+            return jsonify({'error': 'Request not found'}), 404
+        data, e = _exch_bundle(conn, rr, staff=True)
+        return jsonify(data) if data else (jsonify({'error': e}), 400)
+    finally:
+        conn.close()
+
+
+@app.route('/api/refund-requests/<rid>/exchange/link', methods=['POST'])
+def refund_request_exchange_link(rid):
+    """Makes (or reuses) the buyer's pick-your-seats link. send=true emails it."""
+    err = require_permission('refund_requests')
+    if err: return err
+    d = request.json or {}
+    conn = get_db()
+    try:
+        rr = _exch_request(conn, rid)
+        if not rr or rr.get('request_type') != 'ticket_exchange':
+            return jsonify({'error': 'Request not found'}), 404
+        if rr.get('exchanged_at'):
+            return jsonify({'error': 'This exchange is already done.'}), 400
+        data, e = _exch_bundle(conn, rr, staff=True)
+        if not data:
+            return jsonify({'error': e}), 400
+        pid = (d.get('performance_id') or '').strip() or None
+        if pid and not any(p['id'] == pid for p in data['performances']):
+            return jsonify({'error': 'Pick another performance of the same show.'}), 400
+        tok = _exch_ensure_token(conn, rr, pid)
+        link = APP_BASE_URL.rstrip('/') + '/ticket-exchange/' + tok
+        if d.get('send'):
+            perf = next((p for p in data['performances'] if p['id'] == pid), None) if pid else None
+            if perf and not perf['open_to_patron']:
+                return jsonify({'error': 'That performance isn\'t open for sales, so the buyer can\'t pick it. Pick seats for them instead.'}), 400
+            first = (data['name'] or '').split(' ')[0] or 'there'
+            n = len(data['tickets'])
+            body = (f'<p>Hi {_h(first)},</p><p>We can exchange your {n} ticket{"s" if n != 1 else ""} for <strong>{_h(data["show"])}</strong> '
+                    f'from {_h(data["current"]["when"])}' + (f' to <strong>{_h(perf["when"])}</strong>' if perf else '') + '.</p>'
+                    + '<p>Use the button below to choose your seats. Seats are first come, first served, so it\'s best to pick soon. '
+                    'Your new tickets will be emailed to you as soon as you confirm.</p>'
+                    + f'<p style="text-align:center;margin:22px 0"><a href="{link}" style="background:#16728b;color:#fff;padding:12px 22px;border-radius:8px;'
+                    'text-decoration:none;font-weight:700;display:inline-block">Choose my seats</a></p>'
+                    + '<p style="font-size:13px;color:#6b7280">Your current tickets stay good until you finish the exchange.</p>')
+            ok, mail_err = send_email([data['email']], f'Choose your seats: {data["show"]} ticket exchange',
+                                      build_hwtc_email_html('Choose your new seats', body), source='ticket_exchange')
+            if not ok:
+                return jsonify({'error': f'The email didn\'t send: {mail_err}', 'link': link}), 400
+            execute(conn, 'UPDATE refund_requests SET exchange_link_sent_at=NOW() WHERE id=%s', (rid,))
+            conn.commit()
+        return jsonify({'ok': True, 'link': link})
+    finally:
+        conn.close()
+
+
+@app.route('/ticket-exchange/<token>')
+def ticket_exchange_page(token):
+    return send_from_directory('static', 'ticket-exchange.html')
+
+
+def _exch_staff_ok():
+    return bool(session.get('user_id')) and require_permission('refund_requests') is None
+
+
+@app.route('/api/public/ticket-exchange/<token>', methods=['GET'])
+def public_ticket_exchange_info(token):
+    staff = request.args.get('staff') == '1' and _exch_staff_ok()
+    conn = get_db()
+    try:
+        rr = _exch_request(conn, token=token)
+        if not rr:
+            return jsonify({'error': 'This exchange link isn\'t valid. Contact us and we\'ll help.'}), 404
+        data, e = _exch_bundle(conn, rr, staff=staff)
+        if not data:
+            return jsonify({'error': e}), 400
+        data['staff'] = staff
+        data.pop('link', None)
+        if data['exchanged_at']:
+            o = fetchone(conn, 'SELECT o.*, pf.performance_date, pf.performance_time FROM ticket_orders o JOIN performances pf ON pf.id=o.performance_id WHERE o.id=%s', (data['order_id'],))
+            data['done'] = {'when': _exch_when(o), 'seats': [t['label'] for t in data['tickets']]}
+        elif not staff and data['current']['started']:
+            data['closed'] = 'Your original performance has already started, so this exchange link has closed. Contact us if you need help.'
+        data['name'] = (data['name'] or '').split(' ')[0]
+        data.pop('email', None)
+        return jsonify(data)
+    finally:
+        conn.close()
+
+
+@app.route('/api/public/ticket-exchange/<token>', methods=['POST'])
+def public_ticket_exchange_submit(token):
+    d = request.json or {}
+    staff = bool(d.get('staff')) and _exch_staff_ok()
+    conn = get_db()
+    try:
+        rr = _exch_request(conn, token=token)
+        if not rr:
+            return jsonify({'error': 'This exchange link isn\'t valid.'}), 404
+        if rr.get('exchanged_at'):
+            return jsonify({'error': 'This exchange is already done. Check your email for your new tickets.'}), 400
+        if rr.get('status') == 'denied':
+            return jsonify({'error': 'This exchange request was closed. Contact us if you need help.'}), 400
+        oid = (rr.get('square_order_id') or '').strip()
+        o = fetchone(conn, 'SELECT o.*, pf.performance_date, pf.performance_time, pf.sales_close_at FROM ticket_orders o JOIN performances pf ON pf.id=o.performance_id WHERE o.id=%s', (oid,)) if oid else None
+        if not o:
+            return jsonify({'error': 'We couldn\'t find your order. Contact us and we\'ll help.'}), 400
+        if not staff and perf_online_sales_closed(o):
+            return jsonify({'error': 'Your original performance has already started, so it can\'t be exchanged now.'}), 400
+        res, e = _exchange_ticket_order(conn, oid, d.get('performance_id'), d.get('seat_ids') or [], staff=staff)
+        if e:
+            return jsonify({'error': e}), 400
+        by = session.get('name') if staff else 'the buyer (exchange link)'
+        _exch_mark_done(conn, rr, res, by or 'staff')
+        if not staff:
+            try:
+                send_email([_setting(conn, 'refund_notify_email') or 'info@hwtco.org'], f'Ticket exchange done: {rr.get("ref_number")}',
+                    build_hwtc_email_html('A buyer finished their ticket exchange',
+                        f'<p><strong>{_h(rr.get("requester_name") or "")}</strong> moved their tickets from {_h(res["old_when"])} to '
+                        f'<strong>{_h(res["new_when"])}</strong>' + (f' (seats {_h(", ".join(res["new_seats"]))})' if res['new_seats'] else '')
+                        + '. Their new tickets were emailed to them.</p>'), source='ticket_exchange')
+            except Exception:
+                pass
+        res.pop('email', None)
+        return jsonify({'ok': True, **res})
     finally:
         conn.close()
 

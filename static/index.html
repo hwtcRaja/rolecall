@@ -39139,6 +39139,7 @@ var _rrDetailOpenId = null
 async function openRefundRequestDetail(rid){
  var rr = _rrList.find(function(r){ return r.id===rid })
  if(!rr) return
+ if(rr.request_type==='ticket_exchange') return openTicketExchangeDetail(rr)
  _rrDetailSelectedOrder = null
  _rrDetailOpenId = rid
  var sm = rrStatusMeta(rr.status)
@@ -39185,6 +39186,84 @@ async function openRefundRequestDetail(rid){
  } else {
    updateRrAmountUI('rr-detail', capCents)
  }
+}
+
+// ── Ticket exchange requests ────────────────────────────────────────────
+// Moves the buyer's paid order to another date: either email them a link
+// to pick their own seats, or open that same page and pick for them.
+var _txData = null, _txRR = null
+async function openTicketExchangeDetail(rr){
+ _txRR = rr
+ document.getElementById('rr-detail-overlay')?.remove()
+ var sm = rrStatusMeta(rr.status)
+ var overlay = document.createElement('div')
+ overlay.id = 'rr-detail-overlay'
+ overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:10001;display:flex;align-items:center;justify-content:center;padding:20px'
+ overlay.innerHTML = '<div style="background:var(--surface);border-radius:14px;width:100%;max-width:560px;padding:24px;max-height:90vh;overflow-y:auto">'
+   + '<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:4px">'
+   + '<div style="font-size:16px;font-weight:800;color:var(--teal-dark)">'+escHtml(rr.requester_name||'Ticket exchange')+'</div>'
+   + '<span style="font-size:10px;font-weight:700;padding:3px 9px;border-radius:10px;background:'+sm.bg+';color:'+sm.c+'">'+sm.l.toUpperCase()+'</span></div>'
+   + '<div style="font-size:12.5px;color:var(--text-muted);margin-bottom:14px">'+escHtml(rr.ref_number)+' · Ticket Exchange · '+escHtml(rr.requester_email||'')+(rr.requester_phone?' · '+escHtml(rr.requester_phone):'')+'</div>'
+   + (rr.reason_detail?'<div style="font-size:13px;background:var(--bg);padding:10px 12px;border-radius:8px;margin-bottom:14px;white-space:pre-wrap">'+escHtml(rr.reason_detail)+'</div>':'')
+   + '<div id="tx-body" style="font-size:13px;color:var(--text-muted)">Loading the order…</div>'
+   + '<div class="form-group" style="margin-top:14px"><label>Internal Notes</label><textarea id="rr-detail-notes" rows="2" style="width:100%;padding:9px 12px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;resize:vertical;box-sizing:border-box">'+escHtml(rr.admin_notes||'')+'</textarea></div>'
+   + '<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;margin-top:6px">'
+   + '<button class="btn btn-secondary" onclick="document.getElementById(\'rr-detail-overlay\').remove()">Close</button>'
+   + (canEdit('refund_requests') && !['denied','processed'].includes(rr.status)?'<button class="btn btn-secondary" style="color:#991b1b" onclick="saveRefundRequestStatus(\''+rr.id+'\',\'denied\')">Deny</button>':'')
+   + '</div></div>'
+ overlay.addEventListener('click', function(e){ if(e.target===overlay) overlay.remove() })
+ document.body.appendChild(overlay)
+ var d = await api('/api/refund-requests/'+rr.id+'/exchange')
+ var body = document.getElementById('tx-body'); if(!body) return
+ if(!d || d.error){ body.innerHTML = '<div style="color:#991b1b">'+escHtml((d&&d.error)||'Couldn\'t load the order.')+'</div>'; return }
+ _txData = d
+ var tix = '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">'+d.tickets.map(function(t){
+     return '<span style="background:var(--bg);border-radius:999px;padding:3px 10px;font-size:12.5px">'+escHtml(t.label||t.type)+(t.checked_in?' · scanned':'')+(t.rush?' · rush':'')+'</span>' }).join('')+'</div>'
+ var h = '<div style="color:var(--text);margin-bottom:12px"><div style="font-size:11px;text-transform:uppercase;font-weight:700;color:var(--text-muted)">Current tickets</div>'
+   + '<strong>'+escHtml(d.show)+'</strong> · '+escHtml(d.current.when)+tix+'</div>'
+ if(d.exchanged_at){
+   body.innerHTML = h + '<div style="padding:10px 12px;background:#ecfdf5;border-radius:8px;color:#065f46;font-weight:600">Exchange done. The order now shows the new date above.</div>'
+   return
+ }
+ if(d.status !== 'completed'){ body.innerHTML = h + '<div style="color:#991b1b">This order isn\'t a paid order, so it can\'t be exchanged.</div>'; return }
+ var opts = d.performances.map(function(p){
+   var left = p.seats_left===null ? 'open' : p.seats_left+' open'
+   return '<option value="'+p.id+'" '+(p.id===d.suggested_performance_id?'selected':'')+'>'+escHtml(p.when)+' · '+left+(p.open_to_patron?'':' · not on sale')+(p.past?' · already started':'')+'</option>' }).join('')
+ h += '<div class="form-group"><label>Move to</label><select id="tx-perf" style="width:100%">'+(d.suggested_performance_id?'':'<option value="">Choose a performance…</option>')+opts+'</select></div>'
+ h += (d.link_sent_at?'<div style="font-size:12.5px;margin-bottom:10px;color:var(--text)">Seat link emailed '+escHtml(fmtDateTimeShort(d.link_sent_at))+'. Waiting on the buyer.</div>':'')
+ if(canEdit('refund_requests')){
+   h += '<div style="display:flex;gap:8px;flex-wrap:wrap">'
+     + '<button class="btn btn-primary" onclick="txSendLink(true)">'+(d.link_sent_at?'Email the link again':'Email them a link to pick seats')+'</button>'
+     + '<button class="btn btn-secondary" onclick="txPickForThem()">Pick seats for them</button>'
+     + '<button class="btn btn-secondary btn-sm" onclick="txCopyLink()">Copy link</button></div>'
+     + '<div style="font-size:12px;color:var(--text-muted);margin-top:8px;line-height:1.5">Either way, the order moves to the new date, the old seats go back on sale, and the buyer gets their updated tickets by email.</div>'
+ }
+ body.innerHTML = h
+}
+function fmtDateTimeShort(s){ try{ var d = new Date(String(s).replace(' ','T')); return d.toLocaleString('en-US',{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) }catch(e){ return s } }
+async function txSendLink(send){
+ var pid = document.getElementById('tx-perf')?.value || ''
+ if(send && !pid){ toast('Pick the performance first','error'); return null }
+ var res = await api('/api/refund-requests/'+_txData.request_id+'/exchange/link', 'POST', {performance_id: pid, send: !!send})
+ if(!res || res.error){ toast((res&&res.error)||'Error','error'); return null }
+ if(send){
+   toast('Link emailed to '+_txData.email,'success')
+   await loadRefundRequestsPage()
+   var rr = _rrList.find(function(r){ return r.id===_txData.request_id }) || Object.assign({}, _txRR, {status: _txRR.status==='pending' ? 'approved' : _txRR.status})
+   openTicketExchangeDetail(rr)
+ }
+ return res.link
+}
+async function txPickForThem(){
+ var w = window.open('about:blank', '_blank')
+ var link = await txSendLink(false)
+ if(!link){ if(w) w.close(); return }
+ if(w) w.location = link.replace(/^https?:\/\/[^/]+/, '') + '?staff=1'
+ document.getElementById('rr-detail-overlay')?.remove()
+}
+async function txCopyLink(){
+ var link = await txSendLink(false); if(!link) return
+ try{ await navigator.clipboard.writeText(link); toast('Link copied','success') }catch(e){ prompt('Copy this link:', link) }
 }
 
 function rrParseAmountPaid(amountPaidStr){

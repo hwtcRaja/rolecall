@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exchange your tickets · Horizon West Theater Company</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:#f5f5f4;color:#1c1917}
+  .wrap{max-width:760px;margin:0 auto;padding:22px 16px 60px}
+  .brand{display:flex;align-items:center;gap:10px;margin-bottom:16px}
+  .brand img{height:42px}
+  .card{background:#fff;border:1px solid #e7e5e4;border-radius:14px;padding:20px;margin-bottom:14px}
+  h1{font-size:22px;margin:0 0 4px;color:#134e5e}
+  h2{font-size:15px;margin:0 0 10px;color:#134e5e}
+  .muted{color:#78716c;font-size:14px}
+  .staff{background:#f3e8ff;color:#6b21a8;border-radius:8px;padding:8px 12px;font-size:13px;font-weight:600;margin-bottom:12px}
+  .tix{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .chip{background:#f5f5f4;border-radius:999px;padding:4px 10px;font-size:13px}
+  .dates{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px}
+  .date{border:1.5px solid #d6d3d1;border-radius:10px;padding:10px 12px;cursor:pointer;background:#fff;text-align:left;font:inherit}
+  .date strong{display:block;font-size:14px}
+  .date span{font-size:12px;color:#78716c}
+  .date.on{border-color:#16728b;background:#ecfeff}
+  .date:disabled{opacity:.45;cursor:not-allowed}
+  #map{width:100%;height:min(420px,60vh);border:1px solid #e7e5e4;border-radius:10px;background:#fafaf9;touch-action:manipulation}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:#57534e;margin-top:8px}
+  .legend i{display:inline-block;width:12px;height:12px;border-radius:50%;vertical-align:-1px;margin-right:5px}
+  .bar{background:#fff;border-top:1px solid #e7e5e4;padding:12px 16px;display:flex;align-items:center;gap:12px;justify-content:space-between;border-radius:14px;box-shadow:0 -4px 16px rgba(0,0,0,.05)}
+  .btn{background:#16728b;color:#fff;border:0;border-radius:9px;padding:12px 20px;font-weight:700;font-size:15px;cursor:pointer}
+  .btn:disabled{background:#a8a29e;cursor:not-allowed}
+  .err{color:#b91c1c;font-size:14px;margin-top:8px}
+  .ok{font-size:15px;line-height:1.5}
+  .ga{font-size:14px;line-height:1.5}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand"><img src="/static/images/hwtc_logo_teal.png" alt="Horizon West Theater Company" onerror="this.style.display='none'"></div>
+  <div id="app"><div class="card muted">Loading…</div></div>
+</div>
+<script>
+var TOKEN = location.pathname.split('/').filter(Boolean).pop()
+var STAFF = new URLSearchParams(location.search).get('staff') === '1'
+var D = null, PERF = null, SEATS = [], PICK = [], BUSY = false
+
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c] }) }
+
+async function load(){
+  var r = await fetch('/api/public/ticket-exchange/'+encodeURIComponent(TOKEN)+(STAFF?'?staff=1':''))
+  var d = await r.json()
+  if(!r.ok){ document.getElementById('app').innerHTML = '<div class="card">'+esc(d.error||'Something went wrong.')+'</div>'; return }
+  D = d
+  if(d.done) return showDone(d.done.when, d.done.seats, true)
+  if(d.closed){ document.getElementById('app').innerHTML = '<div class="card"><h1>Exchange closed</h1><p class="muted">'+esc(d.closed)+'</p></div>'; return }
+  render()
+  var first = d.performances.find(function(p){ return p.id === d.suggested_performance_id }) || (d.performances.length === 1 ? d.performances[0] : null)
+  if(first) pickPerf(first.id)
+}
+
+function render(){
+  var n = D.tickets.length
+  var h = ''
+  if(D.staff) h += '<div class="staff">Staff view: you\'re picking seats for '+esc(D.name||'this buyer')+'. House seats and closed dates are available to you.</div>'
+  h += '<div class="card"><h1>Exchange your tickets</h1>'
+     + '<div class="muted">'+(D.name && !D.staff?'Hi '+esc(D.name)+'. ':'')+'Your '+n+' ticket'+(n!==1?'s':'')+' for <strong>'+esc(D.show)+'</strong> on '+esc(D.current.when)+':</div>'
+     + '<div class="tix">'+D.tickets.map(function(t){ return '<span class="chip">'+esc(t.label||t.type||'Ticket')+'</span>' }).join('')+'</div></div>'
+  h += '<div class="card"><h2>1. Pick a new date</h2>'
+  if(!D.performances.length) h += '<div class="muted">There are no other performances open right now. Contact us and we\'ll help.</div>'
+  else h += '<div class="dates">'+D.performances.map(function(p){
+      var full = p.seats_left !== null && p.seats_left < n
+      var sub = p.seats_left === null ? 'Seats available' : (p.seats_left + ' seat'+(p.seats_left!==1?'s':'')+' open')
+      if(D.staff && !p.open_to_patron) sub += ' · not on sale'
+      return '<button class="date" id="d-'+p.id+'" onclick="pickPerf(\''+p.id+'\')" '+(full?'disabled':'')+'><strong>'+esc(p.when)+'</strong><span>'+(full?'Not enough seats':sub)+'</span></button>'
+    }).join('')+'</div>'
+  h += '</div><div id="seat-card"></div>'
+  document.getElementById('app').innerHTML = h
+}
+
+async function pickPerf(id){
+  PERF = D.performances.find(function(p){ return p.id === id }); PICK = []
+  document.querySelectorAll('.date').forEach(function(b){ b.classList.toggle('on', b.id === 'd-'+id) })
+  var box = document.getElementById('seat-card')
+  if(!PERF.reserved){
+    box.innerHTML = '<div class="card"><h2>2. Confirm</h2><div class="ga">'+esc(PERF.when)+' has general admission seating, so you can sit anywhere when you arrive.</div></div>' + barHtml()
+    updateBar(); return
+  }
+  box.innerHTML = '<div class="card"><h2>2. Choose '+D.tickets.length+' seat'+(D.tickets.length!==1?'s':'')+'</h2><div class="muted">Loading seats…</div></div>'
+  var r = await fetch('/api/public/performances/'+encodeURIComponent(id)+'/seat-status')
+  var d = await r.json()
+  SEATS = (d.seats||[]).map(function(s){ s.x = +s.x; s.y = +s.y; return s })
+  box.innerHTML = '<div class="card"><h2>2. Choose '+D.tickets.length+' seat'+(D.tickets.length!==1?'s':'')+'</h2>'
+    + '<div class="muted" style="margin-bottom:10px">Tap seats to select them. Tap again to unselect.</div>'
+    + '<div id="map"></div>'
+    + '<div class="legend"><span><i style="background:#fff;border:2px solid #16728b"></i>Open</span><span><i style="background:#16728b"></i>Your pick</span><span><i style="background:#d6d3d1"></i>Taken</span>'
+    + (D.staff?'<span><i style="background:#fff;border:2px solid #7c3aed"></i>House / held seat</span>':'')+'</div></div>' + barHtml()
+  drawMap(d.stage); updateBar()
+}
+
+function pickable(s){ return s.status === 'available' || (D.staff && s.status === 'held') }
+
+function drawMap(stage){
+  var el = document.getElementById('map'); if(!el) return
+  if(!SEATS.length){ el.innerHTML = '<div class="muted" style="padding:20px">No seat map for this performance.</div>'; return }
+  var xs = SEATS.map(function(s){ return s.x }), ys = SEATS.map(function(s){ return s.y })
+  if(stage){ xs.push(stage.x - stage.width/2, stage.x + stage.width/2); ys.push(stage.y - stage.depth/2, stage.y + stage.depth/2) }
+  var minX = Math.min.apply(null, xs)-1, maxX = Math.max.apply(null, xs)+1, minY = Math.min.apply(null, ys)-1, maxY = Math.max.apply(null, ys)+1
+  var svg = '<svg viewBox="'+minX+' '+minY+' '+(maxX-minX)+' '+(maxY-minY)+'" preserveAspectRatio="xMidYMid meet" style="width:100%;height:100%;display:block">'
+  if(stage) svg += '<g transform="translate('+stage.x+','+stage.y+') rotate('+(stage.rotation||0)+')"><rect x="'+(-stage.width/2)+'" y="'+(-stage.depth/2)+'" width="'+stage.width+'" height="'+stage.depth+'" rx="0.2" fill="#e7e5e4"/><text x="0" y="0.15" text-anchor="middle" font-size="0.6" font-weight="700" fill="#78716c">STAGE</text></g>'
+  SEATS.forEach(function(s){
+    var on = PICK.indexOf(s.id) >= 0, can = pickable(s)
+    var fill = on ? '#16728b' : (can ? '#fff' : '#d6d3d1')
+    var stroke = on ? '#16728b' : (can ? (s.status==='held' ? '#7c3aed' : '#16728b') : '#d6d3d1')
+    svg += '<circle data-id="'+s.id+'" cx="'+s.x+'" cy="'+s.y+'" r="0.4" fill="'+fill+'" stroke="'+stroke+'" stroke-width="0.09" style="cursor:'+(can?'pointer':'default')+'"><title>'+esc(s.seat_label)+(s.accessible?' (wheelchair space)':'')+(s.obstructed_view?' (partial view)':'')+'</title></circle>'
+    if(s.accessible) svg += '<text x="'+s.x+'" y="'+(s.y+0.17)+'" text-anchor="middle" font-size="0.45" fill="'+(on?'#fff':'#57534e')+'" pointer-events="none">♿</text>'
+  })
+  el.innerHTML = svg + '</svg>'
+  el.querySelector('svg').addEventListener('click', function(e){
+    var id = e.target && e.target.getAttribute && e.target.getAttribute('data-id'); if(!id) return
+    var s = SEATS.find(function(x){ return x.id === id }); if(!s || !pickable(s)) return
+    var i = PICK.indexOf(id)
+    if(i >= 0) PICK.splice(i, 1)
+    else { if(PICK.length >= D.tickets.length) PICK.shift(); PICK.push(id) }
+    drawMap(stage); updateBar()
+  })
+}
+
+function barHtml(){ return '<div class="bar"><div id="bar-txt" class="muted"></div><button class="btn" id="go" onclick="confirmExchange()">Confirm exchange</button></div><div id="err" class="err"></div>' }
+
+function updateBar(){
+  var t = document.getElementById('bar-txt'), b = document.getElementById('go'); if(!t || !b) return
+  var n = D.tickets.length
+  if(!PERF.reserved){ t.innerHTML = esc(PERF.when) + ' · ' + n + ' ticket'+(n!==1?'s':''); b.disabled = BUSY; return }
+  var labels = PICK.map(function(id){ return (SEATS.find(function(s){ return s.id === id })||{}).seat_label })
+  t.innerHTML = PICK.length ? '<strong>'+esc(labels.join(', '))+'</strong> · '+PICK.length+' of '+n : 'Pick '+n+' seat'+(n!==1?'s':'')
+  b.disabled = BUSY || PICK.length !== n
+}
+
+async function confirmExchange(){
+  if(BUSY) return
+  BUSY = true; updateBar()
+  var err = document.getElementById('err'); err.textContent = ''
+  document.getElementById('go').textContent = 'Exchanging…'
+  try{
+    var r = await fetch('/api/public/ticket-exchange/'+encodeURIComponent(TOKEN), {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({performance_id: PERF.id, seat_ids: PICK, staff: D.staff})})
+    var d = await r.json()
+    if(!r.ok){
+      err.textContent = d.error || 'Something went wrong. Please try again.'
+      BUSY = false; document.getElementById('go').textContent = 'Confirm exchange'
+      if(PERF.reserved) pickPerf(PERF.id)
+      updateBar(); return
+    }
+    showDone(d.new_when, d.new_seats, false, d)
+  }catch(e){
+    err.textContent = 'Couldn\'t reach the server. Check your connection and try again.'
+    BUSY = false; document.getElementById('go').textContent = 'Confirm exchange'; updateBar()
+  }
+}
+
+function showDone(when, seats, already, res){
+  var seatTxt = (seats||[]).length ? '<p>Seats: <strong>'+esc(seats.join(', '))+'</strong></p>' : ''
+  var mail = D && D.staff
+    ? (res && res.emailed ? '<p>New tickets were emailed to the buyer.</p>' : '<p>The tickets email didn\'t send. Resend it from the order in Marquee.</p>')
+    : '<p>Your updated tickets are on their way to your email. They\'re only good for the new date now.</p>'
+  document.getElementById('app').innerHTML = '<div class="card ok"><h1>'+(already?'Already exchanged':'You\'re all set')+'</h1>'
+    + '<p>'+(already?'These tickets were moved to':'Your tickets are now for')+' <strong>'+esc(when)+'</strong>'+(D?' · '+esc(D.show):'')+'.</p>' + seatTxt
+    + (already ? '<p class="muted">Check your email for your tickets. Contact us if you need anything else.</p>' : mail) + '</div>'
+}
+
+load()
+</script>
+</body>
+</html>

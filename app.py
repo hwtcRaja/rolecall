@@ -40908,10 +40908,91 @@ def _acquire_single_worker_lock():
     except FileExistsError:
         return False
 
+SCHED_LOCK_KEY = 482917301   # Postgres advisory lock id for "this worker runs the scheduler"
+_SCHED_STATE = {'pid': None, 'since': None}
+
+
 def _start_oncall_scheduler():
-    if not _acquire_single_worker_lock():
-        app.logger.info('Scheduler already running in another worker process — skipping here')
-        return
+    """Starts a small watcher thread in every worker. Exactly one worker at
+    a time holds a Postgres advisory lock and runs the scheduler. The lock is
+    tied to that worker's database connection, so if the worker crashes or is
+    recycled, Postgres releases the lock and another worker takes over within
+    about 30 seconds. (The old /tmp lock file stayed behind when the scheduler
+    worker died, so no worker ran scheduled jobs until the next deploy.)"""
+    import threading
+    t = threading.Thread(target=_scheduler_leader_loop, daemon=True, name='scheduler-leader')
+    t.start()
+
+
+def _scheduler_leader_loop():
+    import time, os
+    sched, lconn = None, None
+    while True:
+        try:
+            if lconn is None or lconn.closed:
+                lconn = psycopg2.connect(DATABASE_URL)
+                lconn.autocommit = True
+            cur = lconn.cursor()
+            if sched is None:
+                cur.execute('SELECT pg_try_advisory_lock(%s)', (SCHED_LOCK_KEY,))
+                if cur.fetchone()[0]:
+                    sched = _build_and_start_scheduler()
+                    if sched is None:   # couldn't start: let another worker try
+                        cur.execute('SELECT pg_advisory_unlock(%s)', (SCHED_LOCK_KEY,))
+                    else:
+                        _SCHED_STATE['pid'] = os.getpid(); _SCHED_STATE['since'] = now_eastern().strftime('%Y-%m-%d %H:%M:%S')
+                        app.logger.info(f'Scheduler running in worker {os.getpid()}')
+            else:
+                cur.execute('SELECT 1')   # connection alive = we still hold the lock
+        except Exception as e:
+            app.logger.warning(f'Scheduler leader check failed: {e}')
+            # our connection (and so the lock) may be gone: stop so we never run twice
+            if sched is not None:
+                try: sched.shutdown(wait=False)
+                except Exception: pass
+                sched = None
+            try:
+                if lconn is not None: lconn.close()
+            except Exception: pass
+            lconn = None
+        time.sleep(30)
+
+
+def _sched_record(name, ok=True, result=None, error=None):
+    """Remember when each scheduled job last ran, for /api/admin/scheduler-status."""
+    import os
+    try:
+        c = get_db()
+        try:
+            try: st = json.loads(_setting(c, 'scheduler_status', '{}') or '{}')
+            except Exception: st = {}
+            st['worker'] = os.getpid(); st['leader_since'] = _SCHED_STATE.get('since')
+            jobs = st.setdefault('jobs', {})
+            j = jobs.setdefault(name, {})
+            j['last_run'] = now_eastern().strftime('%Y-%m-%d %H:%M:%S')
+            j['ok'] = ok
+            if result is not None: j['result'] = result
+            if ok: j.pop('error', None)
+            else:
+                j['error'] = str(error)[:300]; j['error_at'] = j['last_run']
+            _set_setting(c, 'scheduler_status', json.dumps(st))
+            c.commit()
+        finally:
+            c.close()
+    except Exception:
+        pass
+
+
+def _sched_run(name, fn):
+    try:
+        res = fn()
+        _sched_record(name, True, res)
+    except Exception as e:
+        app.logger.warning(f'Scheduled job {name} failed: {e}')
+        _sched_record(name, False, error=e)
+
+
+def _build_and_start_scheduler():
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
         from apscheduler.triggers.cron import CronTrigger
@@ -41016,16 +41097,6 @@ def _start_oncall_scheduler():
                     sync_ticket_square_fees()
             except Exception as e:
                 app.logger.warning(f'Ticket fee sync error: {e}')
-            try:
-                if now_eastern().minute % 10 == 0:
-                    send_due_kbyg_reminders()
-            except Exception as e:
-                app.logger.warning(f'Know-before-you-go reminders error: {e}')
-            try:
-                if now_eastern().minute % 10 == 3:
-                    send_due_foh_reminders()
-            except Exception as e:
-                app.logger.warning(f'Volunteer shift reminders error: {e}')
         scheduler.add_job(_daily_ticket_report_tick, CronTrigger(minute='*'), id='daily_ticket_report',
                           max_instances=1, coalesce=True, misfire_grace_time=30)
         scheduler.add_job(sad_auto_open_due_lotteries, CronTrigger(minute='*'), id='sad_auto_open',
@@ -41059,12 +41130,107 @@ def _start_oncall_scheduler():
         # Nightly cleanup rules from /admin/storage (only the ones an admin turned on)
         scheduler.add_job(run_nightly_purge, CronTrigger(hour=4, minute=15),
                           id='storage_cleanup', max_instances=1, coalesce=True, misfire_grace_time=3600)
+        # Guest and volunteer reminders run as their own jobs so a slow step
+        # in the minute tick (Square syncs, Slack reports) can't make them miss
+        # their minute. Both look for anything due and not yet sent, so a
+        # skipped run is picked up by the next one.
+        scheduler.add_job(lambda: _sched_run('know_before_you_go', send_due_kbyg_reminders), CronTrigger(minute='*/5'),
+                          id='kbyg_reminders', max_instances=1, coalesce=True, misfire_grace_time=240)
+        scheduler.add_job(lambda: _sched_run('volunteer_reminders', send_due_foh_reminders), CronTrigger(minute='2-59/5'),
+                          id='foh_reminders', max_instances=1, coalesce=True, misfire_grace_time=240)
+        scheduler.add_job(lambda: _sched_record('heartbeat'), CronTrigger(minute='*'), id='sched_heartbeat',
+                          max_instances=1, coalesce=True, misfire_grace_time=30)
         scheduler.start()
         app.logger.info('On-call report scheduler started')
+        return scheduler
     except ImportError:
         app.logger.warning('APScheduler not installed — auto on-call reports disabled')
     except Exception as e:
         app.logger.warning(f'Could not start scheduler (non-fatal): {e}')
+    return None
+
+@app.route('/api/admin/scheduler-status', methods=['GET'])
+def admin_scheduler_status():
+    """Is the scheduler running, when did each reminder job last run, and
+    what is waiting to go out right now."""
+    err = require_permission('settings', 'view')
+    if err: return err
+    import datetime as _dt
+    conn = get_db()
+    try:
+        try: st = json.loads(_setting(conn, 'scheduler_status', '{}') or '{}')
+        except Exception: st = {}
+        now = now_eastern().replace(tzinfo=None)
+        hb = ((st.get('jobs') or {}).get('heartbeat') or {}).get('last_run')
+        age = None
+        try: age = int((now - _dt.datetime.fromisoformat(hb)).total_seconds()) if hb else None
+        except Exception: pass
+        # Know before you go: paid orders inside their reminder window, not sent yet
+        kb = fetchall(conn, """SELECT o.id, o.guardian_name, pf.performance_date, pf.performance_time, pr.name AS show,
+                COALESCE(pr.kbyg_hours_before, 24) AS hrs, COALESCE(pr.kbyg_enabled, TRUE) AS on_
+            FROM ticket_orders o JOIN performances pf ON pf.id=o.performance_id JOIN productions pr ON pr.id=pf.production_id
+            WHERE o.status='completed' AND o.kbyg_sent_at IS NULL AND COALESCE(o.guardian_email,'') <> ''
+              AND COALESCE(o.sale_channel,'public') <> 'test' AND pf.performance_date BETWEEN %s AND %s
+              AND COALESCE(pf.status,'') <> 'cancelled'""",
+            ((now.date() - _dt.timedelta(days=1)).isoformat(), (now.date() + _dt.timedelta(days=3)).isoformat())) or []
+        kb_due, kb_off = {}, {}
+        for r in kb:
+            try:
+                d = _dt.date.fromisoformat(str(r['performance_date'])[:10]); t = (r.get('performance_time') or '19:00')[:5]
+                start = _dt.datetime.combine(d, _dt.time(int(t[:2]), int(t[3:5])))
+            except Exception:
+                continue
+            if start - _dt.timedelta(hours=int(r['hrs'] or 24)) <= now < start:
+                key = f"{r['show']} · {d.strftime('%a %b')} {d.day} {_fmt_time12(t)}"
+                (kb_due if r['on_'] else kb_off)[key] = (kb_due if r['on_'] else kb_off).get(key, 0) + 1
+        # Volunteer reminders: sign-ups on shows inside their window, not sent yet
+        fo = fetchall(conn, """SELECT e.*, p.foh_reminder_config, p.name AS prod_name,
+                (SELECT COUNT(*) FROM event_rsvps r WHERE r.event_id=e.id AND r.role_id IS NOT NULL
+                   AND r.status IN ('confirmed','interested') AND r.foh_reminder_sent_at IS NULL) AS unsent
+            FROM events e JOIN productions p ON p.id=e.production_id
+            WHERE e.event_date BETWEEN %s AND %s AND COALESCE(e.status,'') <> 'cancelled'""",
+            (now.date().isoformat(), (now.date() + _dt.timedelta(days=3)).isoformat())) or []
+        fo_due, fo_off = {}, {}
+        for ev in fo:
+            if not ev['unsent']: continue
+            prod = {'name': ev['prod_name'], 'foh_reminder_config': ev['foh_reminder_config']}
+            cfg = foh_reminder_config(prod); start = _foh_event_start(ev)
+            if not start: continue
+            start = start.replace(tzinfo=None) if getattr(start, 'tzinfo', None) else start
+            if start - _dt.timedelta(hours=int(cfg.get('hours_before') or 24)) <= now < start:
+                key = f"{ev['prod_name']} · {ev.get('name') or ''} {str(ev['event_date'])[:10]}"
+                (fo_due if cfg.get('enabled') else fo_off)[key] = int(ev['unsent'])
+        return jsonify({
+            'running': age is not None and age < 180,
+            'last_heartbeat': hb, 'seconds_since_heartbeat': age,
+            'worker': st.get('worker'), 'leader_since': st.get('leader_since'),
+            'this_worker': os.getpid(), 'this_worker_runs_scheduler': _SCHED_STATE.get('pid') == os.getpid(),
+            'jobs': {k: v for k, v in (st.get('jobs') or {}).items() if k != 'heartbeat'},
+            'waiting_now': {
+                'know_before_you_go': kb_due, 'know_before_you_go_turned_off_for_show': kb_off,
+                'volunteer_reminders': fo_due, 'volunteer_reminders_turned_off_for_show': fo_off},
+            'note': 'Anything under waiting_now should go out within 5 minutes while running is true. POST to /api/admin/scheduler-status/run with {"job":"kbyg"} or {"job":"foh"} to send it right now.'})
+    finally:
+        conn.close()
+
+
+@app.route('/api/admin/scheduler-status/run', methods=['POST'])
+def admin_scheduler_run_now():
+    err = require_permission('settings')
+    if err: return err
+    job = ((request.get_json(silent=True) or {}).get('job') or '').strip()
+    fns = {'kbyg': ('know_before_you_go', send_due_kbyg_reminders), 'foh': ('volunteer_reminders', send_due_foh_reminders)}
+    if job not in fns:
+        return jsonify({'error': 'job must be "kbyg" or "foh"'}), 400
+    name, fn = fns[job]
+    try:
+        res = fn()
+        _sched_record(name, True, res)
+        return jsonify({'ok': True, 'result': res})
+    except Exception as e:
+        _sched_record(name, False, error=e)
+        return jsonify({'error': str(e)}), 500
+
 
 @app.route('/api/admin/backfill-participant-data', methods=['POST'])
 def backfill_participant_data():
@@ -60779,6 +60945,7 @@ def send_due_kbyg_reminders():
     conn = get_db()
     try:
         now = now_eastern()
+        n_sent = n_failed = 0
         rows = fetchall(conn, '''SELECT o.id, pf.performance_date, pf.performance_time, COALESCE(pr.kbyg_hours_before, 24) AS hrs
             FROM ticket_orders o JOIN performances pf ON pf.id=o.performance_id JOIN productions pr ON pr.id=pf.production_id
             WHERE o.status='completed' AND o.kbyg_sent_at IS NULL AND COALESCE(o.guardian_email,'') <> ''
@@ -60794,11 +60961,14 @@ def send_due_kbyg_reminders():
                 continue
             if start - _dt.timedelta(hours=int(r['hrs'] or 24)) <= now < start:
                 try:
-                    send_ticket_email(conn, r['id'], 'reminder')
+                    if send_ticket_email(conn, r['id'], 'reminder'): n_sent += 1
+                    else: n_failed += 1
                 except Exception as e:
+                    n_failed += 1
                     app.logger.warning(f'KBYG email failed for {r["id"]}: {e}')
     finally:
         conn.close()
+    return {'sent': n_sent, 'failed': n_failed}
 
 
 # ══ Volunteer reminder for front-of-house shifts ══════════════════════════
@@ -60943,6 +61113,7 @@ def send_due_foh_reminders():
     conn = get_db()
     try:
         now = now_eastern()
+        n_sent = n_failed = 0
         evs = fetchall(conn, """SELECT e.*, p.foh_reminder_config, p.name AS prod_name FROM events e JOIN productions p ON p.id=e.production_id
             WHERE e.event_date BETWEEN %s AND %s AND COALESCE(e.status,'') <> 'cancelled'
               AND p.foh_reminder_config LIKE '%%"enabled": true%%'
@@ -60956,11 +61127,14 @@ def send_due_foh_reminders():
             if not cfg.get('enabled') or not start: continue
             if start - _dt.timedelta(hours=int(cfg.get('hours_before') or 24)) <= now < start:
                 try:
-                    send_foh_reminders_for_event(conn, ev, prod)
+                    _s, _f = send_foh_reminders_for_event(conn, ev, prod)
+                    n_sent += len(_s or []); n_failed += len(_f or [])
                 except Exception as e:
+                    n_failed += 1
                     app.logger.warning(f'FOH reminder failed for event {ev["id"]}: {e}')
     finally:
         conn.close()
+    return {'sent': n_sent, 'failed': n_failed}
 
 
 def _foh_event_and_prod(conn, eid):

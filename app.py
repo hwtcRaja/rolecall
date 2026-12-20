@@ -61504,6 +61504,7 @@ def house_manager_data(fid):
                 if t:
                     s['status'] = 'in' if t['checked_in_at'] else 'sold'
                     s['ticket_id'] = t['id']; s['who'] = t['guardian_name']
+                    if t['checked_in_at']: s['in_ago_s'] = t.get('in_ago_s')
                 elif s['id'] in blocks:
                     s['status'] = 'held'; s['who'] = blocks[s['id']]['holder_name']
                     s['volunteer'] = (blocks[s['id']]['holder_name'] or '').startswith('Volunteer:')

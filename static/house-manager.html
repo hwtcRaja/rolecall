@@ -10,7 +10,12 @@
 <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <style>
 :root{--bg:#0d1f26;--panel:#13303a;--panel2:#173a46;--line:rgba(255,255,255,.12);--muted:rgba(255,255,255,.62);
-  --in:#22c55e;--sold:#64748b;--open:#16728b;--held:#8b5cf6;--cart:#f59e0b;--bad:#ef4444;--gold:#f4b740}
+  --in:#22c55e;--sold:#64748b;--open:#16728b;--held:#8b5cf6;--cart:#f59e0b;--bad:#ef4444;--gold:#f4b740;
+  /* seat map colors: different in brightness AND fill so states read at a glance on a dim screen */
+  --s-open:#4ade80;--s-sold:#3f4c5e;--s-in:#60a5fa;--s-recent:#fb923c;--s-held:#c4b5fd;--s-cart:#facc15;--s-pick:#ffffff;--s-own:#f472b6}
+@keyframes seatpulse{0%{r:.45;opacity:.9}100%{r:1.15;opacity:0}}
+.pulse{animation:seatpulse 1.4s ease-out infinite}
+.legend i.sw,.sw{width:14px;height:14px;border-radius:50%;display:inline-block;box-sizing:border-box;flex-shrink:0}
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:'DM Sans',-apple-system,sans-serif;background:var(--bg);color:#fff;min-height:100vh}
 button,input,select{font-family:inherit;font-size:14px}
@@ -146,6 +151,27 @@ function clockHTML(p){
   else txt = 'Started '+Math.round(-s/60)+' min ago'
   return '<b>'+txt+'</b>'+(p.doors_time?'Doors '+t12(p.doors_time)+' · ':'')+'Curtain '+t12(p.time)
 }
+// ── Seat colors ──
+// open = green ring (hollow), sold = dark slate, here = blue, just scanned
+// (last 2 min) = orange, held = lilac dashed ring, in a cart = yellow,
+// picked = white with a dark ring. Hollow vs solid keeps "open" obvious
+// even for colorblind staff.
+var RECENT_S = 120
+function seatState(s){ return s.status==='in' && s.in_ago_s!=null && s.in_ago_s >= -60 && s.in_ago_s < RECENT_S ? 'recent' : s.status }
+function seatPaint(st, r){
+  r = r || 0.4
+  if(st==='open') return ' r="'+(r-0.04)+'" fill="rgba(74,222,128,.14)" stroke="var(--s-open)" stroke-width="0.1"'
+  if(st==='held') return ' r="'+(r-0.04)+'" fill="rgba(196,181,253,.12)" stroke="var(--s-held)" stroke-width="0.09" stroke-dasharray="0.16 0.1"'
+  var f = {sold:'var(--s-sold)', 'in':'var(--s-in)', recent:'var(--s-recent)', cart:'var(--s-cart)', pick:'var(--s-pick)', own:'var(--s-own)'}[st] || 'var(--s-sold)'
+  return ' r="'+r+'" fill="'+f+'"' + (st==='pick' ? ' stroke="#0b1d23" stroke-width="0.07"' : '')
+}
+function seatTextColor(st){ return (st==='in'||st==='recent'||st==='cart'||st==='pick'||st==='own') ? '#0b1d23' : st==='open' ? '#bbf7d0' : st==='held' ? '#ede9fe' : '#e2e8f0' }
+function legendHTML(items){
+  var sw = {open:'background:rgba(74,222,128,.14);border:2px solid var(--s-open)', held:'background:rgba(196,181,253,.12);border:2px dashed var(--s-held)',
+            sold:'background:var(--s-sold)', 'in':'background:var(--s-in)', recent:'background:var(--s-recent)', cart:'background:var(--s-cart)', pick:'background:#fff;border:2px solid #0b1d23', own:'background:var(--s-own)'}
+  return items.map(function(l){ return '<span><i class="sw" style="'+sw[l[0]]+'"></i>'+l[1]+'</span>' }).join('')
+}
+
 function render(){
   var d = DATA, p = d.performance, m = d.metrics
   document.getElementById('title').textContent = p.production_name
@@ -167,22 +193,26 @@ function render(){
     + '</div><div class="main">'
   // map
   if(p.reserved && d.seats.length){
-    var col = {'in':'var(--in)', sold:'var(--sold)', open:'var(--open)', held:'var(--held)', cart:'var(--cart)'}
+    var newest = null
+    d.seats.forEach(function(s){ if(seatState(s)==='recent' && (!newest || s.in_ago_s < newest.in_ago_s)) newest = s })
     var xs = d.seats.map(function(s){ return +s.x }), ys = d.seats.map(function(s){ return +s.y })
     var minX=Math.min.apply(null,xs)-1, maxX=Math.max.apply(null,xs)+1, minY=Math.min.apply(null,ys)-(SHOW_LABELS?1.8:1), maxY=Math.max.apply(null,ys)+1
     var svg = '<svg viewBox="'+minX+' '+minY+' '+(maxX-minX)+' '+(maxY-minY)+'" preserveAspectRatio="xMidYMid meet">'
     d.seats.forEach(function(s){
-      var tip = esc(s.seat_label||'')+(s.who?' — '+esc(s.who):'')+(s.status==='in'?' (here)':s.status==='sold'?' (not here yet)':s.status==='held'?' (held)':s.status==='cart'?' (in a cart)':' (open)')
+      var st = seatState(s)
+      var tip = esc(s.seat_label||'')+(s.who?' — '+esc(s.who):'')+(st==='recent'?' (just scanned in)':s.status==='in'?' (here)':s.status==='sold'?' (not here yet)':s.status==='held'?' (held)':s.status==='cart'?' (in a cart)':' (open)')
       var click = s.ticket_id ? ' onclick="openTicket(\''+s.ticket_id+'\')" style="cursor:pointer"' : ''
-      var ring = OPEN_TICKET && s.ticket_id===OPEN_TICKET ? ' stroke="var(--gold)" stroke-width="0.14"' : ''
+      var sel = OPEN_TICKET && s.ticket_id===OPEN_TICKET
       if(SELL && SELL.info && SELL.info.reserved && s.status==='open'){
         click = ' onclick="doorToggleSeat(\''+s.id+'\',\''+esc(s.seat_label||'').replace(/'/g,"\\'")+'\')" style="cursor:pointer"'
-        if(SELL.seats[s.id]) ring = ' stroke="var(--gold)" stroke-width="0.18"'
+        if(SELL.seats[s.id]) st = 'pick'
       }
-      svg += '<circle cx="'+s.x+'" cy="'+s.y+'" r="0.4" fill="'+col[s.status]+'"'+ring+click+'><title>'+tip+'</title></circle>'
+      if(newest && s.id===newest.id) svg += '<circle class="pulse" cx="'+s.x+'" cy="'+s.y+'" r="0.45" fill="none" stroke="var(--s-recent)" stroke-width="0.12" style="pointer-events:none"/>'
+      if(sel) svg += '<circle cx="'+s.x+'" cy="'+s.y+'" r="0.58" fill="none" stroke="#fff" stroke-width="0.12" style="pointer-events:none"/>'
+      svg += '<circle cx="'+s.x+'" cy="'+s.y+'"'+seatPaint(st)+click+'><title>'+tip+'</title></circle>'
       if(SHOW_LABELS && s.seat_label){
         var lab = String(s.seat_label), fs = lab.length <= 2 ? 0.32 : lab.length === 3 ? 0.27 : 0.22
-        svg += '<text x="'+s.x+'" y="'+(+s.y + fs*0.36)+'" font-size="'+fs+'" text-anchor="middle" font-weight="700" fill="'+(s.status==='sold'||s.status==='in'?'#052e16':'#fff')+'" style="pointer-events:none"'
+        svg += '<text x="'+s.x+'" y="'+(+s.y + fs*0.36)+'" font-size="'+fs+'" text-anchor="middle" font-weight="700" fill="'+seatTextColor(st)+'" style="pointer-events:none"'
           + (lab.length > 4 ? ' textLength="0.72" lengthAdjust="spacingAndGlyphs"' : '') + '>'+esc(lab)+'</text>'
       }
     })
@@ -197,7 +227,7 @@ function render(){
     }
     svg += '</svg>'
     html += '<div class="panel"><div class="map">'+svg+'</div><div class="legend">'
-      + [['in','Here'],['sold','Sold, not here yet'],['open','Open'],['held','Held by staff'],['cart','In a cart']].map(function(l){ return '<span><i style="background:'+col[l[0]]+'"></i>'+l[1]+'</span>' }).join('')
+      + legendHTML([['open','Open'],['sold','Sold, not here yet'],['in','Here'],['recent','Just scanned (2 min)'],['held','Held by staff'],['cart','In a cart']])
       + '<span>Click a seat for details</span>'
       + '<label class="switch" style="margin-left:auto"><input type="checkbox" '+(SHOW_LABELS?'checked':'')+' onchange="setShowLabels(this.checked)"/><span class="track"><span class="knob"></span></span>Seat &amp; section numbers</label></div></div>'
   } else {
@@ -259,7 +289,8 @@ function listHTML(){
     var cls = {ok:'c-in', manual:'c-in', already:'c-warn', wrong_show:'c-warn', invalid:'c-bad', undo:'c-warn'}
     var lab = {ok:'Scanned in', manual:'Checked in by hand', already:'Already in', wrong_show:'Wrong date', invalid:'Not valid', undo:'Undone'}
     return d.scan_log.length ? d.scan_log.map(function(l){
-      return '<div class="item"'+(l.ticket_id?' onclick="openTicket(\''+l.ticket_id+'\')"':'')+'><span class="chip '+(cls[l.result]||'c-out')+'">'+esc(lab[l.result]||l.result)+'</span> '
+      var fresh = (l.result==='ok'||l.result==='manual') && l.ago_s!=null && l.ago_s >= -60 && l.ago_s < RECENT_S
+      return '<div class="item"'+(fresh?' style="box-shadow:inset 3px 0 0 var(--s-recent)"':'')+(l.ticket_id?' onclick="openTicket(\''+l.ticket_id+'\')"':'')+'><span class="chip '+(cls[l.result]||'c-out')+'">'+esc(lab[l.result]||l.result)+'</span> '
         + '<span class="n">'+esc(l.name||l.code||'')+'</span>'+(l.seat_label?' · '+esc(l.seat_label):'')
         + '<div class="d">'+esc(l.message||'')+' · '+ago(l.ago_s)+(l.scanned_by?' · '+esc(l.scanned_by):'')+'</div></div>'
     }).join('') : '<div class="empty">No scans yet. Problems (wrong date, invalid codes, double scans) show up here in red and orange.</div>'
@@ -323,15 +354,14 @@ function doorMapSVG(){
   if(!seats.length) return '<div class="empty">Seat map not loaded yet.</div>'
   var xs = seats.map(function(s){ return +s.x }), ys = seats.map(function(s){ return +s.y })
   var minX=Math.min.apply(null,xs)-1, maxX=Math.max.apply(null,xs)+1, minY=Math.min.apply(null,ys)-1, maxY=Math.max.apply(null,ys)+1
-  var col = {'in':'var(--sold)', sold:'var(--sold)', open:'var(--open)', held:'var(--held)', cart:'var(--cart)'}
   var w = Math.round(100*SELL.zoom)
   var svg = '<svg viewBox="'+minX+' '+minY+' '+(maxX-minX)+' '+(maxY-minY)+'" style="width:'+w+'%;display:block" preserveAspectRatio="xMidYMid meet">'
   seats.forEach(function(s){
     var mine = SELL.seats[s.id], open = s.status==='open'
     var lab = esc(s.seat_label||'').replace(/'/g,"\\'")
     svg += '<g'+(open||mine?' onclick="doorToggleSeat(\''+s.id+'\',\''+lab+'\')" style="cursor:pointer"':'')+'>'
-      + '<circle cx="'+s.x+'" cy="'+s.y+'" r="0.44" fill="'+(mine?'var(--gold)':col[s.status]||'var(--sold)')+'" opacity="'+(open||mine?1:0.45)+'"/>'
-      + (SELL.zoom >= 2 ? '<text x="'+s.x+'" y="'+(+s.y+0.13)+'" font-size="0.32" text-anchor="middle" fill="#fff" style="pointer-events:none">'+esc(s.seat_label||'')+'</text>' : '')
+      + '<circle cx="'+s.x+'" cy="'+s.y+'"'+seatPaint(mine?'pick':open?'open':s.status==='held'?'held':s.status==='cart'?'cart':'sold', 0.44)+' opacity="'+(open||mine?1:0.55)+'"/>'
+      + (SELL.zoom >= 2 ? '<text x="'+s.x+'" y="'+(+s.y+0.13)+'" font-size="0.32" text-anchor="middle" font-weight="700" fill="'+seatTextColor(mine?'pick':open?'open':'sold')+'" style="pointer-events:none">'+esc(s.seat_label||'')+'</text>' : '')
       + '<title>'+esc(s.seat_label||'')+'</title></g>'
   })
   return '<div style="overflow:auto;max-height:46vh;border:1px solid var(--line);border-radius:10px;background:#0b1d23;padding:6px;-webkit-overflow-scrolling:touch">'+svg+'</svg></div>'
@@ -362,7 +392,7 @@ function drawDoorSale(){
       + '<button class="btn" onclick="SELL.zoom=Math.min(4,SELL.zoom+1);drawDoorSale()" title="Zoom in">+</button></div>'
       + '<div id="door-find-msg" style="font-size:12px;color:var(--cart);min-height:14px"></div>'
       + '<div class="door-map">'+doorMapSVG()+'</div>'
-      + '<div style="font-size:11.5px;color:var(--muted);margin:6px 0 10px"><span style="color:var(--open)">●</span> open &nbsp;<span style="color:var(--gold)">●</span> picked &nbsp;<span style="opacity:.6">●</span> taken · zoom in to see seat numbers</div>'
+      + '<div class="legend" style="margin:6px 0 10px">'+legendHTML([['open','Open'],['pick','Picked'],['sold','Taken']])+'<span>Zoom in to see seat numbers</span></div>'
       + (picked.length ? '<div style="margin:0 0 12px">'+picked.map(function(id){ var p = SELL.seats[id]
           return '<button class="btn" onclick="doorCycleType(\''+id+'\')" title="Tap to change the ticket type" style="margin:0 6px 6px 0;background:var(--panel2)"><strong>'+esc(p.label)+'</strong> · '+esc(ttById(p.tt).name)+'</button>' }).join('')
           + '<div style="font-size:11.5px;color:var(--muted)">Tap a seat above to switch its ticket type. Tap it on the map again to remove it.</div></div>' : '')
@@ -530,7 +560,6 @@ function pickMapSVG(){
   if(!seats.length) return '<div class="empty">Seat map not loaded yet.</div>'
   var xs = seats.map(function(s){ return +s.x }), ys = seats.map(function(s){ return +s.y })
   var minX=Math.min.apply(null,xs)-1, maxX=Math.max.apply(null,xs)+1, minY=Math.min.apply(null,ys)-1, maxY=Math.max.apply(null,ys)+1
-  var col = {'in':'var(--sold)', sold:'var(--sold)', open:'var(--open)', held:'var(--held)', cart:'var(--cart)'}
   var moving = {}; (PICK.tickets||[]).forEach(function(t){ moving[t.id] = 1 })
   var svg = '<svg viewBox="'+minX+' '+minY+' '+(maxX-minX)+' '+(maxY-minY)+'" style="width:'+Math.round(100*PICK.zoom)+'%;display:block" preserveAspectRatio="xMidYMid meet">'
   seats.forEach(function(s){
@@ -538,8 +567,9 @@ function pickMapSVG(){
     var ok = s.status==='open' || (PICK.mode==='move' && s.status==='held' && !s.volunteer) || own
     var lab = esc(s.seat_label||'').replace(/'/g,"\\'")
     svg += '<g'+(ok||mine?' onclick="pickToggle(\''+s.id+'\',\''+lab+'\')" style="cursor:pointer"':'')+'>'
-      + '<circle cx="'+s.x+'" cy="'+s.y+'" r="0.44" fill="'+(mine?'var(--gold)':own?'#a78bfa':col[s.status]||'var(--sold)')+'" opacity="'+(ok||mine?1:0.4)+'"'+(s.volunteer?' stroke="#a78bfa" stroke-width="0.1"':'')+'/>'
-      + (PICK.zoom >= 2 ? '<text x="'+s.x+'" y="'+(+s.y+0.13)+'" font-size="0.32" text-anchor="middle" fill="#fff" style="pointer-events:none">'+esc(s.seat_label||'')+'</text>' : '')
+      + (function(){ var st = mine?'pick':own?'own':s.status==='open'?'open':s.status==='held'?'held':s.status==='cart'?'cart':'sold'
+          return '<circle cx="'+s.x+'" cy="'+s.y+'"'+seatPaint(st, 0.44)+' opacity="'+(ok||mine?1:0.5)+'"/>'
+            + (PICK.zoom >= 2 ? '<text x="'+s.x+'" y="'+(+s.y+0.13)+'" font-size="0.32" text-anchor="middle" font-weight="700" fill="'+seatTextColor(st)+'" style="pointer-events:none">'+esc(s.seat_label||'')+'</text>' : '') })()
       + '<title>'+esc(s.seat_label||'')+(s.who?' — '+esc(s.who):'')+'</title></g>'
   })
   return '<div class="pick-map" style="overflow:auto;max-height:46vh;border:1px solid var(--line);border-radius:10px;background:#0b1d23;padding:6px;-webkit-overflow-scrolling:touch">'+svg+'</svg></div>'
@@ -561,16 +591,17 @@ function drawPick(){
   if(PICK.mode==='move'){
     h += '<div style="font-size:13px;color:var(--muted);margin-bottom:6px">Moving <strong style="color:#fff">'+esc(PICK.who)+'</strong>: '
       + PICK.tickets.map(function(t){ return '<label style="display:inline-flex;gap:4px;align-items:center;margin-right:8px"><input type="checkbox" '+(t.on?'checked':'')+' onchange="pickTicketOn(\''+t.id+'\',this.checked)"/>'+esc(t.label)+'</label>' }).join('')+'</div>'
-      + '<div style="font-size:13px;margin-bottom:8px">Tap <strong>'+PICK.need+'</strong> open seat'+(PICK.need===1?'':'s')+' (blue). Picked: <strong style="color:var(--gold)">'+(picked.join(', ')||'none yet')+'</strong></div>'
+      + '<div style="font-size:13px;margin-bottom:8px">Tap <strong>'+PICK.need+'</strong> open seat'+(PICK.need===1?'':'s')+' (green rings). Picked: <strong style="color:#fff">'+(picked.join(', ')||'none yet')+'</strong></div>'
   } else {
     var names = (VOLS && VOLS.volunteers ? VOLS.volunteers : []).map(function(v){ return v.name })
-    h += '<div style="font-size:13px;color:var(--muted);margin-bottom:6px">Tap open seats (blue) to hold them tonight for ushers and volunteers. Held seats can\'t be sold online or at the door.</div>'
+    h += '<div style="font-size:13px;color:var(--muted);margin-bottom:6px">Tap open seats (green rings) to hold them tonight for ushers and volunteers. Held seats can\'t be sold online or at the door.</div>'
       + '<input class="inp" id="pk-name" list="pk-names" placeholder="Who (optional), e.g. Ushers or a name" value="'+esc(PICK.name||'')+'" oninput="PICK.name=this.value" style="width:100%;margin-bottom:8px"/>'
       + '<datalist id="pk-names">'+names.map(function(n){ return '<option value="'+esc(n)+'">' }).join('')+'</datalist>'
-      + '<div style="font-size:13px;margin-bottom:8px">Picked: <strong style="color:var(--gold)">'+(picked.join(', ')||'none yet')+'</strong></div>'
+      + '<div style="font-size:13px;margin-bottom:8px">Picked: <strong style="color:#fff">'+(picked.join(', ')||'none yet')+'</strong></div>'
   }
   h += '<div style="display:flex;gap:6px;margin-bottom:6px"><button class="btn" onclick="pickZoom(PICK.zoom-0.5)">−</button><button class="btn" onclick="pickZoom(PICK.zoom+0.5)">+</button>'
-    + '<span style="font-size:12px;color:var(--muted);align-self:center">Zoom in to see seat numbers'+(PICK.mode==='move'?' · purple = their current seats':'')+'</span></div>'
+      + '<span style="font-size:12px;color:var(--muted);align-self:center">Zoom in to see seat numbers</span></div>'
+    + '<div class="legend" style="margin:0 0 6px">'+legendHTML(PICK.mode==='move'?[['open','Open'],['pick','Picked'],['own','Their current seats'],['held','Held'],['sold','Taken']]:[['open','Open'],['pick','Picked'],['held','Held'],['sold','Taken']])+'</div>'
     + pickMapSVG()
   if(PICK.mode==='move'){
     h += '<label style="display:flex;gap:8px;align-items:center;margin:12px 0;font-size:14px"><input type="checkbox" '+(PICK.notify?'checked':'')+' onchange="PICK.notify=this.checked"/> Email them their new seats</label>'

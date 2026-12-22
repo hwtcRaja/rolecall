@@ -14311,10 +14311,11 @@ async function loadAudLostFiles(contextType, contextId){
  const waiting = people.filter(p=>!p.emailed && p.email)
  box.innerHTML = `<div class="card" style="padding:14px 18px;margin-bottom:14px;background:#fef2f2;border-color:#fecaca">
   <div style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap">
-   <div style="flex:1;min-width:240px">
+   <div style="flex:1;min-width:0;flex-basis:240px">
     <div style="font-size:13.5px;font-weight:800;color:#991b1b">${people.length} auditionee${people.length===1?'':'s'} need${people.length===1?'s':''} to re-upload a file</div>
     <div style="font-size:12.5px;color:#7f1d1d;margin-top:2px">These uploads were lost on our end. The email gives each person a link that opens their audition so they can add the file again.</div>
-    <div style="font-size:12.5px;margin-top:8px;line-height:1.7">${people.map(p=>`<span style="white-space:nowrap;margin-right:12px"><strong>${escHtml(p.name)}</strong> · ${p.lost.join(' + ')}${p.emailed?' <span style="color:#166534">· emailed '+escHtml(p.emailed)+'</span>':(p.email?'':' <span style="color:#b45309">· no email</span>')}</span>`).join('')}</div>
+    <details style="margin-top:8px" ${waiting.length?'open':''}><summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:#991b1b">${waiting.length?'Who needs the email':'Show who ('+people.length+', all emailed)'}</summary>
+    <div style="font-size:12.5px;margin-top:6px;line-height:1.7;display:flex;flex-wrap:wrap;column-gap:14px;row-gap:2px;min-width:0">${people.map(p=>`<span style="white-space:nowrap"><strong>${escHtml(p.name)}</strong> · ${p.lost.join(' + ')}${p.emailed?' <span style="color:#166534">· emailed '+escHtml(p.emailed)+'</span>':(p.email?'':' <span style="color:#b45309">· no email</span>')}</span>`).join('')}</div></details>
    </div>
    <div style="display:flex;flex-direction:column;gap:6px;flex-shrink:0">
     ${waiting.length?`<button class="btn btn-primary btn-sm" onclick="emailAudLostFiles('${contextType}','${contextId}',false)">Email ${waiting.length} ${waiting.length===1?'person':'people'}</button>`:''}
@@ -14386,8 +14387,17 @@ async function loadCheckinTab(contextType, contextId, isPoll){
 
 // ── Check-In tab: Queue / Schedule toggle ──
 function checkinModeToggle(contextType, contextId, mode){
+ const o = window.location.origin
+ const links = `<div style="display:flex;gap:6px;flex-wrap:wrap;flex-basis:100%;margin-top:2px">
+   <a class="btn btn-primary btn-sm" href="/audition-room-control/${contextType}/${contextId}" target="_blank">Open Room Control</a>
+   <a class="btn btn-primary btn-sm" href="/audition-board/${contextType}/${contextId}" target="_blank" title="Drag auditionee photos into role columns">Open Casting Board</a>
+   <a class="btn btn-secondary btn-sm" href="/audition-checkin/${contextType}/${contextId}" target="_blank">Open Check-In Kiosk</a>
+   <button class="btn btn-secondary btn-sm" onclick="copyQueueDisplayLink('${o}/audition-room-control/${contextType}/${contextId}')">Copy Room Control Link</button>
+   <button class="btn btn-secondary btn-sm" onclick="copyQueueDisplayLink('${o}/audition-checkin/${contextType}/${contextId}')">Copy Kiosk Link</button>
+   <button class="btn btn-secondary btn-sm" onclick="copyQueueDisplayLink('${o}/audition-queue/${contextType}/${contextId}')" title="Or just open ${window.location.host}/tv on the TV">Copy Lobby Display Link</button>
+  </div>`
  const pill = (m, label) => { const on = m===mode; return `<span onclick="setCheckinMode('${contextType}','${contextId}','${m}')" style="padding:7px 16px;border-radius:20px;font-size:12.5px;font-weight:700;cursor:pointer;border:1.5px solid ${on?'#145466':'var(--border)'};background:${on?'#145466':'transparent'};color:${on?'#fff':'var(--text-muted)'}">${label}</span>` }
- return `<div style="display:flex;gap:8px;margin-bottom:12px">${pill('queue','Queue')}${pill('schedule','Schedule')}</div>`
+ return `<div style="display:flex;gap:8px;margin-bottom:12px;align-items:center;flex-wrap:wrap">${pill('queue','Queue')}${pill('schedule','Schedule')}${links}</div>`
 }
 function setCheckinMode(contextType, contextId, mode){
  window._checkinMode = window._checkinMode || {}
@@ -14522,10 +14532,6 @@ function renderCheckinTab(root, contextType, contextId, checkins, submissions, d
      : `<div style="font-size:16px;color:var(--text-muted);margin-top:4px">No one called yet${onDeck?' — next up is #'+onDeck.queue_number:''}</div>`}
    </div>
    <div style="display:flex;gap:8px;flex-wrap:wrap">
-    <button class="btn btn-secondary btn-sm" onclick="copyQueueDisplayLink('${queueUrl}')" title="Or just open ${window.location.host}/tv on the TV — it shows today's audition automatically">Copy Lobby Display Link</button>
-    <button class="btn btn-secondary btn-sm" onclick="copyQueueDisplayLink('${kioskUrl}')">Copy Check-In Kiosk Link</button>
-    <button class="btn btn-secondary btn-sm" onclick="copyQueueDisplayLink('${roomControlUrl}')">Copy Room Control Link</button>
-    <a class="btn btn-secondary btn-sm" href="/audition-board/${contextType}/${contextId}" target="_blank" title="Drag auditionee photos into role columns">Open Casting Board</a>
     <button class="btn btn-primary" onclick="callNextCheckin('${contextType}','${contextId}')" ${waiting.length?'':'disabled style="opacity:0.5"'}>${called?'Complete & Call Next':'Call Next'}</button>
    </div>
   </div>

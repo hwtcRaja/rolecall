@@ -650,16 +650,21 @@ function buildRegistrationForm(formType, customFields, showCap, showAlmost){
     } else if(!allPast && !allUnavailable) {
       // Build bundle button if enabled
       var bundleHTML = ''
-      if(bundleEnabled && bundlePrice){
-        var individualTotal = sessions.reduce(function(sum, s){
+      // The package covers every date still to come. Hide it if one of them
+      // is full, so nobody pays the package price for fewer dates.
+      var _today0 = new Date(new Date().toDateString())
+      var _upcoming = sessions.filter(function(s){ return !(s.start_date && new Date(s.start_date+'T12:00:00') < _today0) })
+      var _anyFull = _upcoming.some(function(s){ return s.capacity && (s.enrolled_count||0) >= s.capacity })
+      if(bundleEnabled && bundlePrice && _upcoming.length && !_anyFull){
+        var individualTotal = _upcoming.reduce(function(sum, s){
           return sum + ((s.price_override !== null && s.price_override !== undefined) ? s.price_override : basePrice)
         }, 0)
         var savings = individualTotal - bundlePrice
         bundleHTML = '<div id="bundle-option" style="border:2.5px solid #145466;border-radius:12px;padding:16px 18px;margin-bottom:16px;background:#f0f9fb;cursor:pointer" onclick="selectBundle()">'
           + '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">'
           + '<div>'
-          + '<div style="font-size:15px;font-weight:800;color:#0d3d4d">'+escHtml(bundleLabel)+'</div>'
-          + '<div style="font-size:13px;color:#145466;margin-top:2px">All '+sessions.filter(function(s){ var p=s.start_date&&new Date(s.start_date+'T12:00:00')<new Date(new Date().toDateString()); return !p && !(s.capacity&&(s.enrolled_count||0)>=s.capacity) }).length+' available sessions included</div>'
+          + '<div class="bundle-title" style="font-size:15px;font-weight:800;color:#0d3d4d">'+escHtml(bundleLabel)+'</div>'
+          + '<div style="font-size:13px;color:#145466;margin-top:2px">All '+_upcoming.length+' remaining date'+(_upcoming.length===1?'':'s')+' included</div>'
           + (savings > 0 ? '<div style="font-size:12px;color:#16a34a;font-weight:700;margin-top:2px">Save $'+(savings/100).toFixed(2)+' vs buying individually</div>' : '')
           + '</div>'
           + '<div style="text-align:right">'
@@ -671,8 +676,8 @@ function buildRegistrationForm(formType, customFields, showCap, showAlmost){
       }
 
       // Standard checkbox list
-      sessionPickerHTML = '<div class="section-divider">Choose Your Session(s)</div>'
-        + (bundleHTML ? bundleHTML + '<div style="font-size:12px;font-weight:600;color:#6b7280;margin-bottom:8px;text-align:center">— or pick individual sessions below —</div>' : '<div style="font-size:13px;color:#6b7280;margin-bottom:10px">Select one or more sessions. Price is per session.</div>')
+      sessionPickerHTML = '<div class="section-divider">Choose Your Date(s)</div>'
+        + (bundleHTML ? bundleHTML + '<div style="font-size:12px;font-weight:600;color:#6b7280;margin-bottom:8px;text-align:center">— or pick individual dates below —</div>' : '<div style="font-size:13px;color:#6b7280;margin-bottom:10px">Select one or more dates. Price is per date.</div>')
         + sessions.map(function(s){
             var price = (s.price_override !== null && s.price_override !== undefined) ? s.price_override : basePrice
             var timeStr = (s.day_of_week ? s.day_of_week+' ' : '') + (s.start_time ? fmtTimeSess(s.start_time)+(s.end_time?' – '+fmtTimeSess(s.end_time):'') : '')
@@ -1096,6 +1101,9 @@ function onPaymentTypeChange(){
 
 document.addEventListener('change', function(e){
   if(e.target && e.target.classList.contains('session-checkbox')){
+    // unticking a date while the all-dates package is on means they want
+    // to pick dates themselves: drop the package, keep the other ticks
+    if(bundleSelected && !e.target.checked){ bundleSelected = false; paintBundle() }
     updateSessionPicker()
     checkAgeMismatch()
   }
@@ -1190,13 +1198,26 @@ function addSiblingBlock(){
 
 var bundleSelected = false
 
+function paintBundle(){
+  var bundleEl = document.getElementById('bundle-option')
+  if(bundleEl){
+    bundleEl.style.border = bundleSelected ? '2.5px solid #16a34a' : '2.5px solid #145466'
+    bundleEl.style.background = bundleSelected ? '#f0fdf4' : '#f0f9fb'
+    var titleEl = bundleEl.querySelector('.bundle-title')
+    if(titleEl) titleEl.textContent = (program.bundle_label||'All dates') + (bundleSelected ? ' ✓ Selected' : '')
+  }
+  updateSessionTotal()
+  var paySection = document.getElementById('payment-options-section')
+  if(paySection && program) paySection.innerHTML = buildPaymentOptions(program)
+}
+
 function selectBundle(){
   bundleSelected = !bundleSelected
   var bundleEl = document.getElementById('bundle-option')
   if(bundleEl){
     bundleEl.style.border = bundleSelected ? '2.5px solid #16a34a' : '2.5px solid #145466'
     bundleEl.style.background = bundleSelected ? '#f0fdf4' : '#f0f9fb'
-    var titleEl = bundleEl.querySelector('.option-title') || bundleEl.querySelector('div > div > div')
+    var titleEl = bundleEl.querySelector('.bundle-title')
     if(titleEl) titleEl.textContent = bundleSelected
       ? (program.bundle_label||'Book All Sessions') + ' ✓ Selected'
       : (program.bundle_label||'Book All Sessions')
@@ -1224,7 +1245,7 @@ function updateSessionTotal(){
   var prog = program
   if(bundleSelected && prog.bundle_enabled && prog.bundle_price){
     totalEl.style.display=''
-    totalEl.textContent = 'Bundle Total: $'+(prog.bundle_price/100).toFixed(2)
+    totalEl.textContent = (prog.bundle_label||'All dates')+': $'+(prog.bundle_price/100).toFixed(2)
     return
   }
   var total = 0
@@ -1764,7 +1785,7 @@ function updateSessionPicker(){
       var bundleLabel = (bundleSelected && program.bundle_enabled) ? (program.bundle_label||'Bundle') : null
       totalEl.textContent = bundleLabel
         ? bundleLabel + ' — $'+(displayTotal/100).toFixed(2)
-        : selectedSessionIds.length+' slot'+(selectedSessionIds.length===1?'':'s')+' selected'+(displayTotal>0?' — $'+(displayTotal/100).toFixed(2)+'/person':'')
+        : selectedSessionIds.length+' '+(isBookingMode?'slot':'date')+(selectedSessionIds.length===1?'':'s')+' selected'+(displayTotal>0?' — $'+(displayTotal/100).toFixed(2)+'/person':'')
     } else {
       totalEl.style.display = 'none'
     }

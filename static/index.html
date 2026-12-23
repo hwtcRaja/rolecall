@@ -30964,25 +30964,50 @@ function openRegistrationSettingsModal(pid, progOverride, saveEndpointOverride, 
     + '<input type="text" id="rs-schedule-notes" value="'+escHtml(prog.schedule_notes||'')+'" placeholder="e.g. No class July 4th week" style="width:100%;padding:9px 12px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box;outline:none"/></div>'
 
     // Sessions
-    + '<div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;color:var(--teal-dark);padding-top:14px;border-top:1px solid var(--border);margin-top:4px">Sessions</div>'
-    + '<div style="font-size:12px;color:var(--text-muted);margin-top:-6px;margin-bottom:10px">If enabled, participants choose one or more sessions when registering. Price is per session.</div>'
+    + '<div id="rs-sessions-section" style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;color:var(--teal-dark);padding-top:14px;border-top:1px solid var(--border);margin-top:4px">Class Dates &amp; Sessions</div>'
+    + '<div style="font-size:12px;color:var(--text-muted);margin-top:-6px;margin-bottom:10px;line-height:1.5">Use this when people sign up for specific dates, like every Saturday from January to March. They pick the dates they want, and each date has its own price. You can also offer all the dates as one package.</div>'
     + '<label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin-bottom:8px">'
     + '<input type="checkbox" id="rs-show-capacity" '+(prog.show_capacity_public!==false?'checked':'')+' style="accent-color:var(--teal)"/> Show enrollment counts publicly (spots filled, X / Y, etc.)</label>'
     + '<label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin-bottom:8px">'
     + '<input type="checkbox" id="rs-show-almost" '+(prog.show_almost_sold_out!==false?'checked':'')+' style="accent-color:var(--teal)"/> Show "Almost Sold Out" badge when &ge;90% full</label>'
     + '<label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin-bottom:8px">'
-    + '<input type="checkbox" id="rs-sessions-enabled" '+(prog.sessions_enabled?'checked':'')+' style="accent-color:var(--teal)"/> Enable sessions for this program</label>'
+    + '<input type="checkbox" id="rs-sessions-enabled" '+(prog.sessions_enabled?'checked':'')+' style="accent-color:var(--teal)"/> <strong>Let people pick which dates they register for</strong></label>'
     + '<label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin-bottom:8px">'
-    + '<input type="checkbox" id="rs-booking-mode" '+(prog.booking_mode?'checked':'')+' style="accent-color:var(--teal)"/> Booking Mode (studio/slot reservations — one slot per booking)</label>'
-    + '<div class="form-group" style="margin-bottom:10px"><label style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;color:var(--text-muted);display:block;margin-bottom:4px">Max slots per registration (0 = unlimited)</label>'
+    + '<input type="checkbox" id="rs-booking-mode" '+(prog.booking_mode?'checked':'')+' style="accent-color:var(--teal)"/> Booking Mode: private lessons or studio slots, one time per booking (leave off for classes)</label>'
+    + '<div class="form-group" style="margin-bottom:10px"><label style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;color:var(--text-muted);display:block;margin-bottom:4px">Max dates per registration (0 = no limit)</label>'
     + '<input type="number" id="rs-max-sessions" min="0" max="20" value="'+(prog.max_sessions_per_reg||0)+'" style="width:120px;padding:8px 12px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px"/></div>'
     + '<div id="rs-sessions-container" style="'+(prog.sessions_enabled?'':'display:none')+'">'
     + '<div id="rs-sessions-list" style="margin-bottom:8px"></div>'
-    + '<div style="display:flex;gap:8px;margin-bottom:8px">'
-    + '<button type="button" id="rs-add-session-btn" class="btn btn-secondary btn-sm" style="font-size:12px">+ Add Single Session</button>'
-    + '<button type="button" id="rs-generate-slots-btn" class="btn btn-secondary btn-sm" style="font-size:12px"> Generate Slots</button>'
+    + '<div style="display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap">'
+    + '<button type="button" id="rs-weekly-btn" class="btn btn-primary btn-sm" style="font-size:12px" onclick="rsWeeklyToggle()">+ Add Weekly Class Dates</button>'
+    + '<button type="button" id="rs-add-session-btn" class="btn btn-secondary btn-sm" style="font-size:12px">+ Add One Date</button>'
+    + '<button type="button" id="rs-generate-slots-btn" class="btn btn-secondary btn-sm" style="font-size:12px">Generate Lesson Slots</button>'
     + '<button type="button" id="rs-bulk-import-btn" class="btn btn-secondary btn-sm" style="font-size:12px"> Import from Calendar</button>'
     + '</div>'
+    + '<div id="rs-weekly-form" style="display:none;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:8px">'
+    + '<div style="font-size:12px;font-weight:700;color:var(--teal-dark);margin-bottom:4px">Weekly class dates</div>'
+    + '<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px">Makes one date for each week between the start and end. Untick any dates you\'re skipping.</div>'
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px">'
+    + '<div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:4px">First date</label><input type="date" id="wk-start" oninput="rsWeeklyPreview()" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box"/></div>'
+    + '<div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:4px">Last date</label><input type="date" id="wk-end" oninput="rsWeeklyPreview()" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box"/></div></div>'
+    + '<div style="margin-bottom:10px"><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:4px">Day</label><div style="display:flex;flex-wrap:wrap;gap:5px">'
+    + ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'].map(function(d){ return '<label style="display:flex;align-items:center;gap:4px;padding:4px 8px;border:1.5px solid var(--border-md);border-radius:20px;cursor:pointer;font-size:12px"><input type="checkbox" name="wk-day" value="'+d+'" onchange="rsWeeklyPreview()"/>'+d.slice(0,3)+'</label>' }).join('')
+    + '</div></div>'
+    + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px">'
+    + '<div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:4px">Class starts</label><input type="time" id="wk-st" value="10:00" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box"/></div>'
+    + '<div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:4px">Class ends</label><input type="time" id="wk-et" value="11:30" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box"/></div>'
+    + '<div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:4px">Spots per date</label><input type="number" id="wk-cap" min="1" placeholder="e.g. 15" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box"/></div>'
+    + '<div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:4px">Price per date ($)</label><input type="number" id="wk-price" min="0" step="0.01" placeholder="Program price if blank" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box"/></div>'
+    + '<div style="grid-column:1/-1"><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:4px">Location (optional)</label><input type="text" id="wk-loc" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box"/></div></div>'
+    + '<div id="wk-dates" style="margin-bottom:10px"></div>'
+    + '<div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="btn btn-secondary btn-sm" onclick="rsWeeklyToggle(false)">Cancel</button>'
+    + '<button type="button" class="btn btn-primary btn-sm" id="wk-go" onclick="rsWeeklyCreate(\''+pid+'\')">Create dates</button></div></div>'
+    + '<div style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:8px">'
+    + '<label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer"><input type="checkbox" id="rs-bundle-enabled" '+(prog.bundle_enabled?'checked':'')+' style="accent-color:var(--teal)" onchange="document.getElementById(\'rs-bundle-fields\').style.display=this.checked?\'\':\'none\'"/> <strong>Offer all dates as one package</strong></label>'
+    + '<div id="rs-bundle-fields" style="'+(prog.bundle_enabled?'':'display:none;')+'margin-top:10px;display:'+(prog.bundle_enabled?'grid':'none')+';grid-template-columns:1fr 140px;gap:10px">'
+    + '<div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:4px">Package name</label><input type="text" id="rs-bundle-label" value="'+escHtml(prog.bundle_label && prog.bundle_label!=='Book All Sessions' ? prog.bundle_label : 'All dates')+'" placeholder="e.g. All Saturdays" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box"/></div>'
+    + '<div><label style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:4px">Package price ($)</label><input type="number" id="rs-bundle-price" min="0" step="0.01" value="'+(prog.bundle_price?(prog.bundle_price/100).toFixed(2):'')+'" style="width:100%;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box"/></div>'
+    + '<div style="grid-column:1/-1;font-size:11.5px;color:var(--text-muted);line-height:1.5">Shown on the registration page next to the single dates. It covers every date that hasn\'t happened yet, so check the price if you open it after the class has started.</div></div></div>'
     + '<div id="rs-generate-slots-form" style="display:none;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:8px">'
     + '<div style="font-size:12px;font-weight:700;color:var(--teal-dark);margin-bottom:10px">Bulk Slot Generator</div>'
     + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px">'
@@ -32237,6 +32262,65 @@ function toggleScheduleFields(){
   if(re) re.style.display = type==='recurring' ? '' : 'none'
 }
 
+// ── Weekly class dates (e.g. every Saturday Jan 16 – Mar 27) ──
+function rsWeeklyToggle(show){
+  var f = document.getElementById('rs-weekly-form'); if(!f) return
+  if(show === undefined) show = f.style.display === 'none'
+  f.style.display = show ? '' : 'none'
+  if(show){ var sg = document.getElementById('rs-generate-slots-form'); if(sg) sg.style.display = 'none'; rsWeeklyPreview(); f.scrollIntoView({block:'nearest'}) }
+}
+function rsWeeklyDates(){
+  var a = (document.getElementById('wk-start')||{}).value, b = (document.getElementById('wk-end')||{}).value
+  var days = Array.from(document.querySelectorAll('input[name="wk-day"]:checked')).map(function(c){ return ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'].indexOf(c.value) })
+  if(!a || !b || !days.length || b < a) return []
+  var out = [], d = new Date(a+'T12:00:00'), end = new Date(b+'T12:00:00')
+  while(d <= end && out.length < 200){
+    if(days.indexOf(d.getDay()) >= 0) out.push(d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'))
+    d.setDate(d.getDate()+1)
+  }
+  return out
+}
+function rsWeeklyPreview(){
+  var box = document.getElementById('wk-dates'); if(!box) return
+  var keepOff = {}; box.querySelectorAll('input[name="wk-date"]').forEach(function(c){ if(!c.checked) keepOff[c.value] = 1 })
+  var ds = rsWeeklyDates()
+  if(!ds.length){ box.innerHTML = '<div style="font-size:12px;color:var(--text-muted)">Pick the first date, last date and day to see the dates.</div>'; return }
+  box.innerHTML = '<div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px">Dates <span id="wk-count" style="text-transform:none;font-weight:600"></span></div>'
+    + '<div style="display:flex;flex-wrap:wrap;gap:6px">' + ds.map(function(x){
+        var dt = new Date(x+'T12:00:00'), lab = dt.toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric'})
+        return '<label style="display:flex;align-items:center;gap:5px;padding:5px 9px;border:1.5px solid var(--border-md);border-radius:8px;font-size:12px;cursor:pointer;background:var(--surface)"><input type="checkbox" name="wk-date" value="'+x+'" '+(keepOff[x]?'':'checked')+' onchange="rsWeeklyCount()" style="accent-color:var(--teal)"/>'+lab+'</label>' }).join('')
+    + '</div>'
+  rsWeeklyCount()
+}
+function rsWeeklyCount(){
+  var all = document.querySelectorAll('input[name="wk-date"]'), on = document.querySelectorAll('input[name="wk-date"]:checked')
+  var c = document.getElementById('wk-count'); if(c) c.textContent = '· '+on.length+' of '+all.length+' selected'+(all.length>on.length?' ('+(all.length-on.length)+' skipped)':'')
+  var go = document.getElementById('wk-go'); if(go) go.textContent = on.length ? 'Create '+on.length+' date'+(on.length===1?'':'s') : 'Create dates'
+}
+async function rsWeeklyCreate(pid){
+  var dates = Array.from(document.querySelectorAll('input[name="wk-date"]:checked')).map(function(c){ return c.value })
+  var st = document.getElementById('wk-st').value, et = document.getElementById('wk-et').value
+  if(!dates.length){ toast('Pick at least one date','error'); return }
+  if(!st || !et || et <= st){ toast('The class has to end after it starts','error'); return }
+  var mins = (parseInt(et.slice(0,2))*60+parseInt(et.slice(3,5))) - (parseInt(st.slice(0,2))*60+parseInt(st.slice(3,5)))
+  var price = document.getElementById('wk-price').value, cap = parseInt(document.getElementById('wk-cap').value||0) || null
+  var dayNames = Array.from(new Set(dates.map(function(x){ return ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][new Date(x+'T12:00:00').getDay()] })))
+  var btn = document.getElementById('wk-go'); btn.disabled = true; btn.textContent = 'Creating…'
+  var res = await api('/api/programs/'+pid+'/sessions/generate','POST',{
+    start_date: dates[0], end_date: dates[dates.length-1], days_of_week: dayNames, only_dates: dates,
+    open_time: st, close_time: et, slot_duration_minutes: mins, gap_minutes: 0, capacity: cap || 9999,
+    price_override: price !== '' ? Math.round(parseFloat(price)*100) : null,
+    location: document.getElementById('wk-loc').value, skip_existing: true})
+  btn.disabled = false; rsWeeklyCount()
+  if(!res || res.error){ toast((res&&res.error)||'Could not create the dates','error'); return }
+  var msg = 'Created '+res.created+' date'+(res.created===1?'':'s')
+  if(res.skipped_closed && res.skipped_closed.length) msg += '. Skipped '+res.skipped_closed.length+' (studio closed)'
+  toast(msg,'success')
+  var sess = document.getElementById('rs-sessions-enabled'); if(sess && !sess.checked){ sess.checked = true; var c = document.getElementById('rs-sessions-container'); if(c) c.style.display = '' }
+  rsWeeklyToggle(false)
+  loadSessionsInModal(pid)
+}
+
 async function saveRegistrationSettings(pid, saveEndpoint, onSavedCallback){
   saveEndpoint = saveEndpoint || ('/api/programs/'+pid+'/registration-settings')
   const _privEl = document.getElementById('rs-private')
@@ -32263,6 +32347,9 @@ async function saveRegistrationSettings(pid, saveEndpoint, onSavedCallback){
     waitlist_auto_charge: document.getElementById('rs-auto-charge').checked !== false,
     program_info: window._regSettingsQuill ? window._regSettingsQuill.root.innerHTML : '',
     sessions_enabled: (document.getElementById('rs-sessions-enabled')||{}).checked||false,
+    bundle_enabled: (document.getElementById('rs-bundle-enabled')||{}).checked||false,
+    bundle_label: (document.getElementById('rs-bundle-label')||{}).value||'',
+    bundle_price: (document.getElementById('rs-bundle-price')||{}).value||'',
     booking_mode: (document.getElementById('rs-booking-mode')||{}).checked||false,
     max_sessions_per_reg: parseInt((document.getElementById('rs-max-sessions')||{}).value||0)||0,
     show_capacity_public: (document.getElementById('rs-show-capacity')||{}).checked!==false,

@@ -32008,7 +32008,9 @@ async function loadSessionsInModal(pid){
     var ageBadge = ageLabel ? '<span style="font-size:10px;font-weight:700;background:#ffedd5;color:#9a3412;border:1px solid #fdba74;padding:1px 7px;border-radius:20px;margin-left:6px">'+ageLabel+'</span>' : ''
     return '<div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;background:'+(isBooked?'#f0fdfa':'var(--bg)')+';border:1px solid '+(isBooked?'#5eead4':'var(--border)')+';border-left:3px solid '+(isBooked?'#0d9488':'var(--border)')+';border-radius:8px;margin-bottom:6px">'
       + '<div><div style="font-size:13px;font-weight:700;display:flex;align-items:center;gap:6px">'+escHtml(s.name)+(isBooked?'<span style="font-size:10px;font-weight:700;background:#0d9488;color:#fff;padding:1px 7px;border-radius:20px">'+enrolled+' booked</span>':'')+ageBadge+'</div>'
-      + '<div style="font-size:11px;color:var(--text-muted);margin-top:2px">'+escHtml(timeStr||'No time set')+' &nbsp;·&nbsp; '+escHtml(price)+' &nbsp;·&nbsp; '+cap+'</div></div>'
+      + '<div style="font-size:11px;color:var(--text-muted);margin-top:2px">'+escHtml(timeStr||'No time set')+' &nbsp;·&nbsp; '+escHtml(price)+' &nbsp;·&nbsp; '+cap+'</div>'
+      + '<div style="display:flex;gap:6px;align-items:center;margin-top:5px"><input type="text" class="sess-theme-inp" data-sid="'+s.id+'" value="'+escHtml(s.theme||'')+'" placeholder="Theme (e.g. Superhero Day)" maxlength="120" style="flex:1;min-width:160px;padding:4px 8px;border:1.5px solid var(--border-md);border-radius:6px;font-family:inherit;font-size:12px;background:var(--surface)"/>'
+      + (s.description ? '<span title="'+escHtml(s.description)+'" style="font-size:10.5px;color:var(--text-muted);white-space:nowrap">+ description</span>' : '') + '</div></div>'
       + '<div style="display:flex;gap:6px;align-items:center">'
       + '<span style="font-size:10px;padding:2px 7px;border-radius:20px;font-weight:700;background:'+( statusColors[s.status]||statusColors.open)+'">'+(s.status||'open')+'</span>'
       + (s.linked_event_id
@@ -32021,6 +32023,16 @@ async function loadSessionsInModal(pid){
 
   listEl.querySelectorAll('.sess-edit-btn').forEach(function(btn){
     btn.addEventListener('click', function(){ openAddSessionModal(pid, sessions.find(function(s){ return s.id===btn.dataset.sid })) })
+  })
+  // Theme saves as you leave the box (or press Enter)
+  listEl.querySelectorAll('.sess-theme-inp').forEach(function(inp){
+    inp.addEventListener('keydown', function(e){ if(e.key==='Enter'){ e.preventDefault(); inp.blur() } })
+    inp.addEventListener('change', async function(){
+      var r = await api('/api/programs/'+pid+'/sessions/'+inp.dataset.sid+'/theme','PUT',{theme: inp.value})
+      if(r && r.ok){ inp.style.borderColor = '#16a34a'; setTimeout(function(){ inp.style.borderColor = '' }, 1200)
+        var ss = sessions.find(function(x){ return x.id===inp.dataset.sid }); if(ss) ss.theme = inp.value }
+      else toast((r&&r.error)||'Could not save the theme','error')
+    })
   })
   listEl.querySelectorAll('.sess-del-btn').forEach(function(btn){
     btn.addEventListener('click', async function(){
@@ -32086,6 +32098,10 @@ function openAddSessionModal(pid, existing){
   var days = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday']
   modal.innerHTML = '<div style="font-size:16px;font-weight:800;color:var(--teal-dark);margin-bottom:16px">'+(existing?'Edit Session':'Add Session')+'</div>'
     + fld('name','Session Name','text',s.name,'e.g. Monday 4pm or Session A')
+    + fld('theme','Theme (optional)','text',s.theme,'e.g. Superhero Day')
+    + '<div class="form-group" style="margin-bottom:12px"><label style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;color:var(--text-muted);display:block;margin-bottom:4px">Description (optional)</label>'
+    + '<textarea id="sess-description" rows="3" placeholder="What happens this day, what to bring or wear…" style="width:100%;padding:9px 12px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box;resize:vertical">'+escHtml(s.description||'')+'</textarea>'
+    + '<div style="font-size:11px;color:var(--text-muted);margin-top:3px">Shown under this date on the registration page.</div></div>'
     + '<div class="form-group" style="margin-bottom:12px"><label style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;color:var(--text-muted);display:block;margin-bottom:4px">Day of Week</label>'
     + '<select id="sess-day" style="width:100%;padding:9px 12px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px">'
     + '<option value="">No specific day</option>'
@@ -32135,6 +32151,8 @@ function openAddSessionModal(pid, existing){
     var ageGraceVal = (document.getElementById('sess-age-grace')||{}).value||''
     var payload = {
       name: (document.getElementById('sess-name')||{}).value||'',
+      theme: (document.getElementById('sess-theme')||{}).value||'',
+      description: (document.getElementById('sess-description')||{}).value||'',
       day_of_week: (document.getElementById('sess-day')||{}).value||'',
       start_time: (document.getElementById('sess-start-time')||{}).value||'',
       end_time: (document.getElementById('sess-end-time')||{}).value||'',

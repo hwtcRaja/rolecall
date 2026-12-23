@@ -2422,6 +2422,9 @@ def init_db():
         "ALTER TABLE program_sessions ADD COLUMN IF NOT EXISTS min_age INTEGER",
         "ALTER TABLE program_sessions ADD COLUMN IF NOT EXISTS max_age INTEGER",
         "ALTER TABLE program_sessions ADD COLUMN IF NOT EXISTS age_grace_days INTEGER",
+        # Per-date theme ("Superhero Day") and a longer note, shown on the registration page
+        "ALTER TABLE program_sessions ADD COLUMN IF NOT EXISTS theme TEXT DEFAULT ''",
+        "ALTER TABLE program_sessions ADD COLUMN IF NOT EXISTS description TEXT DEFAULT ''",
         """CREATE TABLE IF NOT EXISTS pending_donations (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -37695,10 +37698,37 @@ def create_program_session(pid):
          d.get('status') or 'open',
          sort_order,
          min_age, max_age, age_grace_days))
+    _save_session_theme(conn, pid, sid, d)
     conn.commit()
     sync_hours_store_for_program(conn, pid)
     conn.close()
     return jsonify({'ok': True, 'id': sid})
+
+
+def _save_session_theme(conn, pid, sid, d):
+    """Theme and description are only touched when the request sends them,
+    so older callers that don't know about them never wipe them."""
+    if 'theme' in d:
+        execute(conn, 'UPDATE program_sessions SET theme=%s WHERE id=%s AND program_id=%s', ((d.get('theme') or '').strip()[:120], sid, pid))
+    if 'description' in d:
+        execute(conn, 'UPDATE program_sessions SET description=%s WHERE id=%s AND program_id=%s', ((d.get('description') or '').strip()[:2000], sid, pid))
+
+
+@app.route('/api/programs/<pid>/sessions/<sid>/theme', methods=['PUT'])
+def update_program_session_theme(pid, sid):
+    """Quick edit from the dates list: just the theme and/or description."""
+    err = require_own_program(pid)
+    if err: return err
+    d = request.json or {}
+    conn = get_db()
+    try:
+        if not fetchone(conn, 'SELECT 1 AS x FROM program_sessions WHERE id=%s AND program_id=%s', (sid, pid)):
+            return jsonify({'error': 'Date not found'}), 404
+        _save_session_theme(conn, pid, sid, d)
+        conn.commit()
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
 
 
 @app.route('/api/programs/<pid>/sessions/generate', methods=['POST'])
@@ -37923,6 +37953,7 @@ def update_program_session(pid, sid):
          int(d.get('sort_order') or 0),
          min_age, max_age, age_grace_days,
          sid, pid))
+    _save_session_theme(conn, pid, sid, d)
     conn.commit()
     sync_hours_store_for_program(conn, pid)
     conn.close()
@@ -37951,7 +37982,7 @@ def public_program_sessions(slug):
     sessions = fetchall(conn, '''SELECT ps.id, ps.name, ps.day_of_week, ps.start_time,
         ps.end_time, ps.start_date, ps.end_date, ps.location, ps.capacity,
         ps.price_override, ps.status, ps.sort_order,
-        ps.min_age, ps.max_age, ps.age_grace_days,
+        ps.min_age, ps.max_age, ps.age_grace_days, COALESCE(ps.theme,'') AS theme, COALESCE(ps.description,'') AS description,
         (SELECT COUNT(*) FROM program_registrations
          WHERE program_id=%s AND session_ids LIKE '%%"' || ps.id || '"%%'
          AND status NOT IN ('cancelled','waitlisted')) AS enrolled_count

@@ -9591,6 +9591,13 @@ def update_youth_program(pid):
         for f in ('instructor_id', 'instructor_expected_pay', 'is_paid_instruction', 'pay_rate_type', 'pay_rate_amount'):
             d[f] = cur.get(f)
         d.pop('own_student_rate', None)
+    if 'bundle_enabled' not in d:
+        # this form doesn't show the all-dates package; keep what Registration Settings saved
+        _b = fetchone(conn, 'SELECT bundle_enabled, bundle_price, bundle_label FROM youth_programs WHERE id=%s', (pid,)) or {}
+        d = dict(d)
+        d['bundle_enabled'] = bool(_b.get('bundle_enabled'))
+        d['bundle_price'] = (_b['bundle_price'] / 100.0) if _b.get('bundle_price') else None
+        d['bundle_label'] = _b.get('bundle_label')
     execute(conn, 'UPDATE youth_programs SET name=%s,description=%s,program_type=%s,start_date=%s,end_date=%s,instructor_id=%s,default_elic_id=%s,requires_guardian=%s,status=%s,bundle_enabled=%s,bundle_price=%s,bundle_label=%s,instructor_expected_pay=%s,is_paid_instruction=%s,pay_rate_type=%s,pay_rate_amount=%s WHERE id=%s',
             ((d.get('name') or '').strip(), d.get('description',''),
              d.get('program_type','class'), d.get('start_date') or None,
@@ -15887,6 +15894,15 @@ def save_registration_settings(pid):
     import json as _json
     d = request.json or {}
     conn = get_db()
+    if 'bundle_enabled' in d:
+        # "All dates" package: one price for every date still to come
+        try: _bp = int(round(float(d.get('bundle_price') or 0) * 100)) or None
+        except Exception: _bp = None
+        if d.get('bundle_enabled') and not _bp:
+            conn.close()
+            return jsonify({'error': 'Enter a price for the all-dates package, or turn it off.'}), 400
+        execute(conn, 'UPDATE youth_programs SET bundle_enabled=%s, bundle_price=%s, bundle_label=%s WHERE id=%s',
+                (bool(d.get('bundle_enabled')), _bp, (d.get('bundle_label') or '').strip()[:80] or 'All dates', pid))
     images = d.get('program_images') or []
     custom_fields = d.get('custom_fields') or []
     execute(conn, '''UPDATE youth_programs SET
@@ -35977,18 +35993,31 @@ def public_submit_registration(slug):
     sessions_enabled = bool(p.get('sessions_enabled'))
     session_rows = []
     session_price_total = 0  # price per participant from sessions
-    if sessions_enabled and session_ids:
+    if sessions_enabled and (session_ids or d.get('is_bundle')):
         import datetime as _dtsess
-        today_str = _dtsess.date.today().isoformat()
-        # Check if bundle price override is being used
-        bundle_price_override = d.get('bundle_price_override')
-        if d.get('is_bundle') and bundle_price_override:
-            # Validate all session IDs belong to program and aren't past
-            for sid in session_ids:
-                sr = fetchone(conn, 'SELECT * FROM program_sessions WHERE id=%s AND program_id=%s', (sid, p['id']))
-                if sr:
-                    session_rows.append(sr)
-            session_price_total = int(bundle_price_override)
+        today_str = today_eastern().isoformat()
+        if d.get('is_bundle'):
+            # "All dates" package: the server decides both the dates (every
+            # open date still to come) and the price (the program's bundle
+            # price). The page's own numbers are never trusted.
+            if not (p.get('bundle_enabled') and p.get('bundle_price')):
+                conn.close()
+                return jsonify({'error': 'The all-dates option isn\'t offered for this class. Pick your dates instead.'}), 400
+            session_rows = [s_ for s_ in (fetchall(conn, """SELECT * FROM program_sessions WHERE program_id=%s AND status='open'
+                ORDER BY start_date, start_time, sort_order""", (p['id'],)) or []) if not s_.get('start_date') or s_['start_date'] >= today_str]
+            if not session_rows:
+                conn.close()
+                return jsonify({'error': 'Registration is closed — all dates for this class have already taken place.'}), 400
+            _n_people = 1 + len(d.get('siblings') or [])
+            for s_ in session_rows:
+                if s_.get('capacity'):
+                    _taken = (fetchone(conn, """SELECT COUNT(*) AS n FROM program_registrations WHERE program_id=%s
+                        AND session_ids LIKE %s AND status NOT IN ('cancelled','waitlisted')""", (p['id'], '%"' + s_['id'] + '"%')) or {}).get('n') or 0
+                    if _taken + _n_people > int(s_['capacity']):
+                        conn.close()
+                        return jsonify({'error': f'{s_.get("name") or "One of the dates"} is full, so the all-dates package isn\'t available. Pick your dates instead.'}), 400
+            session_ids = [s_['id'] for s_ in session_rows]
+            session_price_total = int(p['bundle_price'])
             price = session_price_total
         else:
             # Block if all sessions have passed

@@ -3840,6 +3840,9 @@ def init_db():
         "ALTER TABLE volunteers ADD COLUMN IF NOT EXISTS wall_eligible_at TIMESTAMP",
         "ALTER TABLE volunteers ADD COLUMN IF NOT EXISTS wall_added_at TIMESTAMP",
         "ALTER TABLE volunteers ADD COLUMN IF NOT EXISTS wall_added_by TEXT",
+        # Set when staff mark someone eligible by hand (empty when it was automatic)
+        "ALTER TABLE volunteers ADD COLUMN IF NOT EXISTS wall_eligible_by TEXT",
+        "ALTER TABLE volunteers ADD COLUMN IF NOT EXISTS wall_eligible_note TEXT",
 
         # On-Call Schedule self-signup — staff mark a shift "Open" (blank
         # person_name/phone, already allowed by the existing create/update
@@ -8085,6 +8088,43 @@ def add_to_wall_of_fame(vol_id):
     vol = fetchone(conn, 'SELECT id, wall_eligible_at, wall_added_at, wall_added_by FROM volunteers WHERE id=%s', (vol_id,))
     conn.close()
     return jsonify(vol)
+
+@app.route('/api/volunteers/<vol_id>/wall-eligible', methods=['POST'])
+def mark_wall_eligible(vol_id):
+    """Staff mark someone eligible for the Wall of Fame without the 52 hours
+    or a completed production (e.g. years of service before RoleCall).
+    They then show on the handprint to-do list like anyone else."""
+    err = require_permission('volunteers')
+    if err: return err
+    d = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        me = fetchone(conn, 'SELECT name FROM users WHERE id=%s', (session['user_id'],)) or {}
+        execute(conn, '''UPDATE volunteers SET wall_eligible_at=COALESCE(wall_eligible_at, NOW()),
+            wall_eligible_by=%s, wall_eligible_note=%s WHERE id=%s''',
+            (me.get('name') or 'staff', (d.get('note') or '').strip()[:300], vol_id))
+        conn.commit()
+        return jsonify(fetchone(conn, 'SELECT id, wall_eligible_at, wall_eligible_by, wall_eligible_note FROM volunteers WHERE id=%s', (vol_id,)) or {})
+    finally:
+        conn.close()
+
+
+@app.route('/api/volunteers/<vol_id>/wall-eligible', methods=['DELETE'])
+def unmark_wall_eligible(vol_id):
+    """Undo a hand-marked eligibility. If they meet the requirements on their
+    own, the automatic check marks them eligible again."""
+    err = require_permission('volunteers')
+    if err: return err
+    conn = get_db()
+    try:
+        execute(conn, '''UPDATE volunteers SET wall_eligible_at=NULL, wall_eligible_by=NULL, wall_eligible_note=NULL
+            WHERE id=%s AND wall_added_at IS NULL''', (vol_id,))
+        conn.commit()
+        sync_wall_of_fame_eligibility(conn)
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
 
 @app.route('/api/volunteers/<vol_id>/wall-of-fame', methods=['DELETE'])
 def remove_from_wall_of_fame(vol_id):

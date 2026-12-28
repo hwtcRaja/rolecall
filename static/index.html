@@ -1341,14 +1341,18 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
  <div class="page-actions admin-only"><button class="btn btn-primary" onclick="openProductionModal()">+ New Production</button></div>
  </div>
  <div class="page-body">
- <div style="display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap">
- <select class="filter-select" id="productions-filter-status" onchange="renderProductions()">
- <option value="">All Statuses</option>
- <option value="upcoming">Upcoming</option>
- <option value="in_progress">In Progress</option>
- <option value="completed">Completed</option>
- <option value="cancelled">Cancelled</option>
+ <div style="display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap;align-items:center">
+ <div id="pr-when-tabs" class="lf-tabs" style="flex-basis:100%"></div>
+ <div class="search-input-wrap" style="flex:1;min-width:200px"><span></span><input type="text" id="pr-search" placeholder="Search name, director or venue…" oninput="renderProductions()"/></div>
+ <select class="filter-select" id="pr-filter-type" onchange="renderProductions()"><option value="">All types</option></select>
+ <select class="filter-select" id="pr-filter-season" onchange="renderProductions()"><option value="">All seasons</option></select>
+ <select class="filter-select" id="pr-sort" onchange="renderProductions()" title="Sort">
+ <option value="start">Sort: soonest first</option>
+ <option value="start_desc">Sort: latest first</option>
+ <option value="name">Sort: name A–Z</option>
  </select>
+ <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-muted);cursor:pointer"><input type="checkbox" id="pr-show-youth" onchange="renderProductions()" style="accent-color:var(--teal)"/> Show youth productions</label>
+ <a href="#" id="pr-clear" onclick="clearProductionFilters();return false" style="font-size:12.5px;font-weight:700;color:var(--teal);display:none">Clear filters</a>
  </div>
  <div id="productions-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:20px"></div>
  </div>
@@ -1575,25 +1579,38 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
  </div>
  <div class="page-body">
  <div style="display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap;align-items:center">
-  <div class="search-input-wrap" style="flex:1;min-width:200px"><span></span><input type="text" id="yp-search" placeholder="Search programs…" oninput="renderYouthProgramsPage()"/></div>
-  <select class="filter-select" id="yp-filter-status" onchange="renderYouthProgramsPage()">
-   <option value="">All Statuses</option>
-   <option value="upcoming">Upcoming</option>
-   <option value="active" selected>Active</option>
-   <option value="completed">Completed</option>
-   <option value="archived">Archived</option>
-  </select>
+  <div id="yp-when-tabs" class="lf-tabs" style="flex-basis:100%"></div>
+  <div class="search-input-wrap" style="flex:1;min-width:200px"><span></span><input type="text" id="yp-search" placeholder="Search name, description or instructor…" oninput="renderYouthProgramsPage()"/></div>
   <select class="filter-select" id="yp-filter-type" onchange="renderYouthProgramsPage()">
-   <option value="">All Types</option>
-   <option value="class">Class</option>
-   <option value="workshop">Workshop</option>
-   <option value="camp">Summer Camp</option>
-   <option value="event">Event</option>
+   <option value="">All types</option>
+   <option value="class">Classes</option>
+   <option value="workshop">Workshops</option>
+   <option value="camp">Summer Camps</option>
+   <option value="event">Events</option>
    <option value="other">Other</option>
   </select>
-  <select class="filter-select" id="yp-filter-season" onchange="renderYouthProgramsPage()">
-   <option value="">All Seasons</option>
+  <select class="filter-select" id="yp-filter-reg" onchange="renderYouthProgramsPage()">
+   <option value="">Any registration</option>
+   <option value="open">Registration open</option>
+   <option value="interest_list">Interest list</option>
+   <option value="closed">Registration closed</option>
+   <option value="draft">Draft (not public)</option>
+   <option value="full">Full / sold out</option>
+   <option value="has_spots">Has open spots</option>
   </select>
+  <select class="filter-select" id="yp-filter-instructor" onchange="renderYouthProgramsPage()">
+   <option value="">Any instructor</option>
+  </select>
+  <select class="filter-select" id="yp-filter-season" onchange="renderYouthProgramsPage()">
+   <option value="">All seasons</option>
+  </select>
+  <select class="filter-select" id="yp-sort" onchange="renderYouthProgramsPage()" title="Sort">
+   <option value="start">Sort: soonest first</option>
+   <option value="start_desc">Sort: latest first</option>
+   <option value="name">Sort: name A–Z</option>
+   <option value="enrolled">Sort: most enrolled</option>
+  </select>
+  <a href="#" id="yp-clear" onclick="clearProgramFilters();return false" style="font-size:12.5px;font-weight:700;color:var(--teal);display:none">Clear filters</a>
   <div style="display:flex;border:1.5px solid var(--border-md);border-radius:var(--radius);overflow:hidden">
    <button id="yp-view-grouped" onclick="setProgView('grouped')" style="padding:7px 12px;border:none;font-family:inherit;font-size:12px;font-weight:700;cursor:pointer;background:#145466;color:#fff">Grouped</button>
    <button id="yp-view-list" onclick="setProgView('list')" style="padding:7px 12px;border:none;font-family:inherit;font-size:12px;font-weight:600;cursor:pointer;background:var(--surface);color:var(--text-muted)">List</button>
@@ -6404,8 +6421,15 @@ async function removeBonusCredit(volId, bid){
 // ── BloomBooks contractor pay-cap visibility ──────────────────────────────
 
 function renderWallOfFameSection(v, isAdmin){
- // Nothing to show if they're neither eligible nor already on the wall.
- if(!v.wall_eligible_at && !v.wall_added_at) return ''
+ // Not eligible yet: staff can still mark them eligible by hand.
+ if(!v.wall_eligible_at && !v.wall_added_at){
+ return isAdmin ? `<hr class="divider"/>
+ <div class="card" style="padding:12px 14px;background:var(--bg)">
+ <div style="font-size:12px;font-weight:700;color:var(--text-muted)">${handIconSVG('#9ca3af', true)} Not yet eligible for the Wall of Fame</div>
+ <div style="font-size:11px;color:var(--text-muted);margin-top:2px">Happens automatically at 52 hours or after a completed production.</div>
+ <button class="btn btn-secondary btn-sm" style="margin-top:8px;width:100%" onclick="markWallEligible('${v.id}')">Mark as eligible</button>
+ </div>` : ''
+ }
  if(v.wall_added_at){
  return `<hr class="divider"/>
  <div class="card" style="padding:12px 14px;background:#fff7ed;border-color:#fdba74">
@@ -6418,8 +6442,10 @@ function renderWallOfFameSection(v, isAdmin){
  return `<hr class="divider"/>
  <div class="card" style="padding:12px 14px;background:#fefce8;border-color:#fde047">
  <div style="font-size:12px;font-weight:700;color:#a16207">${handIconSVG('#a16207', true)} Eligible for the Wall of Fame</div>
- <div style="font-size:11px;color:#a16207;margin-top:2px">Eligible since ${formatDate(v.wall_eligible_at.slice(0,10))} — handprint not yet added</div>
+ <div style="font-size:11px;color:#a16207;margin-top:2px">Eligible since ${formatDate(v.wall_eligible_at.slice(0,10))}${v.wall_eligible_by?' · marked by '+escHtml(v.wall_eligible_by):''} — handprint not yet added</div>
+ ${v.wall_eligible_note?`<div style="font-size:11px;color:#a16207;margin-top:2px;font-style:italic">${escHtml(v.wall_eligible_note)}</div>`:''}
  ${isAdmin?`<button class="btn btn-primary btn-sm" style="margin-top:8px;width:100%" onclick="addToWallOfFame('${v.id}')">Confirm Handprint Added</button>`:''}
+ ${isAdmin && v.wall_eligible_by?`<button class="btn btn-secondary btn-sm" style="margin-top:6px;width:100%" onclick="unmarkWallEligible('${v.id}')">Undo eligibility</button>`:''}
  </div>`
 }
 
@@ -11717,6 +11743,24 @@ async function addToWallOfFame(volId){
  if(!confirm('Confirm the handprint has been physically added to the wall?')) return
  await api(`/api/volunteers/${volId}/wall-of-fame`,'POST')
  toast('Added to the Wall of Fame ','success')
+ await loadAllData()
+ openProfile(volId)
+}
+
+async function markWallEligible(volId){
+ var note = prompt('Mark as eligible for the Wall of Fame.\nReason (optional), e.g. "Years of service before RoleCall":', '')
+ if(note === null) return
+ var r = await api(`/api/volunteers/${volId}/wall-eligible`,'POST',{note: note})
+ if(!r || r.error){ toast((r&&r.error)||'Error','error'); return }
+ toast('Marked eligible. They\'re on the handprint to-do list now.','success')
+ await loadAllData()
+ openProfile(volId)
+}
+
+async function unmarkWallEligible(volId){
+ if(!confirm('Undo eligibility? If they reach 52 hours or finish a production, they\'ll become eligible again on their own.')) return
+ await api(`/api/volunteers/${volId}/wall-eligible`,'DELETE')
+ toast('Eligibility removed')
  await loadAllData()
  openProfile(volId)
 }
@@ -19778,17 +19822,48 @@ function renderDailyOverviewHTML(data){
 }
 
 function renderProductions(){
- const filter=document.getElementById('productions-filter-status')?.value||''
- // Mainstage page: show mainstage only. RS shown as reference cards below.
- const mainstage=allProductions.filter(p=>(p.stage!=='rising_stars'&&p.stage!=='teen_show')&&(!filter||p.status===filter))
- const risingStars=allProductions.filter(p=>(p.stage==='rising_stars'||p.stage==='teen_show')&&(!filter||p.status===filter))
- document.getElementById('productions-count-label').textContent=`${mainstage.length} mainstage production${mainstage.length!==1?'s':''}${risingStars.length?' · '+risingStars.length+' Youth Productions (read-only)':''}`
+ _prInit()
+ const isYouth=p=>p.stage==='rising_stars'||p.stage==='teen_show'
+ const types={}; allProductions.forEach(p=>{ if(p.production_type) types[p.production_type]=PROD_TYPE_LABELS[p.production_type]||p.production_type })
+ lfFillSelect('pr-filter-type', Object.keys(types).sort().map(k=>[k,types[k]]), 'All types')
+ const seasons={}; allProductions.forEach(p=>{ seasons[_prodSeason(p)]=1 })
+ lfFillSelect('pr-filter-season', Object.keys(seasons).sort().reverse().map(x=>[x,x]), 'All seasons')
+ const q=(document.getElementById('pr-search')?.value||'').toLowerCase().trim()
+ const fType=document.getElementById('pr-filter-type')?.value||''
+ const fSeason=document.getElementById('pr-filter-season')?.value||''
+ const sort=document.getElementById('pr-sort')?.value||'start'
+ const showYouth=!!document.getElementById('pr-show-youth')?.checked
+ lfSave('rc_prod_filters', PR_FILTER_IDS, {when:_prWhen})
+ const base=allProductions.filter(p=>{
+  if(q && [p.name,p.director,p.venue,p.description].join(' ').toLowerCase().indexOf(q)<0) return false
+  if(fType && p.production_type!==fType) return false
+  if(fSeason && _prodSeason(p)!==fSeason) return false
+  return true
+ })
+ const counts={all:0}
+ base.filter(p=>!isYouth(p)).forEach(p=>{ const t=_prodTiming(p); counts.all++; counts[t]=(counts[t]||0)+1; if(t!=='past') counts.current=(counts.current||0)+1 })
+ const tabs=document.getElementById('pr-when-tabs'); if(tabs) tabs.innerHTML=lfTabsHTML('pr', _prWhen, counts, 'setProdWhen')
+ const byWhen=p=>lfMatchWhen(_prWhen, _prodTiming(p))
+ const sorter=(a,b)=>{
+  if(sort==='name') return (a.name||'').localeCompare(b.name||'')
+  const dir=sort==='start_desc'?-1:1
+  if(!a.start_date&&!b.start_date) return (a.name||'').localeCompare(b.name||'')
+  if(!a.start_date) return 1; if(!b.start_date) return -1
+  return dir*a.start_date.localeCompare(b.start_date)
+ }
+ // Mainstage page: show mainstage only. Youth productions only when asked for, as reference cards below.
+ const mainstage=base.filter(p=>!isYouth(p)&&byWhen(p)).sort(sorter)
+ const risingStars=showYouth?base.filter(p=>isYouth(p)&&byWhen(p)).sort(sorter):[]
+ const anyFilter=q||fType||fSeason||showYouth||_prWhen!=='current'||sort!=='start'
+ const clr=document.getElementById('pr-clear'); if(clr) clr.style.display=anyFilter?'':'none'
+ const totalMain=allProductions.filter(p=>!isYouth(p)).length
+ document.getElementById('productions-count-label').textContent=`${mainstage.length} of ${totalMain} mainstage production${totalMain!==1?'s':''} shown${risingStars.length?' · '+risingStars.length+' youth (read-only)':''}`
  const grid=document.getElementById('productions-grid')
  const isAdmin=canEdit('productions')
 
  let html=''
  if(!mainstage.length&&!risingStars.length){
- grid.innerHTML=`<div style="grid-column:1/-1"><div class="empty-state"><div class="empty-icon"></div><p>No productions yet</p>${isAdmin?'<button class="btn btn-primary" onclick="openProductionModal()" style="margin-top:12px">+ New Production</button>':''}</div></div>`
+ grid.innerHTML=`<div style="grid-column:1/-1"><div class="empty-state"><div class="empty-icon"></div><p>${allProductions.length?'No productions match your filters':'No productions yet'}</p>${allProductions.length?'<button class="btn btn-secondary" onclick="clearProductionFilters()" style="margin-top:12px">Clear filters</button>':''}${isAdmin&&!allProductions.length?'<button class="btn btn-primary" onclick="openProductionModal()" style="margin-top:12px">+ New Production</button>':''}</div></div>`
  return
  }
 
@@ -27026,6 +27101,92 @@ function updateYTabScrollHint(el){
 const PROGRAM_TYPE_LABELS = {class:'Class',workshop:'Workshop',camp:'Summer Camp',event:'Event',production:'Production',other:'Other'}
 const PROGRAM_TYPE_COLORS = {class:['#E6F1FB','#0C447C'],workshop:['#F3EEFF','#6D28D9'],camp:['#FAEEDA','#633806'],event:['#FDE8EF','#9D174D'],production:['#EAF3DE','#27500A'],other:['#EFEFEC','#5F5E5A']}
 
+
+// ── Shared list filters: "when" tabs + remembered filters ────────────────
+// Used by Programs & Classes and Mainstage Productions.
+var LF_WHEN = [['current','Current & upcoming'],['running','Running now'],['upcoming','Upcoming'],['past','Past'],['all','All']]
+function lfToday(){ var d = new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0') }
+// running | upcoming | past, from dates first, then the item's own status
+function lfTiming(start, end, isDone){
+  var t = lfToday(), s = (start||'').slice(0,10), e = (end||'').slice(0,10) || s
+  if(isDone) return 'past'
+  if(e && e < t) return 'past'
+  if(s && s > t) return 'upcoming'
+  return 'running'
+}
+function lfMatchWhen(when, timing){
+  if(when === 'all') return true
+  if(when === 'current') return timing !== 'past'
+  return when === timing
+}
+function lfTabsHTML(id, cur, counts, fn){
+  return LF_WHEN.map(function(w){
+    var on = w[0] === cur
+    return '<button type="button" onclick="'+fn+'(\''+w[0]+'\')" style="padding:6px 12px;border-radius:20px;border:1.5px solid '+(on?'var(--teal-dark,#145466)':'var(--border-md)')+';background:'+(on?'var(--teal-dark,#145466)':'var(--surface)')+';color:'+(on?'#fff':'var(--text)')+';font-family:inherit;font-size:12.5px;font-weight:'+(on?'700':'600')+';cursor:pointer">'
+      + w[1] + ' <span style="opacity:.7;font-weight:600">'+(counts[w[0]]||0)+'</span></button>'
+  }).join('')
+}
+function lfSave(key, ids, extra){
+  try{ var o = extra || {}; ids.forEach(function(id){ var el = document.getElementById(id); if(el) o[id] = el.type==='checkbox' ? el.checked : el.value }); localStorage.setItem(key, JSON.stringify(o)) }catch(e){}
+}
+function lfLoad(key){ try{ return JSON.parse(localStorage.getItem(key)||'{}') }catch(e){ return {} } }
+function lfRestore(key, ids){
+  var o = lfLoad(key)
+  ids.forEach(function(id){ var el = document.getElementById(id); if(el && o[id] !== undefined){ if(el.type==='checkbox') el.checked = !!o[id]; else if(el.tagName!=='SELECT' || Array.from(el.options).some(function(op){ return op.value===o[id] })) el.value = o[id] } })
+  return o
+}
+function lfFillSelect(id, items, allLabel){
+  var sel = document.getElementById(id); if(!sel) return
+  var cur = sel.value, want = sel.dataset.want
+  var sig = items.map(function(i){ return i[0] }).join('|'); if(sel.dataset.sig === sig) return
+  sel.dataset.sig = sig
+  sel.innerHTML = '<option value="">'+allLabel+'</option>' + items.map(function(i){ return '<option value="'+escHtml(i[0])+'">'+escHtml(i[1])+'</option>' }).join('')
+  var v = cur || want || ''
+  if(items.some(function(i){ return i[0] === v })) sel.value = v
+}
+
+// ── Programs & Classes ──
+var YP_FILTER_IDS = ['yp-search','yp-filter-type','yp-filter-reg','yp-filter-instructor','yp-filter-season','yp-sort']
+var _ypWhen = null
+function _ypInit(){
+  if(_ypWhen !== null) return
+  var o = lfLoad('rc_prog_filters')
+  _ypWhen = o.when || 'current'
+  ;['yp-filter-instructor','yp-filter-season'].forEach(function(id){ var el = document.getElementById(id); if(el && o[id]) el.dataset.want = o[id] })
+  lfRestore('rc_prog_filters', YP_FILTER_IDS)
+}
+function setProgWhen(w){ _ypWhen = w; renderYouthProgramsPage() }
+function clearProgramFilters(){
+  YP_FILTER_IDS.forEach(function(id){ var el = document.getElementById(id); if(el){ el.value = id==='yp-sort' ? 'start' : ''; delete el.dataset.want } })
+  _ypWhen = 'current'; renderYouthProgramsPage()
+}
+function _progTiming(p){
+  var done = ['completed','archived'].indexOf(p.status) >= 0 || p.registration_status === 'cancelled'
+  return lfTiming(p.start_date, p.end_date, done)
+}
+
+// ── Mainstage Productions ──
+var PR_FILTER_IDS = ['pr-search','pr-filter-type','pr-filter-season','pr-sort','pr-show-youth']
+var _prWhen = null
+function _prInit(){
+  if(_prWhen !== null) return
+  var o = lfLoad('rc_prod_filters')
+  _prWhen = o.when || 'current'
+  ;['pr-filter-type','pr-filter-season'].forEach(function(id){ var el = document.getElementById(id); if(el && o[id]) el.dataset.want = o[id] })
+  lfRestore('rc_prod_filters', PR_FILTER_IDS)
+}
+function setProdWhen(w){ _prWhen = w; renderProductions() }
+function clearProductionFilters(){
+  PR_FILTER_IDS.forEach(function(id){ var el = document.getElementById(id); if(el){ if(el.type==='checkbox') el.checked = false; else el.value = id==='pr-sort' ? 'start' : ''; delete el.dataset.want } })
+  _prWhen = 'current'; renderProductions()
+}
+function _prodTiming(p){ return lfTiming(p.start_date, p.end_date, p.status === 'completed' || p.status === 'cancelled') }
+function _prodSeason(p){
+  if(!p.start_date) return 'No dates'
+  var d = new Date(p.start_date.slice(0,10)+'T12:00:00'), y = d.getFullYear(), m = d.getMonth()
+  return (m < 5 ? 'Spring' : m < 8 ? 'Summer' : 'Fall') + ' ' + y
+}
+
 var _progView = 'grouped'
 
 function setProgView(v){
@@ -27072,33 +27233,58 @@ function _progCardActions(p, isAdmin){
 }
 
 function renderYouthProgramsPage(){
- _buildSeasonOptions()
- var search = (document.getElementById('yp-search')?.value||'').toLowerCase()
+ _ypInit()
+ // seasons and instructors that actually appear on programs
+ var seasons = {}; allPrograms.forEach(function(p){ seasons[_deriveSeason(p)] = 1 })
+ lfFillSelect('yp-filter-season', Object.keys(seasons).sort().reverse().map(function(x){ return [x, x] }), 'All seasons')
+ var instr = {}; allPrograms.forEach(function(p){ var v = p.instructor_id && volunteers.find(function(x){ return x.id===p.instructor_id }); if(v) instr[v.id] = v.name })
+ lfFillSelect('yp-filter-instructor', Object.keys(instr).sort(function(a,b){ return instr[a].localeCompare(instr[b]) }).map(function(k){ return [k, instr[k]] }), 'Any instructor')
+ var search = (document.getElementById('yp-search')?.value||'').toLowerCase().trim()
  var filterType = document.getElementById('yp-filter-type')?.value||''
- var filterStatus = document.getElementById('yp-filter-status')?.value||''
+ var filterReg = document.getElementById('yp-filter-reg')?.value||''
+ var filterInstr = document.getElementById('yp-filter-instructor')?.value||''
  var filterSeason = document.getElementById('yp-filter-season')?.value||''
+ var sort = document.getElementById('yp-sort')?.value||'start'
+ lfSave('rc_prog_filters', YP_FILTER_IDS, {when: _ypWhen})
  var isAdmin = canEdit('programs')
  var grid = document.getElementById('youth-programs-grid')
  if(!grid) return
- var filtered = allPrograms.filter(function(p){
-  // Note: program_type 'production' entries are NOT hidden here anymore —
-  // they used to vanish silently (invisible on this page AND on the actual
-  // Productions page, since that's a different table). Now shown with a
-  // warning badge so anyone who picked the wrong type can find and fix it.
-  if(search && !p.name.toLowerCase().includes(search) && !(p.description||'').toLowerCase().includes(search)) return false
+ // Note: program_type 'production' entries are shown (with a warning badge)
+ // so anyone who picked the wrong type can find and fix it.
+ var base = allPrograms.filter(function(p){
+  if(search){
+   var ins = p.instructor_id && volunteers.find(function(v){ return v.id===p.instructor_id })
+   var hay = [p.name, p.description, ins && ins.name].join(' ').toLowerCase()
+   if(hay.indexOf(search) < 0) return false
+  }
   if(filterType && (p.program_type||'class') !== filterType) return false
-  if(filterStatus && (p.status||'active') !== filterStatus) return false
+  if(filterInstr && p.instructor_id !== filterInstr) return false
   if(filterSeason && _deriveSeason(p) !== filterSeason) return false
+  if(filterReg){
+   var full = p.capacity && (p.reg_enrolled||0) >= p.capacity
+   if(filterReg === 'full'){ if(!full) return false }
+   else if(filterReg === 'has_spots'){ if(full || p.registration_status !== 'open') return false }
+   else if((p.registration_status||'draft') !== filterReg) return false
+  }
   return true
- }).sort(function(a,b){
+ })
+ var counts = {all: base.length}
+ base.forEach(function(p){ var t = _progTiming(p); counts[t] = (counts[t]||0)+1; if(t !== 'past') counts.current = (counts.current||0)+1 })
+ var tabs = document.getElementById('yp-when-tabs'); if(tabs) tabs.innerHTML = lfTabsHTML('yp', _ypWhen, counts, 'setProgWhen')
+ var filtered = base.filter(function(p){ return lfMatchWhen(_ypWhen, _progTiming(p)) }).sort(function(a,b){
+  if(sort === 'name') return (a.name||'').localeCompare(b.name||'')
+  if(sort === 'enrolled') return (b.reg_enrolled||0) - (a.reg_enrolled||0)
+  var dir = sort === 'start_desc' ? -1 : 1
   if(!a.start_date&&!b.start_date) return (a.name||'').localeCompare(b.name||'')
   if(!a.start_date) return 1; if(!b.start_date) return -1
-  return a.start_date.localeCompare(b.start_date)
+  return dir * a.start_date.localeCompare(b.start_date)
  })
+ var anyFilter = search || filterType || filterReg || filterInstr || filterSeason || _ypWhen !== 'current' || sort !== 'start'
+ var clr = document.getElementById('yp-clear'); if(clr) clr.style.display = anyFilter ? '' : 'none'
  var sub = document.getElementById('youth-programs-subtitle')
- if(sub) sub.textContent = filtered.length+' program'+(filtered.length!==1?'s':'')+' shown'
+ if(sub) sub.textContent = filtered.length+' of '+allPrograms.length+' program'+(allPrograms.length!==1?'s':'')+' shown'
  if(!filtered.length){
-  grid.innerHTML = '<div class="empty-state"><p>No programs match your filters</p>'+(isAdmin?'<button class="btn btn-primary" onclick="openNewProgramModal()" style="margin-top:12px">+ New Program</button>':'')+'</div>'
+  grid.innerHTML = '<div class="empty-state"><p>No programs match your filters</p><button class="btn btn-secondary" onclick="clearProgramFilters()" style="margin-top:12px">Clear filters</button> '+(isAdmin?'<button class="btn btn-primary" onclick="openNewProgramModal()" style="margin-top:12px">+ New Program</button>':'')+'</div>'
   return
  }
  if(_progView==='grouped') _renderGrouped(grid,filtered,isAdmin)
@@ -27132,7 +27318,7 @@ function _renderGrouped(grid, filtered, isAdmin){
   html+='<div style="margin-bottom:24px">'
    +'<div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;cursor:pointer;user-select:none" onclick="toggleProgGroup(\'' + type + '\')">'
    +'<div style="width:4px;height:28px;background:'+col+';border-radius:2px;flex-shrink:0"></div>'
-   +'<div style="flex:1"><span style="font-size:16px;font-weight:800;color:'+col+'">'+label+'s</span>'
+   +'<div style="flex:1"><span style="font-size:16px;font-weight:800;color:'+col+'">'+(/(s|sh|ch|x)$/i.test(label)?label+'es':label+'s')+'</span>'
    +'<span style="font-size:12px;color:var(--text-muted);margin-left:10px">'+progs.length+' program'+(progs.length!==1?'s':'')
    +(totalEnrolled?' &middot; '+totalEnrolled+' enrolled':'')
    +(openCount?' &middot; <span style=\"color:#166534;font-weight:700\">'+openCount+' open</span>':'')

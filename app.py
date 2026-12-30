@@ -37452,6 +37452,263 @@ def public_programs_list():
     return jsonify(progs or [])
 
 
+# ─────────────────────────────────────────────
+# Public "What's On" calendar  (/calendar)
+#
+# One month-at-a-glance view of everything the public can sign up for or buy:
+# open classes, camps and events (each date they meet), production
+# registrations, shows on sale and open auditions. Only things already public
+# elsewhere show up: private classes, drafts, presales and closed
+# registrations stay off.
+# ─────────────────────────────────────────────
+@app.route('/calendar')
+@app.route('/whats-on')
+def public_calendar_page():
+    return send_from_directory('static', 'calendar.html')
+
+
+def _cal_ages(min_age, max_age):
+    try:
+        lo = int(min_age) if min_age not in (None, '') else None
+        hi = int(max_age) if max_age not in (None, '') else None
+    except (TypeError, ValueError):
+        return ''
+    if lo and hi:
+        return f'Ages {lo}–{hi}'
+    if lo:
+        return f'Ages {lo}+'
+    if hi:
+        return f'Ages {hi} & under'
+    return ''
+
+
+def _cal_dates_for(item, start, end):
+    """Dates (ISO strings) between start and end that a program or production
+    without sessions meets, from its schedule fields. Returns (dates, note);
+    note is 'starts' when only the first day is shown (long ongoing classes)."""
+    import datetime as _dt
+
+    def d(v):
+        try:
+            return _dt.date.fromisoformat(str(v)[:10]) if v else None
+        except ValueError:
+            return None
+    sd, ed = d(item.get('start_date')), d(item.get('end_date'))
+    st = (item.get('schedule_type') or '').strip()
+    if st == 'single':
+        one = d(item.get('single_date')) or sd
+        return ([one.isoformat()] if one and start <= one <= end else []), ''
+    if st == 'recurring':
+        try:
+            days = json.loads(item.get('meeting_days') or '[]') or []
+        except Exception:
+            days = []
+        names = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+        wds = {names.index(x) for x in days if x in names}
+        if not sd or not wds:
+            return ([sd.isoformat()] if sd and start <= sd <= end else []), ''
+        last = ed or (sd + _dt.timedelta(days=183))
+        out, cur = [], max(sd, start)
+        while cur <= min(last, end):
+            if cur.weekday() in wds:
+                out.append(cur.isoformat())
+            cur += _dt.timedelta(days=1)
+        return out, ''
+    # A date range: short ones (camps, intensives) show every day, skipping
+    # the weekend in the middle of a weekday camp; long ones (ongoing
+    # classes) show only the day they start.
+    if not sd:
+        return [], ''
+    ed = ed or sd
+    if (ed - sd).days <= 20:
+        skip_weekends = sd.weekday() < 5 and ed.weekday() < 5 and (ed - sd).days >= 5
+        out, cur = [], max(sd, start)
+        while cur <= min(ed, end):
+            if not (skip_weekends and cur.weekday() >= 5):
+                out.append(cur.isoformat())
+            cur += _dt.timedelta(days=1)
+        return out, ''
+    return ([sd.isoformat()] if start <= sd <= end else []), 'starts'
+
+
+def _cal_plain(html_text, limit=400):
+    """Descriptions are saved from the rich-text editor; the calendar shows a
+    short plain-text preview."""
+    import html as _h
+    t = re.sub(r'<(br|/p|/li|/h\d)[^>]*>', ' ', html_text or '', flags=re.I)
+    t = _h.unescape(re.sub(r'<[^>]+>', '', t))
+    t = re.sub(r'\s+', ' ', t).strip()
+    return (t[:limit].rsplit(' ', 1)[0] + '…') if len(t) > limit else t
+
+
+def _cal_nice_date(v):
+    import datetime as _dt
+    try:
+        return _dt.date.fromisoformat(str(v)[:10]).strftime('%b %-d')
+    except (ValueError, TypeError):
+        return ''
+
+
+@app.route('/api/public/whats-on')
+def public_whats_on():
+    """Everything open to the public between ?start and ?end (YYYY-MM-DD,
+    at most ~10 weeks). Each item: date, start/end time, kind, title, link."""
+    import datetime as _dt
+    today = today_eastern()
+    try:
+        start = _dt.date.fromisoformat(request.args.get('start') or today.replace(day=1).isoformat())
+        end = _dt.date.fromisoformat(request.args.get('end') or (start + _dt.timedelta(days=41)).isoformat())
+    except ValueError:
+        return jsonify({'error': 'Bad date'}), 400
+    if end < start or (end - start).days > 70:
+        end = start + _dt.timedelta(days=41)
+    s_iso, e_iso = start.isoformat(), end.isoformat()
+    items, anytime = [], []
+    conn = get_db()
+    try:
+        # ── Classes, camps, events ──
+        progs = fetchall(conn, """SELECT id, name, slug, description, program_type, price, capacity,
+                start_date, end_date, schedule_type, meeting_days, meeting_start_time, meeting_end_time,
+                single_date, schedule_kind, booking_mode, sessions_enabled, min_age, max_age,
+                program_location, show_almost_sold_out, registration_open_date, registration_open_time
+            FROM youth_programs
+            WHERE registration_status='open' AND COALESCE(is_private, FALSE)=FALSE
+              AND COALESCE(status,'active') NOT IN ('archived','cancelled','inactive','draft')
+              AND slug IS NOT NULL AND slug <> ''""") or []
+        for p in progs:
+            kind = {'camp': 'camp', 'event': 'event'}.get((p.get('program_type') or '').lower(), 'class')
+            not_open, open_msg = _registration_not_yet_open(p)
+            base = {
+                'kind': kind, 'title': p['name'], 'url': '/register/' + p['slug'],
+                'ages': _cal_ages(p.get('min_age'), p.get('max_age')),
+                'price': p.get('price'), 'location': p.get('program_location') or '',
+                'description': _cal_plain(p.get('description') or ''),
+                'opens': open_msg if not_open else '', 'group': 'p:' + p['id'],
+            }
+            if p.get('booking_mode'):
+                anytime.append(dict(base, subtitle='Book a time that works for you'))
+                continue
+            if p.get('sessions_enabled'):
+                rows = fetchall(conn, """SELECT ps.id, ps.start_date, ps.start_time, ps.end_time, ps.capacity,
+                        ps.price_override, ps.min_age, ps.max_age, ps.theme, ps.audience,
+                        (SELECT COUNT(*) FROM program_registrations r WHERE r.program_id=%s
+                           AND r.session_ids LIKE '%%"' || ps.id || '"%%'
+                           AND r.status NOT IN ('cancelled','waitlisted')) AS enrolled
+                    FROM program_sessions ps WHERE ps.program_id=%s
+                      AND COALESCE(ps.status,'open') NOT IN ('cancelled','closed')
+                      AND ps.start_date >= %s AND ps.start_date <= %s
+                    ORDER BY ps.start_date, ps.start_time""",
+                    (p['id'], p['id'], s_iso, e_iso)) or []
+                for r in rows:
+                    cap, enr = r.get('capacity'), int(r.get('enrolled') or 0)
+                    left = (int(cap) - enr) if cap else None
+                    items.append(dict(base,
+                        date=str(r['start_date'])[:10], start=(r.get('start_time') or '')[:5],
+                        end=(r.get('end_time') or '')[:5], subtitle=(r.get('theme') or '').strip(),
+                        ages=_cal_ages(r.get('min_age'), r.get('max_age')) or base['ages'],
+                        audience=r.get('audience') or '', price_note='per session',
+                        price=r['price_override'] if r.get('price_override') is not None else base['price'],
+                        full=bool(cap) and left <= 0,
+                        few=bool(cap) and 0 < left <= 3 and bool(p.get('show_almost_sold_out'))))
+                continue
+            dates, note = _cal_dates_for(p, start, end)
+            full = bool(p.get('capacity')) and get_registration_count(conn, p['id']) >= int(p['capacity'])
+            for dt in dates:
+                items.append(dict(base, date=dt, start=(p.get('meeting_start_time') or '')[:5],
+                    end=(p.get('meeting_end_time') or '')[:5], full=full,
+                    subtitle=('First day · runs through ' + _cal_nice_date(p.get('end_date'))) if note == 'starts' and p.get('end_date') else ''))
+
+        # ── Productions people register to be in (camp shows, youth shows) ──
+        prods = fetchall(conn, """SELECT id, name, slug, description, price, start_date, end_date, schedule_type,
+                meeting_days, meeting_start_time, meeting_end_time, single_date, min_age, max_age,
+                program_location, registration_open_date, registration_open_time, image_url
+            FROM productions WHERE registration_status='open' AND slug IS NOT NULL AND slug <> ''
+              AND COALESCE(status,'active') NOT IN ('closed','draft','archived','cancelled')""") or []
+        for p in prods:
+            not_open, open_msg = _registration_not_yet_open(p)
+            dates, note = _cal_dates_for(p, start, end)
+            for dt in dates:
+                items.append({'kind': 'production', 'title': p['name'], 'url': '/register/production/' + p['slug'],
+                    'date': dt, 'start': (p.get('meeting_start_time') or '')[:5], 'end': (p.get('meeting_end_time') or '')[:5],
+                    'ages': _cal_ages(p.get('min_age'), p.get('max_age')), 'price': p.get('price'),
+                    'location': p.get('program_location') or '', 'description': _cal_plain(p.get('description') or ''),
+                    'opens': open_msg if not_open else '', 'image': p.get('image_url') or '', 'group': 'r:' + p['id'],
+                    'subtitle': ('First day · runs through ' + _cal_nice_date(p.get('end_date'))) if note == 'starts' and p.get('end_date') else ''})
+
+        # ── Shows on sale (presales stay off: they need the presale link) ──
+        perfs = fetchall(conn, """SELECT pf.id, pf.name AS perf_name, pf.performance_date, pf.performance_time,
+                pf.doors_time, pf.status, pf.sales_open_at, pf.sales_close_at, pr.id AS production_id,
+                pr.name, pr.share_name, pr.slug, pr.description, pr.image_url, v.name AS venue
+            FROM performances pf JOIN productions pr ON pr.id = pf.production_id
+            LEFT JOIN venues v ON v.id = pf.venue_id
+            WHERE pf.status IN ('on_sale','sold_out') AND pr.slug IS NOT NULL AND pr.slug <> ''
+              AND pf.performance_date >= %s AND pf.performance_date <= %s""", (s_iso, e_iso)) or []
+        now_s = now_eastern().strftime('%Y-%m-%dT%H:%M')
+        for f in perfs:
+            try:
+                closed = bool(perf_online_sales_closed(f))
+            except Exception:
+                closed = False
+            opens = ''
+            so = str(f.get('sales_open_at') or '')[:16].replace(' ', 'T')
+            if so and so > now_s:
+                try:
+                    opens = 'Tickets on sale ' + _dt.datetime.fromisoformat(so).strftime('%b %-d at %-I:%M %p')
+                except ValueError:
+                    opens = 'Tickets on sale soon'
+            items.append({'kind': 'show', 'title': f.get('share_name') or f['name'], 'url': '/tickets/' + f['slug'],
+                'date': str(f['performance_date'])[:10], 'start': (f.get('performance_time') or '')[:5], 'end': '',
+                'subtitle': (f.get('perf_name') or '').strip(), 'location': f.get('venue') or '',
+                'doors': (f.get('doors_time') or '')[:5], 'description': _cal_plain(f.get('description') or ''),
+                'image': f.get('image_url') or '', 'full': f['status'] == 'sold_out', 'group': 's:' + f['production_id'],
+                'sales_closed': closed and f['status'] != 'sold_out', 'opens': opens})
+
+        # ── Open auditions ──
+        auds = fetchall(conn, """SELECT a.*, COALESCE(pr.name, yp.name) AS ctx_name
+            FROM audition_settings a
+            LEFT JOIN productions pr ON a.context_type='production' AND pr.id = a.context_id
+            LEFT JOIN youth_programs yp ON a.context_type<>'production' AND yp.id = a.context_id
+            WHERE a.is_open = TRUE""") or []
+        for a in auds:
+            url = ('/audition/' + a['page_slug']) if a.get('page_slug') else f"/audition/{a['context_type']}/{a['context_id']}"
+            title = (a.get('title') or '').strip() or ((a.get('ctx_name') or 'Show') + ' Auditions')
+            loc = a.get('location_name') or a.get('location') or ''
+            try:
+                slots = json.loads(a.get('audition_dates') or '[]') or []
+            except Exception:
+                slots = []
+            if not slots and a.get('audition_date'):
+                slots = [{'date': a['audition_date'], 'start_time': a.get('audition_time') or '',
+                          'end_time': a.get('audition_time_end') or '', 'label': 'Auditions'}]
+            for sl in slots:
+                dt = str(sl.get('date') or '')[:10]
+                if not dt or not (s_iso <= dt <= e_iso):
+                    continue
+                invite = sl.get('kind') == 'callbacks'
+                items.append({'kind': 'audition', 'title': title, 'url': '' if invite else url, 'date': dt,
+                    'start': (sl.get('start_time') or '')[:5], 'end': (sl.get('end_time') or '')[:5],
+                    'subtitle': (sl.get('label') or '') + ((' · ' + sl['note']) if sl.get('note') else ''),
+                    'location': loc, 'description': _cal_plain(a.get('description') or ''),
+                    'invite_only': invite, 'image': a.get('banner_image_url') or '', 'group': 'a:' + a['id']})
+            vd = str(a.get('virtual_deadline') or '')[:10]
+            if vd and a.get('allow_video_link') and s_iso <= vd <= e_iso:
+                items.append({'kind': 'audition', 'title': title, 'url': url, 'date': vd, 'start': '', 'end': '',
+                    'subtitle': 'Last day to send a video audition', 'location': 'Online',
+                    'description': '', 'group': 'a:' + a['id']})
+
+        closures = fetchall(conn, '''SELECT start_date, end_date, reason FROM studio_closures
+            WHERE end_date >= %s AND start_date <= %s''', (s_iso, e_iso)) or []
+    finally:
+        conn.close()
+    items.sort(key=lambda x: (x['date'], x.get('start') or '99', x['title']))
+    return jsonify({
+        'start': s_iso, 'end': e_iso, 'today': today.isoformat(),
+        'items': items, 'anytime': anytime,
+        'closures': [{'start_date': str(c['start_date'])[:10], 'end_date': str(c['end_date'])[:10],
+                      'reason': c.get('reason') or ''} for c in closures],
+    })
+
+
 @app.route('/api/public/validate-cart-discount', methods=['POST'])
 def validate_cart_discount():
     """Validate a cart-level promo code against the basket total."""

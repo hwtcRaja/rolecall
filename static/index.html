@@ -1574,7 +1574,7 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
  <div><div class="page-title">Programs &amp; Classes</div><div class="page-subtitle" id="youth-programs-subtitle">Classes, workshops, and summer camps</div></div>
  <div class="page-actions admin-only">
  <button class="btn btn-secondary" onclick="backfillCustomFieldValues()" id="backfill-cfv-btn" title="Custom question answers used to only be saved in the payment record, not on the registration itself — this recovers them for any registration submitted before that was fixed"> Recover Custom Answers</button>
- <button class="btn btn-primary" onclick="openNewProgramModal()">+ New Program</button>
+ <button class="btn btn-primary" onclick="openClassSetup()">+ New Program</button>
  </div>
  </div>
  <div class="page-body">
@@ -27227,7 +27227,7 @@ function _progStatusBadge(p){
 function _progCardActions(p, isAdmin){
  if(!isAdmin) return ''
  return '<div style="display:flex;gap:4px;flex-shrink:0" onclick="event.stopPropagation()">'
-  + '<button class="btn btn-secondary btn-sm" style="padding:4px 8px" onclick="openEditProgramModal(\'' + p.id + '\')">Edit</button>'
+  + '<button class="btn btn-secondary btn-sm" style="padding:4px 8px" onclick="openClassSetup(\'' + p.id + '\')">Edit</button>'
   + '<button class="btn btn-danger btn-sm" style="padding:4px 8px" onclick="deleteYouthProgram(\'' + p.id + '\')">Del</button>'
   + '</div>'
 }
@@ -27526,6 +27526,7 @@ function openNewProgramModal(){
 function openEditProgramModal(pid){
  const p=allPrograms.find(p=>p.id===pid)
  if(!p) return
+ if(typeof csUnhideProgramModal==='function') csUnhideProgramModal()
  document.getElementById('program-modal-title').textContent='Edit Program'
  document.getElementById('program-edit-id').value=p.id
  document.getElementById('program-name').value=p.name||''
@@ -28955,7 +28956,7 @@ async function openProgramDetail(programId){
  backLabel: isInstructor ? '← My Programs' : '← Programs',
  badges:[],
  actions: isAdmin ? [
- {label:'Edit', onclick:"openEditProgramModal('"+programId+"')"},
+ {label:'Edit setup', onclick:"openClassSetup('"+programId+"')"},
  {label:' Email Roster', onclick:"openProgramEmailModal('"+programId+"')"},
  {label:'+ New Event', onclick:"openEventModalForParent(null,'"+programId+"')"},
  (p.registration_status==='open'
@@ -30895,7 +30896,7 @@ async function loadProgramRegistrations(pid){
 
   // Wire up buttons using event listeners (no onclick in HTML strings)
   var settingsBtn = document.getElementById('reg-settings-btn')
-  if(settingsBtn) settingsBtn.addEventListener('click', function(){ openRegistrationSettingsModal(pid) })
+  if(settingsBtn) settingsBtn.addEventListener('click', function(){ openClassSetup(pid, 'reg') })
 
   var notifyBtn = document.getElementById('reg-notify-btn')
   if(notifyBtn) notifyBtn.addEventListener('click', function(){ notifyInterestList(pid) })
@@ -40376,7 +40377,7 @@ async function renderMarqueeCatalog(el){
     var regUrl = type==='production' ? '/register/production/'+(item.slug||item.id) : '/register/'+(item.slug||item.id)
     var settingsFn = type==='production'
       ? 'openProductionRegistrationSettingsModal(\''+item.id+'\')'
-      : 'openRegistrationSettingsModal(\''+item.id+'\')'
+      : 'openClassSetup(\''+item.id+'\', \'reg\')'
     return '<div class="card" style="padding:0;overflow:hidden">'
       + '<div style="height:4px;background:'+(type==='production'?'#7c3aed':'#145466')+'"></div>'
       + '<div style="padding:16px">'
@@ -41254,7 +41255,7 @@ async function renderMarqueePrograms(el){
     + '</div>'
   el.innerHTML = html
   el.querySelectorAll('.mq-settings-btn').forEach(function(btn){
-    btn.addEventListener('click', function(){ openRegistrationSettingsModal(btn.dataset.pid) })
+    btn.addEventListener('click', function(){ openClassSetup(btn.dataset.pid, 'reg') })
   })
 }
 
@@ -45385,5 +45386,641 @@ async function setRcReportsTo(roleId, reportsToId){
 }
 </script>
 
+<script>
+// ═══════════════════════════════════════════════════════════════════════
+// Class setup: one guided place to create or edit a class/program.
+// Steps: Basics → Who it's for → When it meets → Price & spots →
+// Questions → Registration. Each step saves when you move on, starting
+// from the class's latest saved values, so nothing a step doesn't show
+// gets reset. (The server replaces every field on save.)
+// ═══════════════════════════════════════════════════════════════════════
+var CS = null   // {pid, p (saved program row), sessions:[], step, kind, signup, dirty}
+var CS_STEPS = [['basics','Basics'],['who','Who it\'s for'],['when','When it meets'],['price','Price & spots'],['questions','Questions'],['reg','Registration']]
+var CS_DAYS = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday']
+
+function csEsc(s){ return escHtml(s == null ? '' : String(s)) }
+function csD(v){ return v ? String(v).slice(0,10) : '' }
+function csT(v){ return v ? String(v).slice(0,5) : '' }
+function csJSON(v, dflt){ if(v == null || v === '') return dflt; if(typeof v === 'object') return v; try{ return JSON.parse(v) }catch(e){ return dflt } }
+function csMoney(c){ return c == null || c === '' ? '' : (c/100).toFixed(2).replace(/\.00$/,'') }
+function csCents(v){ var f = parseFloat(v); return isNaN(f) ? 0 : Math.round(f*100) }
+function csFmtDate(d){ try{ return new Date(d+'T12:00:00').toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric'}) }catch(e){ return d } }
+function csFmtTime(t){ if(!t) return ''; var h = parseInt(t.slice(0,2)), m = t.slice(3,5); return ((h%12)||12)+(m!=='00'?':'+m:'')+(h>=12?' PM':' AM') }
+var CS_INP = 'width:100%;padding:9px 12px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13.5px;box-sizing:border-box;background:var(--surface)'
+var CS_LBL = 'font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.3px;color:var(--text-muted);display:block;margin-bottom:5px'
+function csField(label, html, hint){ return '<div style="margin-bottom:14px"><label style="'+CS_LBL+'">'+label+'</label>'+html+(hint?'<div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;line-height:1.45">'+hint+'</div>':'')+'</div>' }
+function csInput(id, val, attrs){ return '<input id="'+id+'" value="'+csEsc(val)+'" style="'+CS_INP+'" '+(attrs||'')+'/>' }
+function csCard(group, value, cur, title, desc, onchange){
+  var on = value === cur
+  return '<label style="display:flex;gap:10px;align-items:flex-start;padding:12px 14px;border:2px solid '+(on?'var(--teal-dark,#145466)':'var(--border-md)')+';border-radius:10px;cursor:pointer;background:'+(on?'#f0f9fb':'var(--surface)')+'">'
+    + '<input type="radio" name="'+group+'" value="'+value+'" '+(on?'checked':'')+' onchange="'+(onchange||'')+'" style="margin-top:3px;accent-color:#145466"/>'
+    + '<div><div style="font-weight:700;font-size:14px">'+title+'</div>'+(desc?'<div style="font-size:12.5px;color:var(--text-muted);margin-top:2px;line-height:1.45">'+desc+'</div>':'')+'</div></label>'
+}
+function csRadio(name){ var el = document.querySelector('input[name="'+name+'"]:checked'); return el ? el.value : '' }
+function csVal(id){ var el = document.getElementById(id); return el ? el.value : '' }
+function csChecked(id){ var el = document.getElementById(id); return !!(el && el.checked) }
+
+// Which "When does it meet?" option an existing class matches
+function csInferKind(p){
+  if(p.schedule_kind) return p.schedule_kind
+  if(p.booking_mode) return 'slots'
+  if(p.sessions_enabled){
+    if(p.schedule_type === 'recurring') return 'weekly'
+    // all dates on the same weekday(s), a week or more apart: treat as weekly
+    var ds = (CS && CS.sessions || []).map(function(x){ return csD(x.start_date) }).filter(Boolean)
+    var wd = {}; ds.forEach(function(d){ wd[new Date(d+'T12:00:00').getDay()] = 1 })
+    return ds.length > 1 && Object.keys(wd).length <= 2 ? 'weekly' : 'dates'
+  }
+  if(p.schedule_type === 'single' || p.program_type === 'event') return 'one'
+  if(p.schedule_type === 'recurring') return 'weekly'
+  if(p.start_date) return 'range'
+  return 'ongoing'
+}
+// Notes lines the setup writes itself (so editing shows only the user's own notes)
+var CS_AUTO_NOTE = /^(No class: |Meets on: )/
+function csUserNotes(n){ return String(n||'').split('\n').filter(function(l){ return !CS_AUTO_NOTE.test(l) }).join('\n').trim() }
+
+// ── Open ──
+async function openClassSetup(pid, step){
+  CS = {pid: pid || null, p: {}, sessions: [], step: step || 'basics', done: {}}
+  if(pid){
+    var list = await api('/api/youth-programs'); if(Array.isArray(list)) allPrograms = list
+    CS.p = allPrograms.find(function(x){ return x.id === pid }) || {}
+    await csLoadSessions()
+    CS_STEPS.forEach(function(s){ CS.done[s[0]] = true })
+  } else {
+    CS.p = {program_type:'class', registration_form_type:'youth', registration_status:'draft', status:'active'}
+  }
+  CS.kind = csInferKind(CS.p)
+  CS.signup = CS.p.sessions_enabled ? 'pick' : 'whole'
+  document.getElementById('cs-overlay')?.remove()
+  var o = document.createElement('div'); o.id = 'cs-overlay'
+  o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:10000;display:flex;align-items:stretch;justify-content:center;padding:24px'
+  o.innerHTML = '<div style="background:var(--bg);border-radius:14px;width:100%;max-width:980px;display:flex;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.25)">'
+    + '<div id="cs-nav" style="width:220px;flex-shrink:0;background:var(--surface);border-right:1px solid var(--border);padding:20px 12px;overflow-y:auto"></div>'
+    + '<div style="flex:1;display:flex;flex-direction:column;min-width:0">'
+    + '<div style="padding:18px 24px 10px;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--border);background:var(--surface)"><div style="flex:1"><div id="cs-title" style="font-size:18px;font-weight:800;color:var(--teal-dark)"></div><div id="cs-sub" style="font-size:12.5px;color:var(--text-muted)"></div></div>'
+    + '<button class="btn btn-secondary btn-sm" onclick="closeClassSetup()">Close</button></div>'
+    + '<div id="cs-body" style="flex:1;overflow-y:auto;padding:22px 24px"></div>'
+    + '<div style="padding:12px 24px;border-top:1px solid var(--border);display:flex;gap:8px;align-items:center;background:var(--surface)">'
+    + '<button class="btn btn-secondary" id="cs-back" onclick="csGo(-1)">Back</button><div style="flex:1;font-size:12px;color:var(--text-muted)" id="cs-msg"></div>'
+    + '<button class="btn btn-primary" id="cs-next" onclick="csGo(1)">Save &amp; continue</button></div>'
+    + '</div></div>'
+  document.body.appendChild(o)
+  csRender()
+}
+function closeClassSetup(){
+  document.getElementById('cs-overlay')?.remove()
+  if(CS && CS.pid){ api('/api/youth-programs').then(function(l){ if(Array.isArray(l)){ allPrograms = l; renderYouthProgramsPage() } }) }
+  CS = null
+}
+async function csLoadSessions(){
+  if(!CS.pid){ CS.sessions = []; return }
+  var s = await api('/api/programs/'+CS.pid+'/sessions'); CS.sessions = Array.isArray(s) ? s : []
+  CS.sessions.sort(function(a,b){ return (csD(a.start_date)+csT(a.start_time)).localeCompare(csD(b.start_date)+csT(b.start_time)) })
+}
+async function csRefreshProgram(){
+  var list = await api('/api/youth-programs'); if(Array.isArray(list)){ allPrograms = list; CS.p = list.find(function(x){ return x.id === CS.pid }) || CS.p }
+}
+
+function csRender(){
+  var idx = CS_STEPS.findIndex(function(s){ return s[0] === CS.step })
+  document.getElementById('cs-title').textContent = CS.pid ? (CS.p.name || 'Class setup') : 'New class or program'
+  document.getElementById('cs-sub').textContent = CS.pid ? 'Step '+(idx+1)+' of '+CS_STEPS.length+' · changes save when you continue' : 'Step 1 of '+CS_STEPS.length+' · saved as a draft, nobody can register until you open it'
+  document.getElementById('cs-nav').innerHTML = CS_STEPS.map(function(s, i){
+    var on = s[0] === CS.step, can = CS.pid || i === 0
+    return '<div onclick="'+(can?'csJump(\''+s[0]+'\')':'')+'" style="display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:9px;margin-bottom:4px;cursor:'+(can?'pointer':'default')+';background:'+(on?'#e6f3f6':'transparent')+';opacity:'+(can?1:.45)+'">'
+      + '<span style="width:24px;height:24px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;flex-shrink:0;background:'+(on?'#145466':CS.done[s[0]]?'#d1fae5':'var(--bg)')+';color:'+(on?'#fff':CS.done[s[0]]?'#065f46':'var(--text-muted)')+'">'+(CS.done[s[0]] && !on ? '✓' : (i+1))+'</span>'
+      + '<span style="font-size:13.5px;font-weight:'+(on?800:600)+';color:'+(on?'var(--teal-dark)':'var(--text)')+'">'+s[1]+'</span></div>'
+  }).join('') + (CS.pid ? '<div style="margin-top:18px;padding:10px 12px;border-top:1px solid var(--border);font-size:12px;line-height:1.6">'
+      + '<a href="#" onclick="csOpenAdvanced();return false" style="color:var(--teal);font-weight:700">More settings</a><div style="color:var(--text-muted)">Page text &amp; photos, discount codes, deposits, sibling discount, Step Up, Square item</div>'
+      + '<a href="#" onclick="csOpenPay();return false" style="color:var(--teal);font-weight:700;display:inline-block;margin-top:8px">Instructor pay &amp; accounting</a></div>' : '')
+  document.getElementById('cs-back').style.visibility = idx > 0 ? 'visible' : 'hidden'
+  document.getElementById('cs-next').innerHTML = idx === CS_STEPS.length-1 ? 'Save &amp; finish' : (CS.pid ? 'Save &amp; continue' : 'Create draft &amp; continue')
+  document.getElementById('cs-msg').textContent = ''
+  var body = document.getElementById('cs-body')
+  body.innerHTML = ({basics: csStepBasics, who: csStepWho, when: csStepWhen, price: csStepPrice, questions: csStepQuestions, reg: csStepReg})[CS.step]()
+  body.scrollTop = 0
+  if(CS.step === 'when') csWhenPreview()
+}
+async function csJump(step){
+  if(step === CS.step) return
+  if(CS.pid){ var ok = await csSave(); if(!ok) return }
+  CS.step = step; csRender()
+}
+async function csGo(dir){
+  var idx = CS_STEPS.findIndex(function(s){ return s[0] === CS.step })
+  if(dir < 0){ if(CS.pid){ var ok0 = await csSave(); if(!ok0) return } CS.step = CS_STEPS[Math.max(0, idx-1)][0]; csRender(); return }
+  var btn = document.getElementById('cs-next'); btn.disabled = true
+  var ok = await csSave(); btn.disabled = false
+  if(!ok) return
+  CS.done[CS.step] = true
+  if(idx === CS_STEPS.length-1){ toast('Class saved','success'); var pid = CS.pid; closeClassSetup(); if(pid && typeof openProgramDetail === 'function') openProgramDetail(pid); return }
+  CS.step = CS_STEPS[idx+1][0]; csRender()
+}
+function csMsg(t, bad){ var m = document.getElementById('cs-msg'); if(m){ m.textContent = t; m.style.color = bad ? '#b91c1c' : 'var(--text-muted)' } if(bad) toast(t, 'error') }
+function csOpenAdvanced(){ var pid = CS.pid; closeClassSetup(); openRegistrationSettingsModal(pid) }
+function csOpenPay(){
+  var pid = CS.pid; closeClassSetup(); openEditProgramModal(pid)
+  // only the pay & accounting parts: dates, type and description live in the setup now
+  document.getElementById('program-modal-title').textContent = 'Instructor pay & accounting'
+  ;['program-name','program-type','program-status','program-desc'].forEach(function(id){ var g = document.getElementById(id); g = g && (g.closest('.form-group') || g.parentElement); if(g){ g.style.display = 'none'; g.dataset.csHidden = '1' } })
+  ;['program-date-range-row','program-event-fields'].forEach(function(id){ var g = document.getElementById(id); if(g){ g.style.display = 'none'; g.dataset.csHidden = '1' } })
+}
+function csUnhideProgramModal(){ document.querySelectorAll('#modal-program [data-cs-hidden]').forEach(function(g){ g.style.display = ''; delete g.dataset.csHidden }) }
+
+// ── Saving helpers: always start from the saved values ──
+function csSettingsPayload(p){
+  var ff = csJSON(p.form_fields, {})
+  return {
+    is_private: !!p.is_private,
+    registration_status: p.registration_status || 'draft', registration_form_type: p.registration_form_type || 'youth',
+    slug: p.slug || null, capacity: p.capacity || null, price_cents: p.price || 0, deposit_amount: p.deposit_amount || 0,
+    step_up_hold_enabled: !!p.step_up_hold_enabled, step_up_hold_days: p.step_up_hold_days || 14,
+    sibling_discount_enabled: !!p.sibling_discount_enabled, sibling_discount_type: p.sibling_discount_type || 'percent',
+    sibling_discount_value: p.sibling_discount_value || 0, sibling_discount_basis: p.sibling_discount_basis || 'per_child',
+    min_age: p.min_age == null ? null : p.min_age, max_age: p.max_age == null ? null : p.max_age, age_grace_days: p.age_grace_days == null ? 30 : p.age_grace_days,
+    registration_open_date: csD(p.registration_open_date) || null, registration_open_time: csT(p.registration_open_time) || null,
+    registration_close_date: csD(p.registration_close_date) || null, waitlist_auto_charge: p.waitlist_auto_charge !== false,
+    program_info: p.program_info || '', sessions_enabled: !!p.sessions_enabled,
+    bundle_enabled: !!p.bundle_enabled, bundle_label: p.bundle_label || '', bundle_price: p.bundle_price ? (p.bundle_price/100) : '',
+    booking_mode: !!p.booking_mode, max_sessions_per_reg: p.max_sessions_per_reg || 0,
+    show_capacity_public: p.show_capacity_public !== false, show_almost_sold_out: p.show_almost_sold_out !== false,
+    show_sold_out_strikethrough: !!p.show_sold_out_strikethrough,
+    registration_note: p.registration_note || '', custom_fields: csJSON(p.custom_fields, []),
+    square_catalog_item_id: p.square_catalog_item_id || null, form_fields: ff,
+    program_location: p.program_location || '', schedule_type: p.schedule_type || 'date_range',
+    meeting_days: csJSON(p.meeting_days, []), meeting_start_time: csT(p.meeting_start_time), meeting_end_time: csT(p.meeting_end_time),
+    single_date: csD(p.single_date), schedule_notes: p.schedule_notes || '',
+    start_date: csD(p.start_date) || null, end_date: csD(p.end_date) || null, hours_store_enabled: !!p.hours_store_enabled,
+    schedule_kind: p.schedule_kind || ''
+  }
+}
+function csProgramPayload(p){
+  var d = {
+    name: p.name, status: p.status || 'active', program_type: p.program_type || 'class',
+    start_date: csD(p.start_date) || null, end_date: csD(p.end_date) || null, description: p.description || '',
+    instructor_id: p.instructor_id || null, instructor_expected_pay: parseFloat(p.instructor_expected_pay) || 0,
+    is_paid_instruction: !!p.is_paid_instruction, pay_rate_type: p.pay_rate_type || 'hourly', pay_rate_amount: parseFloat(p.pay_rate_amount) || 0,
+    own_student_rate: p.own_student_rate == null ? null : parseFloat(p.own_student_rate),
+    default_elic_id: p.default_elic_id || null, setup_needs: p.setup_needs || ''
+  }
+  if(d.program_type === 'event'){
+    var day = csD(p.single_date) || csD(p.start_date)
+    var evAud = (p.registration_form_type === 'adult') ? 'adults' : (p.event_audience === 'youth' ? 'youth' : 'all')
+    Object.assign(d, {event_date: day, event_audience: evAud, event_arrival_time: csT(p.event_arrival_time),
+      event_start_time: csT(p.meeting_start_time), event_end_time: csT(p.meeting_end_time), event_location: p.program_location || '',
+      event_price: p.price ? (p.price/100) : '', event_capacity: p.capacity == null ? '' : p.capacity,
+      event_includes: p.event_includes || '', event_bring: p.event_bring || '', event_refund_policy: p.event_refund_policy || '',
+      start_date: day || null, end_date: day || null})
+  }
+  return d
+}
+async function csPutSettings(changes){
+  await csRefreshProgram()
+  var payload = Object.assign(csSettingsPayload(CS.p), changes)
+  var r = await api('/api/programs/'+CS.pid+'/registration-settings', 'PUT', payload)
+  if(!r || !r.ok){ csMsg((r && r.error) || 'Could not save', true); return false }
+  await csRefreshProgram(); return true
+}
+async function csPutProgram(changes){
+  await csRefreshProgram()
+  var merged = Object.assign({}, CS.p, changes)
+  var r = await api('/api/youth-programs/'+CS.pid, 'PUT', csProgramPayload(merged))
+  if(!r || r.error){ csMsg((r && r.error) || 'Could not save', true); return false }
+  await csRefreshProgram(); return true
+}
+function csSave(){ return ({basics: csSaveBasics, who: csSaveWho, when: csSaveWhen, price: csSavePrice, questions: csSaveQuestions, reg: csSaveReg})[CS.step]() }
+
+// ═══ Step 1: Basics ═══
+function csStepBasics(){
+  var p = CS.p, t = p.program_type || 'class'
+  var types = [['class','Class','Meets more than once, like a weekly acting class'],['workshop','Workshop','A one-off or short session'],['camp','Camp','Runs over a set of days'],['event','Event','A one-time event people buy a spot for'],['other','Other','']]
+  var instr = '<select id="cs-instructor" style="'+CS_INP+'"><option value="">No instructor yet</option>'
+    + volunteers.filter(function(v){ return v.status==='active' || v.id===p.instructor_id }).sort(function(a,b){ return a.name.localeCompare(b.name) })
+        .map(function(v){ return '<option value="'+v.id+'"'+(v.id===p.instructor_id?' selected':'')+'>'+csEsc(v.name)+'</option>' }).join('') + '</select>'
+  return '<div style="max-width:620px">'
+    + csField('Name', csInput('cs-name', p.name, 'placeholder="e.g. Saturday Acting Lab"'))
+    + csField('What kind is it?', '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'+types.map(function(x){ return csCard('cs-type', x[0], t, x[1], x[2], 'csTypeChanged()') }).join('')+'</div>')
+    + csField('Instructor', instr, 'Pay rates and accounting are under <em>Instructor pay &amp; accounting</em> once the class is created.')
+    + csField('Short description', '<textarea id="cs-desc" rows="3" style="'+CS_INP+';resize:vertical" placeholder="One or two sentences for the class list">'+csEsc(p.description)+'</textarea>')
+    + '<div id="cs-event-extra">'+csEventExtras()+'</div>'
+    + '</div>'
+}
+function csEventExtras(){
+  var p = CS.p, isEv = (csRadio('cs-type') || p.program_type) === 'event'
+  if(!isEv) return ''
+  return '<div style="border-top:1px solid var(--border);padding-top:14px;margin-top:6px"><div style="font-weight:800;font-size:13px;margin-bottom:10px;color:var(--teal-dark)">Event details</div>'
+    + csField('Doors / arrive by', '<input type="time" id="cs-ev-arrive" value="'+csT(p.event_arrival_time)+'" style="'+CS_INP+';max-width:200px"/>')
+    + csField('What\'s included', csInput('cs-ev-incl', p.event_includes, 'placeholder="e.g. Dinner and a drink ticket"'))
+    + csField('What to bring / wear', csInput('cs-ev-bring', p.event_bring))
+    + csField('Refund policy', csInput('cs-ev-refund', p.event_refund_policy))
+    + '</div>'
+}
+function csTypeChanged(){ var t = csRadio('cs-type'); document.getElementById('cs-event-extra').innerHTML = csEventExtras(); document.querySelectorAll('input[name="cs-type"]').forEach(function(r){ var l = r.closest('label'); l.style.borderColor = r.checked ? 'var(--teal-dark,#145466)' : 'var(--border-md)'; l.style.background = r.checked ? '#f0f9fb' : 'var(--surface)' }); if(t === 'event' && !CS.pid) CS.kind = 'one' }
+async function csSaveBasics(){
+  var name = csVal('cs-name').trim(); if(!name){ csMsg('Give it a name first', true); return false }
+  var ch = {name: name, program_type: csRadio('cs-type') || 'class', instructor_id: csVal('cs-instructor') || null, description: csVal('cs-desc').trim()}
+  if(ch.program_type === 'event'){
+    Object.assign(ch, {event_arrival_time: csVal('cs-ev-arrive'), event_includes: csVal('cs-ev-incl').trim(),
+      event_bring: csVal('cs-ev-bring').trim(), event_refund_policy: csVal('cs-ev-refund').trim()})
+  }
+  if(!CS.pid){
+    var data = csProgramPayload(Object.assign({}, CS.p, ch))
+    if(data.program_type === 'event' && !data.event_date){ var t = new Date(); t.setDate(t.getDate()+30); data.event_date = data.start_date = data.end_date = t.toISOString().slice(0,10) }
+    var r = await api('/api/youth-programs', 'POST', data)
+    if(!r || r.error){ csMsg((r && r.error) || 'Could not create it', true); return false }
+    CS.pid = r.id
+    // starts as a draft: nobody can register until Registration is opened
+    await csPutSettings({registration_status: 'draft', registration_form_type: 'youth'})
+    if(ch.program_type === 'event'){ CS.kind = 'one'; await csPutSettings({schedule_kind: 'one', schedule_type: 'single'}) }
+    toast('Draft created','success')
+    return true
+  }
+  return csPutProgram(ch)
+}
+
+// ═══ Step 2: Who it's for ═══
+function csStepWho(){
+  var p = CS.p, ft = p.registration_form_type || 'youth'
+  return '<div style="max-width:620px">'
+    + csField('Who registers?', '<div style="display:flex;flex-direction:column;gap:8px">'
+      + csCard('cs-aud','youth',ft,'Kids &amp; teens','A parent or guardian fills out the form for each child. Asks for the guardian\'s contact details.','csCardPaint(\'cs-aud\')')
+      + csCard('cs-aud','adult',ft,'Adults','People register themselves. If someone says they\'re under 18, we ask for their date of birth.','csCardPaint(\'cs-aud\')')
+      + '</div>', 'If some dates are for a different group (say, one teen-only Saturday on an adult class), set that per date in the <strong>Questions</strong> step.')
+    + '<div style="display:grid;grid-template-columns:1fr 1fr 1.4fr;gap:12px">'
+    + csField('Youngest age', '<input type="number" id="cs-min-age" min="0" max="99" value="'+(p.min_age==null?'':p.min_age)+'" placeholder="No minimum" style="'+CS_INP+'"/>')
+    + csField('Oldest age', '<input type="number" id="cs-max-age" min="0" max="99" value="'+(p.max_age==null?'':p.max_age)+'" placeholder="No maximum" style="'+CS_INP+'"/>')
+    + csField('Just under the minimum age?', '<select id="cs-grace" style="'+CS_INP+'">'+[[0,'Not allowed'],[30,'OK within 30 days'],[60,'OK within 60 days'],[90,'OK within 90 days'],[365,'OK if they turn it this year']].map(function(o){ return '<option value="'+o[0]+'"'+(((p.age_grace_days==null?30:p.age_grace_days))===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select>')
+    + '</div><div style="font-size:12px;color:var(--text-muted);margin-top:-6px">Ages are checked on the first day of the class. Leave both blank for no age limit.</div>'
+    + '</div>'
+}
+function csCardPaint(name){ document.querySelectorAll('input[name="'+name+'"]').forEach(function(r){ var l = r.closest('label'); l.style.borderColor = r.checked ? 'var(--teal-dark,#145466)' : 'var(--border-md)'; l.style.background = r.checked ? '#f0f9fb' : 'var(--surface)' }) }
+async function csSaveWho(){
+  var mn = csVal('cs-min-age'), mx = csVal('cs-max-age')
+  if(mn !== '' && mx !== '' && parseInt(mn) > parseInt(mx)){ csMsg('The youngest age is higher than the oldest age', true); return false }
+  var ok = await csPutSettings({registration_form_type: csRadio('cs-aud') || 'youth', min_age: mn === '' ? null : parseInt(mn), max_age: mx === '' ? null : parseInt(mx), age_grace_days: parseInt(csVal('cs-grace')||0)})
+  if(ok && CS.p.program_type === 'event') ok = await csPutProgram({})   // keeps the event's own "who it's for" in step
+  return ok
+}
+
+// ═══ Step 3: When it meets ═══
+function csStepWhen(){
+  var p = CS.p, k = CS.kind
+  var kinds = [['one','One date','A single workshop, performance or event'],['weekly','Weekly / repeating','Every Saturday from Jan 16 to Mar 27, skipping any dates'],
+    ['dates','Specific dates','A hand-picked list of dates with no pattern'],['range','A run of days','A camp or intensive, e.g. June 15–26, Mon–Fri'],
+    ['slots','Bookable time slots','Private lessons or studio time; each booking takes one slot'],['ongoing','No set dates','Ongoing, or dates to be announced']]
+  var h = '<div style="max-width:700px">'
+    + csField('How does it meet?', '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'+kinds.map(function(x){ return csCard('cs-kind', x[0], k, x[1], x[2], 'csKindChanged()') }).join('')+'</div>')
+    + '<div id="cs-when-detail" style="border-top:1px solid var(--border);padding-top:16px;margin-top:4px">'+csWhenDetail()+'</div>'
+    + csField('Location', csInput('cs-loc', p.program_location, 'placeholder="e.g. HWTC Studio, 1220 Winter Garden Vineland Rd, Suite 108"'))
+    + csField('Schedule notes (optional)', '<textarea id="cs-notes" rows="2" style="'+CS_INP+';resize:vertical" placeholder="e.g. Final showcase for families on the last day">'+csEsc(csUserNotes(p.schedule_notes))+'</textarea>', 'Shown with the schedule on the registration page.')
+    + '</div>'
+  return h
+}
+function csKindChanged(){ CS.kind = csRadio('cs-kind'); CS.skip = null; CS.picked = null; csCardPaint('cs-kind'); document.getElementById('cs-when-detail').innerHTML = csWhenDetail(); csWhenPreview() }
+function csTimes(st, et){
+  return '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">'
+    + csField('Starts at', '<input type="time" id="cs-st" value="'+(st||'')+'" style="'+CS_INP+'"/>')
+    + csField('Ends at', '<input type="time" id="cs-et" value="'+(et||'')+'" style="'+CS_INP+'"/>') + '</div>'
+}
+function csDaysPicker(sel){
+  return '<div style="display:flex;flex-wrap:wrap;gap:6px">'+CS_DAYS.map(function(d){ var on = sel.indexOf(d) >= 0
+    return '<label style="display:flex;align-items:center;gap:5px;padding:6px 11px;border:1.5px solid '+(on?'#145466':'var(--border-md)')+';border-radius:20px;cursor:pointer;font-size:12.5px;font-weight:600;background:'+(on?'#f0f9fb':'var(--surface)')+'"><input type="checkbox" name="cs-day" value="'+d+'" '+(on?'checked':'')+' onchange="csWhenPreview();this.closest(\'label\').style.borderColor=this.checked?\'#145466\':\'var(--border-md)\'" style="accent-color:#145466"/>'+d.slice(0,3)+'</label>' }).join('')+'</div>'
+}
+function csSignupChoice(){
+  return csField('How do people sign up?', '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'
+    + csCard('cs-signup','whole',CS.signup,'For the whole class','One registration covers every date, at one price.','CS.signup=csRadio(\'cs-signup\');csCardPaint(\'cs-signup\')')
+    + csCard('cs-signup','pick',CS.signup,'They pick their dates','Each date is priced on its own. You can also offer all dates as a package.','CS.signup=csRadio(\'cs-signup\');csCardPaint(\'cs-signup\')')
+    + '</div>')
+}
+function csWhenDetail(){
+  var p = CS.p, k = CS.kind
+  var st = csT(p.meeting_start_time), et = csT(p.meeting_end_time)
+  var first = CS.sessions[0], last = CS.sessions[CS.sessions.length-1]
+  if(!st && first) st = csT(first.start_time); if(!et && first) et = csT(first.end_time)
+  if(k === 'one') return csField('Date', '<input type="date" id="cs-date" value="'+(csD(p.single_date)||csD(p.start_date))+'" style="'+CS_INP+';max-width:240px"/>') + csTimes(st, et)
+  if(k === 'ongoing') return '<div style="font-size:13px;color:var(--text-muted)">No dates are shown on the registration page. Use the schedule notes below to describe when it meets.</div>'
+  if(k === 'range'){
+    return '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">'
+      + csField('First day', '<input type="date" id="cs-a" value="'+csD(p.start_date)+'" style="'+CS_INP+'"/>')
+      + csField('Last day', '<input type="date" id="cs-b" value="'+csD(p.end_date)+'" style="'+CS_INP+'"/>') + '</div>'
+      + csField('Which days (optional)', csDaysPicker(csJSON(p.meeting_days, [])), 'Leave all unticked if it runs every day in between.') + csTimes(st, et)
+  }
+  if(k === 'slots'){
+    return '<div style="font-size:13px;color:var(--text-muted);margin-bottom:12px;line-height:1.5">Make a set of time slots. Each person books one (or up to the limit you set in the next step). You can make more slots any time.</div>'
+      + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">'
+      + csField('From', '<input type="date" id="cs-a" style="'+CS_INP+'"/>') + csField('Through', '<input type="date" id="cs-b" style="'+CS_INP+'"/>') + '</div>'
+      + csField('On these days', csDaysPicker([]))
+      + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:10px">'
+      + csField('Available from', '<input type="time" id="cs-open" value="15:00" style="'+CS_INP+'"/>') + csField('Until', '<input type="time" id="cs-close" value="20:00" style="'+CS_INP+'"/>')
+      + csField('Slot length (min)', '<input type="number" id="cs-len" value="30" min="5" style="'+CS_INP+'"/>') + csField('Break between (min)', '<input type="number" id="cs-gap" value="0" min="0" style="'+CS_INP+'"/>') + '</div>'
+      + '<button class="btn btn-secondary btn-sm" onclick="csMakeSlots()">Make these slots</button>'
+      + '<div id="cs-dates-list" style="margin-top:14px">'+csDatesList()+'</div>'
+  }
+  // weekly / dates: the date list is the source of truth
+  var h = ''
+  if(k === 'weekly'){
+    var a = first ? csD(first.start_date) : csD(p.start_date), b = last ? csD(last.start_date) : csD(p.end_date)
+    var days = csJSON(p.meeting_days, []); if(!days.length && first) days = Array.from(new Set(CS.sessions.map(function(s){ return CS_DAYS[(new Date(csD(s.start_date)+'T12:00:00').getDay()+6)%7] })))
+    h += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">'
+      + csField('First date', '<input type="date" id="cs-a" value="'+a+'" oninput="csWhenPreview()" style="'+CS_INP+'"/>')
+      + csField('Last date', '<input type="date" id="cs-b" value="'+b+'" oninput="csWhenPreview()" style="'+CS_INP+'"/>') + '</div>'
+      + csField('Repeats on', csDaysPicker(days))
+  } else {
+    h += csField('Add dates', '<div style="display:flex;gap:8px"><input type="date" id="cs-add-date" style="'+CS_INP+';max-width:220px"/><button class="btn btn-secondary btn-sm" onclick="csAddDate()">Add date</button></div>', 'Add each date, then untick any you change your mind about.')
+    CS.picked = CS.picked || CS.sessions.map(function(s){ return csD(s.start_date) })
+  }
+  h += csTimes(st, et)
+  h += '<div id="cs-preview" style="margin:4px 0 16px"></div>'
+  h += csSignupChoice()
+  return h
+}
+// Dates the weekly/specific choice adds up to, merged with dates already saved
+function csWantedDates(){
+  if(CS.kind === 'dates') return (CS.picked||[]).slice().sort()
+  var a = csVal('cs-a'), b = csVal('cs-b')
+  var days = Array.from(document.querySelectorAll('input[name="cs-day"]:checked')).map(function(c){ return (CS_DAYS.indexOf(c.value)+1)%7 })
+  if(!a || !b || b < a || !days.length) return []
+  var out = [], d = new Date(a+'T12:00:00'), end = new Date(b+'T12:00:00')
+  while(d <= end && out.length < 250){ if(days.indexOf(d.getDay()) >= 0) out.push(d.toISOString().slice(0,10)); d.setDate(d.getDate()+1) }
+  return out
+}
+function csWhenPreview(){
+  var box = document.getElementById('cs-preview'); if(!box) return
+  if(CS.kind !== 'weekly' && CS.kind !== 'dates'){ box.innerHTML = ''; return }
+  var keepOff = CS.skip || null
+  if(!keepOff){
+    // first look: dates in the pattern that aren't saved are skipped ones
+    keepOff = {}
+    if(CS.sessions.length && CS.kind === 'weekly'){ var have = {}; CS.sessions.forEach(function(s){ have[csD(s.start_date)] = 1 }); csWantedDates().forEach(function(x){ if(!have[x]) keepOff[x] = 1 }) }
+    CS.skip = keepOff
+  }
+  box.querySelectorAll('input[name="cs-date"]').forEach(function(c){ if(c.checked) delete CS.skip[c.value]; else CS.skip[c.value] = 1 })
+  var ds = csWantedDates()
+  if(!ds.length){ box.innerHTML = '<div style="font-size:12.5px;color:var(--text-muted)">'+(CS.kind==='dates'?'No dates added yet.':'Pick the first date, last date and day to see the dates.')+'</div>'; return }
+  var bySaved = {}; CS.sessions.forEach(function(s){ bySaved[csD(s.start_date)] = s })
+  var on = ds.filter(function(x){ return !CS.skip[x] }).length
+  box.innerHTML = '<div style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px">Dates · <span style="text-transform:none;font-weight:600">'+on+' of '+ds.length+(ds.length>on?' ('+(ds.length-on)+' skipped)':'')+'</span></div>'
+    + '<div style="display:flex;flex-wrap:wrap;gap:6px">'+ds.map(function(x){ var sv = bySaved[x], off = !!CS.skip[x]
+      return '<label title="'+(sv&&sv.enrolled_count?sv.enrolled_count+' registered':'')+'" style="display:flex;align-items:center;gap:5px;padding:5px 9px;border:1.5px solid '+(off?'var(--border-md)':'#145466')+';border-radius:8px;font-size:12.5px;cursor:pointer;background:'+(off?'var(--bg)':'#f0f9fb')+';color:'+(off?'var(--text-muted)':'var(--text)')+';text-decoration:'+(off?'line-through':'none')+'">'
+        + '<input type="checkbox" name="cs-date" value="'+x+'" '+(off?'':'checked')+' onchange="csWhenPreview()" style="accent-color:#145466"/>'+csFmtDate(x)+(sv&&sv.theme?' · '+csEsc(sv.theme):'')+(sv&&sv.enrolled_count?' <strong style="color:#145466">('+sv.enrolled_count+')</strong>':'')+'</label>' }).join('')+'</div>'
+}
+function csAddDate(){
+  var v = csVal('cs-add-date'); if(!v) return
+  CS.picked = CS.picked || []; if(CS.picked.indexOf(v) < 0) CS.picked.push(v)
+  if(CS.skip) delete CS.skip[v]
+  document.getElementById('cs-add-date').value = ''; csWhenPreview()
+}
+function csDatesList(){
+  if(!CS.sessions.length) return '<div style="font-size:12.5px;color:var(--text-muted)">No slots yet.</div>'
+  return '<div style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px">'+CS.sessions.length+' slots</div><div style="max-height:220px;overflow:auto;border:1px solid var(--border);border-radius:8px;background:var(--surface)">'
+    + CS.sessions.map(function(s){ return '<div style="display:flex;align-items:center;gap:10px;padding:6px 10px;border-bottom:1px solid var(--border);font-size:12.5px"><div style="flex:1">'+csFmtDate(csD(s.start_date))+' · '+csFmtTime(csT(s.start_time))+'–'+csFmtTime(csT(s.end_time))+(s.enrolled_count?' · <strong>booked</strong>':'')+'</div>'
+      + '<button class="btn btn-secondary btn-sm" style="padding:2px 8px;font-size:11px" onclick="csDeleteSlot(\''+s.id+'\','+(s.enrolled_count||0)+')">Remove</button></div>' }).join('') + '</div>'
+}
+async function csMakeSlots(){
+  var days = Array.from(document.querySelectorAll('input[name="cs-day"]:checked')).map(function(c){ return c.value })
+  if(!csVal('cs-a') || !csVal('cs-b') || !days.length){ csMsg('Pick the dates and at least one day', true); return }
+  var r = await api('/api/programs/'+CS.pid+'/sessions/generate','POST',{start_date: csVal('cs-a'), end_date: csVal('cs-b'), days_of_week: days,
+    open_time: csVal('cs-open'), close_time: csVal('cs-close'), slot_duration_minutes: parseInt(csVal('cs-len')||30), gap_minutes: parseInt(csVal('cs-gap')||0),
+    capacity: 1, location: csVal('cs-loc'), skip_existing: true})
+  if(!r || r.error){ csMsg((r&&r.error)||'Could not make slots', true); return }
+  toast('Made '+r.created+' slot'+(r.created===1?'':'s'),'success')
+  await csLoadSessions(); document.getElementById('cs-dates-list').innerHTML = csDatesList()
+}
+async function csDeleteSlot(sid, n){
+  if(n && !confirm('Someone has booked this slot. Remove it anyway? Their registration stays, but the slot will be gone.')) return
+  await api('/api/programs/'+CS.pid+'/sessions/'+sid,'DELETE'); await csLoadSessions()
+  var l = document.getElementById('cs-dates-list'); if(l) l.innerHTML = csDatesList()
+}
+async function csSaveWhen(){
+  var k = CS.kind || csRadio('cs-kind'), st = csVal('cs-st'), et = csVal('cs-et')
+  if(st && et && et <= st){ csMsg('The end time has to be after the start time', true); return false }
+  var notes = csVal('cs-notes').trim(), loc = csVal('cs-loc').trim()
+  var ch = {schedule_kind: k, program_location: loc, meeting_start_time: st, meeting_end_time: et, booking_mode: false, sessions_enabled: false, single_date: '', meeting_days: [], schedule_notes: notes}
+  if(k === 'one'){
+    var d = csVal('cs-date'); if(!d){ csMsg('Pick the date', true); return false }
+    Object.assign(ch, {schedule_type: 'single', single_date: d, start_date: d, end_date: d})
+  } else if(k === 'ongoing'){
+    Object.assign(ch, {schedule_type: 'date_range', start_date: null, end_date: null})
+  } else if(k === 'range'){
+    var a = csVal('cs-a'), b = csVal('cs-b'); if(!a || !b || b < a){ csMsg('Pick a first and last day', true); return false }
+    Object.assign(ch, {schedule_type: 'date_range', start_date: a, end_date: b, meeting_days: Array.from(document.querySelectorAll('input[name="cs-day"]:checked')).map(function(c){ return c.value })})
+  } else if(k === 'slots'){
+    if(!CS.sessions.length){ csMsg('Make at least one slot first', true); return false }
+    Object.assign(ch, {schedule_type: 'date_range', sessions_enabled: true, booking_mode: true, start_date: csD(CS.sessions[0].start_date), end_date: csD(CS.sessions[CS.sessions.length-1].start_date)})
+  } else {
+    // weekly or specific dates: make the saved dates match the ticked ones
+    csWhenPreview()
+    var want = csWantedDates().filter(function(x){ return !CS.skip[x] })
+    if(!want.length){ csMsg('Pick at least one date', true); return false }
+    if(!st || !et){ csMsg('Set the start and end time', true); return false }
+    var have = {}; CS.sessions.forEach(function(s){ have[csD(s.start_date)] = s })
+    var gone = CS.sessions.filter(function(s){ return want.indexOf(csD(s.start_date)) < 0 })
+    var booked = gone.filter(function(s){ return s.enrolled_count })
+    if(booked.length && !confirm(booked.length+' of the dates you unticked already have people registered ('+booked.map(function(s){ return csFmtDate(csD(s.start_date)) }).join(', ')+'). Remove them anyway? Their registrations stay.')) return false
+    for(var i=0;i<gone.length;i++) await api('/api/programs/'+CS.pid+'/sessions/'+gone[i].id,'DELETE')
+    var add = want.filter(function(x){ return !have[x] })
+    if(add.length){
+      var mins = (parseInt(et.slice(0,2))*60+parseInt(et.slice(3,5))) - (parseInt(st.slice(0,2))*60+parseInt(st.slice(3,5)))
+      var spots = CS.sessions.length ? CS.sessions[0].capacity : (CS.p.capacity || null)
+      var r = await api('/api/programs/'+CS.pid+'/sessions/generate','POST',{start_date: add[0], end_date: add[add.length-1], only_dates: add,
+        days_of_week: Array.from(new Set(add.map(function(x){ return ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][new Date(x+'T12:00:00').getDay()] }))),
+        open_time: st, close_time: et, slot_duration_minutes: mins, gap_minutes: 0, capacity: spots, allow_unlimited: true, location: loc, skip_existing: true})
+      if(!r || r.error){ csMsg((r&&r.error)||'Could not add the dates', true); return false }
+      if(r.skipped_closed && r.skipped_closed.length) toast('Skipped '+r.skipped_closed.length+' date(s) the studio is closed','info')
+    }
+    await csLoadSessions()
+    var days = Array.from(new Set(want.map(function(x){ return CS_DAYS[(new Date(x+'T12:00:00').getDay()+6)%7] })))
+    var skipped = csWantedDates().filter(function(x){ return CS.skip[x] })
+    Object.assign(ch, {schedule_type: k === 'weekly' ? 'recurring' : 'date_range', meeting_days: k === 'weekly' ? days : [], start_date: want[0], end_date: want[want.length-1],
+      sessions_enabled: CS.signup === 'pick'})
+    // for "whole class", the dates go in the schedule text on the registration page
+    var auto = []
+    if(CS.signup !== 'pick'){
+      if(k === 'weekly' && skipped.length) auto.push('No class: '+skipped.map(csFmtDate).join(', '))
+      if(k === 'dates') auto.push('Meets on: '+want.map(csFmtDate).join(', '))
+    }
+    ch.schedule_notes = auto.concat(notes ? [notes] : []).join('\n')
+    CS.skip = null; CS.picked = null
+  }
+  var ok = await csPutSettings(ch); if(!ok) return false
+  // keep the program's own dates (and an event's date) in step
+  var pc = {start_date: ch.start_date, end_date: ch.end_date}
+  if(CS.p.program_type === 'event') Object.assign(pc, {single_date: ch.single_date || ch.start_date})
+  return csPutProgram(pc)
+}
+
+// ═══ Step 4: Price & spots ═══
+function csStepPrice(){
+  var p = CS.p, k = p.schedule_kind || CS.kind, pick = p.sessions_enabled && !p.booking_mode, slots = p.booking_mode
+  var spotsNow = CS.sessions.length ? CS.sessions[0].capacity : null
+  var h = '<div style="max-width:620px">'
+  if(slots){
+    h += '<div style="font-size:13px;color:var(--text-muted);margin-bottom:14px">Each slot is booked by one person.</div>'
+      + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">'
+      + csField('Price per slot ($)', '<input type="number" id="cs-price" min="0" step="0.01" value="'+csMoney(p.price)+'" placeholder="0 for free" style="'+CS_INP+'"/>')
+      + csField('Most slots one person can book', '<input type="number" id="cs-max" min="0" value="'+(p.max_sessions_per_reg||1)+'" style="'+CS_INP+'"/>', '0 = no limit') + '</div>'
+  } else if(pick){
+    h += '<div style="font-size:13px;color:var(--text-muted);margin-bottom:14px">People pick their dates. The price is for each date they pick.</div>'
+      + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px">'
+      + csField('Price per date ($)', '<input type="number" id="cs-price" min="0" step="0.01" value="'+csMoney(p.price)+'" placeholder="0 for free" style="'+CS_INP+'"/>')
+      + csField('Spots per date', '<input type="number" id="cs-spots" min="1" value="'+(spotsNow==null?'':spotsNow)+'" placeholder="No limit" style="'+CS_INP+'"/>')
+      + csField('Most dates per person', '<input type="number" id="cs-max" min="0" value="'+(p.max_sessions_per_reg||0)+'" style="'+CS_INP+'"/>', '0 = no limit') + '</div>'
+      + '<div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:14px">'
+      + '<label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:700;cursor:pointer"><input type="checkbox" id="cs-bundle" '+(p.bundle_enabled?'checked':'')+' onchange="document.getElementById(\'cs-bundle-f\').style.display=this.checked?\'grid\':\'none\'" style="accent-color:#145466"/> Also offer all dates as one package</label>'
+      + '<div id="cs-bundle-f" style="display:'+(p.bundle_enabled?'grid':'none')+';grid-template-columns:1fr 160px;gap:12px;margin-top:12px">'
+      + csField('Package name', csInput('cs-bundle-label', p.bundle_label && p.bundle_label!=='Book All Sessions' ? p.bundle_label : 'All dates'))
+      + csField('Package price ($)', '<input type="number" id="cs-bundle-price" min="0" step="0.01" value="'+csMoney(p.bundle_price)+'" style="'+CS_INP+'"/>')
+      + '<div style="grid-column:1/-1;font-size:11.5px;color:var(--text-muted);margin-top:-8px">Covers every date that hasn\'t happened yet. '+(CS.sessions.length?CS.sessions.length+' dates at the per-date price would be $'+((p.price||0)*CS.sessions.length/100).toFixed(2)+'.':'')+'</div></div></div>'
+      + (CS.sessions.some(function(s){ return s.price_override != null }) ? '<div style="font-size:12px;color:#92400e;background:#fef3c7;border-radius:8px;padding:8px 10px;margin-bottom:14px">Some dates have their own price. <a href="#" onclick="csClearDatePrices();return false" style="color:#92400e;font-weight:700">Use the price above for every date</a></div>' : '')
+  } else {
+    var ev = p.program_type === 'event'
+    h += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">'
+      + csField(ev ? 'Price per person ($)' : 'Price for the whole '+(k==='one'?'session':'class')+' ($)', '<input type="number" id="cs-price" min="0" step="0.01" value="'+csMoney(p.price)+'" placeholder="0 for free" style="'+CS_INP+'"/>')
+      + csField('Spots', '<input type="number" id="cs-cap" min="1" value="'+(p.capacity==null?'':p.capacity)+'" placeholder="No limit" style="'+CS_INP+'"/>', 'When full, new people go on the waitlist.') + '</div>'
+  }
+  h += '<div style="font-size:12.5px;color:var(--text-muted);line-height:1.5;border-top:1px solid var(--border);padding-top:12px">Deposits, payment plans, sibling discounts, discount codes and Step Up are under <a href="#" onclick="csOpenAdvanced();return false" style="color:var(--teal);font-weight:700">More settings</a>.</div></div>'
+  return h
+}
+async function csClearDatePrices(){ await api('/api/programs/'+CS.pid+'/sessions-bulk','PUT',{clear_prices: true}); await csLoadSessions(); csRender() }
+async function csSavePrice(){
+  var p = CS.p, ch = {price_cents: csCents(csVal('cs-price'))}
+  if(p.booking_mode){ ch.max_sessions_per_reg = parseInt(csVal('cs-max')||0) || 0 }
+  else if(p.sessions_enabled){
+    ch.max_sessions_per_reg = parseInt(csVal('cs-max')||0) || 0
+    ch.bundle_enabled = csChecked('cs-bundle'); ch.bundle_label = csVal('cs-bundle-label'); ch.bundle_price = csVal('cs-bundle-price')
+    if(ch.bundle_enabled && !parseFloat(ch.bundle_price)){ csMsg('Enter a package price, or untick the package', true); return false }
+    var spots = csVal('cs-spots'), cur = CS.sessions.length ? CS.sessions[0].capacity : null
+    if(String(spots||'') !== String(cur==null?'':cur)){ await api('/api/programs/'+CS.pid+'/sessions-bulk','PUT',{capacity: spots === '' ? null : parseInt(spots)}); await csLoadSessions() }
+  } else {
+    var cap = csVal('cs-cap'); ch.capacity = cap === '' ? null : parseInt(cap)
+  }
+  var ok = await csPutSettings(ch); if(!ok) return false
+  if(p.program_type === 'event') return csPutProgram({})   // event price/spots live on the program too
+  return true
+}
+
+// ═══ Step 5: Questions ═══
+var CS_BUILTIN = [
+  {key:'dob', label:'Date of birth', youthOnly:true, def:true}, {key:'age', label:'Age', def:false}, {key:'shirt', label:'T-shirt size', def:true},
+  {key:'phone', label:'Phone number', def:true}, {key:'emergency_contact', label:'Emergency contact', def:true}, {key:'allergies', label:'Allergies / medical notes', def:false},
+  {key:'pickup_dropoff', label:'Pickup & drop-off people', youthOnly:true, def:false}, {key:'photo_consent', label:'Photo / video consent', def:false}, {key:'pronouns', label:'Pronouns', def:false}]
+function csStepQuestions(){
+  var p = CS.p, ft = p.registration_form_type || 'youth', ff = csJSON(p.form_fields, {})
+  CS.cf = CS.cf || csJSON(p.custom_fields, []).map(function(f){ return Object.assign({}, f) })
+  var dated = p.sessions_enabled && CS.sessions.length
+  var h = '<div style="max-width:720px">'
+    + '<div style="font-size:13px;color:var(--text-muted);margin-bottom:14px;line-height:1.5">Name and email are always asked. '+(ft==='youth'?'Since this is for <strong>kids &amp; teens</strong>, the parent or guardian\'s details are asked too.':'Since this is for <strong>adults</strong>, people fill it out for themselves.')+'</div>'
+    + csField('Also ask for', '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">'+CS_BUILTIN.map(function(f){
+        var on = ff.hasOwnProperty(f.key) ? ff[f.key] : f.def, dis = f.youthOnly && ft !== 'youth'
+        return '<label style="display:flex;align-items:center;gap:7px;padding:7px 10px;border:1.5px solid var(--border-md);border-radius:8px;font-size:12.5px;cursor:pointer;background:var(--surface);opacity:'+(dis?.5:1)+'" title="'+(dis?'Only asked on kids & teens forms':'')+'"><input type="checkbox" name="cs-ff" value="'+f.key+'" '+(on?'checked':'')+' style="accent-color:#145466"/>'+f.label+'</label>' }).join('')+'</div>')
+    + '<div style="margin-bottom:14px"><label style="'+CS_LBL+'">Your own questions</label><div id="cs-cf">'+csCfRows()+'</div>'
+    + '<button class="btn btn-secondary btn-sm" onclick="csCfAdd()">+ Add a question</button></div>'
+  if(dated){
+    h += '<div style="border-top:1px solid var(--border);padding-top:14px"><label style="'+CS_LBL+'">Dates for a different group</label>'
+      + '<div style="font-size:12px;color:var(--text-muted);margin:-2px 0 8px;line-height:1.5">Normally every date follows the class ('+(ft==='youth'?'kids &amp; teens':'adults')+'). Change a date here if it\'s for a different group. If someone picks any kids &amp; teens date, the form asks for a parent or guardian.</div>'
+      + '<div style="max-height:260px;overflow:auto;border:1px solid var(--border);border-radius:8px;background:var(--surface)">'
+      + CS.sessions.map(function(s){ var a = s.audience || ''
+          return '<div style="display:flex;align-items:center;gap:10px;padding:7px 10px;border-bottom:1px solid var(--border);font-size:12.5px"><div style="flex:1;min-width:0">'+csFmtDate(csD(s.start_date))+(s.theme?' · <span style="color:#7c3aed;font-weight:600">'+csEsc(s.theme)+'</span>':'')+'</div>'
+            + '<select data-sid="'+s.id+'" class="cs-aud-sel" style="padding:4px 8px;border:1.5px solid '+(a?'#7c3aed':'var(--border-md)')+';border-radius:6px;font-family:inherit;font-size:12px">'
+            + [['','Same as the class'],['youth','Kids & teens'],['adult','Adults']].map(function(o){ return '<option value="'+o[0]+'"'+(a===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select></div>' }).join('')
+      + '</div></div>'
+  }
+  return h + '</div>'
+}
+function csCfRows(){
+  var dated = CS.p.sessions_enabled && CS.sessions.length
+  if(!CS.cf.length) return '<div style="font-size:12.5px;color:var(--text-muted);margin-bottom:8px">No extra questions.</div>'
+  return CS.cf.map(function(f, i){
+    var only = Array.isArray(f.only_sessions) ? f.only_sessions : []
+    return '<div style="border:1px solid var(--border);border-radius:9px;padding:10px 12px;margin-bottom:8px;background:var(--surface)">'
+      + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+      + '<input value="'+csEsc(f.name)+'" placeholder="Question" oninput="CS.cf['+i+'].name=this.value" style="'+CS_INP+';flex:2;min-width:200px;width:auto"/>'
+      + '<select onchange="CS.cf['+i+'].type=this.value;csCfRedraw()" style="'+CS_INP+';width:auto">'+[['text','Short answer'],['textarea','Long answer'],['select','Pick from a list'],['number','Number'],['checkbox','Checkbox']].map(function(o){ return '<option value="'+o[0]+'"'+((f.type||'text')===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select>'
+      + '<label style="font-size:12.5px;display:flex;gap:5px;align-items:center"><input type="checkbox" '+(f.required?'checked':'')+' onchange="CS.cf['+i+'].required=this.checked" style="accent-color:#145466"/>Required</label>'
+      + '<button class="btn btn-secondary btn-sm" style="padding:3px 9px;color:#b91c1c" onclick="CS.cf.splice('+i+',1);csCfRedraw()">Remove</button></div>'
+      + (f.type === 'select' ? '<input value="'+csEsc((f.options||[]).join(', '))+'" placeholder="Choices, separated by commas" oninput="CS.cf['+i+'].options=this.value.split(\',\').map(function(x){return x.trim()}).filter(Boolean)" style="'+CS_INP+';margin-top:8px"/>' : '')
+      + (dated ? '<div style="margin-top:8px;font-size:12.5px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span style="color:var(--text-muted)">Ask on:</span>'
+          + '<select onchange="CS.cf['+i+'].only_sessions=this.value===\'all\'?[]:(CS.cf['+i+'].only_sessions&&CS.cf['+i+'].only_sessions.length?CS.cf['+i+'].only_sessions:[]);CS.cf['+i+']._scoped=this.value===\'some\';csCfRedraw()" style="padding:4px 8px;border:1.5px solid var(--border-md);border-radius:6px;font-family:inherit;font-size:12px">'
+          + '<option value="all"'+(only.length||f._scoped?'':' selected')+'>All dates</option><option value="some"'+(only.length||f._scoped?' selected':'')+'>Only some dates</option></select>'
+          + (only.length || f._scoped ? '<div style="flex-basis:100%;display:flex;flex-wrap:wrap;gap:5px">'+CS.sessions.map(function(s){ var on = only.indexOf(s.id) >= 0
+              return '<label style="display:flex;align-items:center;gap:4px;padding:3px 8px;border:1.5px solid '+(on?'#145466':'var(--border-md)')+';border-radius:6px;font-size:11.5px;cursor:pointer"><input type="checkbox" '+(on?'checked':'')+' onchange="csCfScope('+i+',\''+s.id+'\',this.checked)" style="accent-color:#145466"/>'+csFmtDate(csD(s.start_date))+'</label>' }).join('')+'</div>' : '')
+          + '</div>' : '')
+      + '</div>'
+  }).join('')
+}
+function csCfRedraw(){ document.getElementById('cs-cf').innerHTML = csCfRows() }
+function csCfAdd(){ CS.cf.push({name:'', type:'text', required:false}); csCfRedraw() }
+function csCfScope(i, sid, on){ var f = CS.cf[i]; f.only_sessions = (f.only_sessions||[]).filter(function(x){ return x !== sid }); if(on) f.only_sessions.push(sid); f._scoped = true; csCfRedraw() }
+async function csSaveQuestions(){
+  var ff = {}; document.querySelectorAll('input[name="cs-ff"]').forEach(function(c){ ff[c.value] = c.checked })
+  var fields = CS.cf.filter(function(f){ return (f.name||'').trim() }).map(function(f){
+    // keep anything else an older question had (hints etc.)
+    var o = Object.assign({}, f); delete o._scoped
+    o.name = f.name.trim(); o.type = f.type || 'text'; o.required = !!f.required
+    if(o.type === 'select') o.options = f.options || []; else delete o.options
+    if(!(Array.isArray(o.only_sessions) && o.only_sessions.length)) delete o.only_sessions
+    return o
+  })
+  var bad = CS.cf.find(function(f){ return f._scoped && !(f.only_sessions||[]).length && (f.name||'').trim() })
+  if(bad){ csMsg('"'+bad.name+'" is set to only some dates, but no dates are ticked', true); return false }
+  // per-date audience
+  var sels = document.querySelectorAll('.cs-aud-sel')
+  for(var i=0;i<sels.length;i++){
+    var sid = sels[i].dataset.sid, v = sels[i].value, s = CS.sessions.find(function(x){ return x.id === sid })
+    if(s && (s.audience||'') !== v){ await api('/api/programs/'+CS.pid+'/sessions/'+sid+'/theme','PUT',{audience: v}); s.audience = v }
+  }
+  var ok = await csPutSettings({form_fields: ff, custom_fields: fields}); if(ok) CS.cf = null
+  return ok
+}
+
+// ═══ Step 6: Registration ═══
+function csStepReg(){
+  var p = CS.p, rs = p.registration_status || 'draft'
+  var url = location.origin + '/register/' + (p.slug || p.id)
+  return '<div style="max-width:660px">'
+    + csField('Registration is', '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'
+      + csCard('cs-rs','draft',rs,'Draft','Not on the website yet.','csCardPaint(\'cs-rs\')')
+      + csCard('cs-rs','interest_list',rs,'Interest list','People can ask to be told when it opens.','csCardPaint(\'cs-rs\')')
+      + csCard('cs-rs','open',rs,'Open','People can register and pay.','csCardPaint(\'cs-rs\')')
+      + csCard('cs-rs','closed',rs,'Closed','No new registrations.','csCardPaint(\'cs-rs\')') + '</div>')
+    + '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px">'
+    + csField('Opens on (optional)', '<input type="date" id="cs-open-d" value="'+csD(p.registration_open_date)+'" style="'+CS_INP+'"/>')
+    + csField('at', '<input type="time" id="cs-open-t" value="'+csT(p.registration_open_time)+'" style="'+CS_INP+'"/>')
+    + csField('Closes on (optional)', '<input type="date" id="cs-close-d" value="'+csD(p.registration_close_date)+'" style="'+CS_INP+'"/>') + '</div>'
+    + '<div style="font-size:12px;color:var(--text-muted);margin:-6px 0 14px">With an opening date, an Open class shows a countdown until then.</div>'
+    + csField('Link', '<div style="display:flex;gap:8px;align-items:center"><span style="font-size:13px;color:var(--text-muted);white-space:nowrap">'+csEsc(location.host)+'/register/</span>'+csInput('cs-slug', p.slug || String(p.name||'').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,60), 'placeholder="saturday-acting-lab"')+'<button class="btn btn-secondary btn-sm" onclick="navigator.clipboard.writeText(\''+csEsc(url)+'\');toast(\'Link copied\',\'success\')">Copy</button></div>')
+    + csField('', '<label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer"><input type="checkbox" id="cs-private" '+(p.is_private?'checked':'')+' style="accent-color:#145466"/> Private: only people with the link can see it (hidden from the class list)</label>')
+    + '<div style="border-top:1px solid var(--border);padding-top:14px"><div style="font-weight:800;font-size:13px;color:var(--teal-dark);margin-bottom:8px">Summary</div>'+csSummary()+'</div>'
+    + '</div>'
+}
+function csSummary(){
+  var p = CS.p, k = p.schedule_kind || CS.kind
+  var when = {one: 'One date'+(p.single_date?' · '+csFmtDate(csD(p.single_date)):''), ongoing: 'No set dates',
+    range: 'Runs '+(p.start_date?csFmtDate(csD(p.start_date))+' – '+csFmtDate(csD(p.end_date)):''),
+    slots: CS.sessions.length+' bookable slots', weekly: CS.sessions.length+' weekly dates', dates: CS.sessions.length+' dates'}[k] || ''
+  if(p.meeting_start_time) when += ' · '+csFmtTime(csT(p.meeting_start_time))+(p.meeting_end_time?'–'+csFmtTime(csT(p.meeting_end_time)):'')
+  var price = p.booking_mode ? '$'+csMoney(p.price||0)+' per slot' : p.sessions_enabled ? '$'+csMoney(p.price||0)+' per date'+(p.bundle_enabled?' · '+csEsc(p.bundle_label||'All dates')+' $'+csMoney(p.bundle_price):'') : (p.price ? '$'+csMoney(p.price) : 'Free')+(p.capacity?' · '+p.capacity+' spots':'')
+  var cf = csJSON(p.custom_fields, []), overrides = CS.sessions.filter(function(s){ return s.audience }).length
+  var rows = [['Basics', csEsc(p.name)+' · '+((PROGRAM_TYPE_LABELS||{})[p.program_type]||p.program_type), 'basics'],
+    ['Who it\'s for', (p.registration_form_type==='adult'?'Adults':'Kids & teens (parent/guardian registers)')+(p.min_age!=null||p.max_age!=null?' · ages '+(p.min_age!=null?p.min_age:'any')+'–'+(p.max_age!=null?p.max_age:'any'):''), 'who'],
+    ['When', when+(p.program_location?' · '+csEsc(p.program_location):''), 'when'],
+    ['Price', price, 'price'],
+    ['Questions', (cf.length?cf.length+' of your own':'Standard questions')+(overrides?' · '+overrides+' date'+(overrides===1?'':'s')+' for a different group':''), 'questions']]
+  return '<div style="border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--surface)">'+rows.map(function(r){
+    return '<div style="display:flex;gap:12px;padding:9px 12px;border-bottom:1px solid var(--border);font-size:13px;align-items:center"><div style="width:110px;color:var(--text-muted);font-weight:700;flex-shrink:0">'+r[0]+'</div><div style="flex:1">'+r[1]+'</div><a href="#" onclick="csJump(\''+r[2]+'\');return false" style="font-size:12px;color:var(--teal);font-weight:700">Edit</a></div>' }).join('')+'</div>'
+}
+async function csSaveReg(){
+  var rs = csRadio('cs-rs') || 'draft'
+  if(rs === 'open'){
+    var p = CS.p
+    if((p.sessions_enabled) && !CS.sessions.length){ csMsg('Add dates in "When it meets" before opening registration', true); return false }
+  }
+  return csPutSettings({registration_status: rs, registration_open_date: csVal('cs-open-d') || null, registration_open_time: csVal('cs-open-t') || null,
+    registration_close_date: csVal('cs-close-d') || null, slug: csVal('cs-slug').trim().toLowerCase().replace(/[^a-z0-9-]/g,'-') || null, is_private: csChecked('cs-private')})
+}
+
+</script>
 </body>
 </html>

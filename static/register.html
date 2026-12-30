@@ -287,8 +287,13 @@ function renderPage(){
   const spotsLeft = program.spots_remaining
   const images = Array.isArray(program.program_images) ? program.program_images : []
   const uniqueImages = images.filter(function(u,i,a){ return a.indexOf(u)===i })
-  const customFields = Array.isArray(program.custom_fields) ? program.custom_fields : []
-  const formType = program.registration_form_type || 'youth'
+  if(program._baseFormType === undefined){
+    program._baseFormType = program.registration_form_type || 'youth'
+    program._baseCustomFields = Array.isArray(program.custom_fields) ? program.custom_fields : []
+  }
+  const customFields = (program._baseCustomFields || []).filter(function(f){ return !(Array.isArray(f.only_sessions) && f.only_sessions.length) })
+  const formType = program._baseFormType
+  program.registration_form_type = formType; program.custom_fields = customFields
 
   // Capacity bar (numeric fill count) — only show if show_capacity_public is not explicitly false
   var showCap = program.show_capacity_public !== false
@@ -408,7 +413,7 @@ function renderPage(){
     + infoHTML
     + instrHTML
     + '</div></div>'
-    + actionHTML
+    + '<div id="action-wrap">' + actionHTML + '</div>'
 
   if(_showCountdown){ startRegCountdown(_regOpenAt) }
   initBookingCalendar()
@@ -776,6 +781,7 @@ function buildRegistrationForm(formType, customFields, showCap, showAlmost){
   return '<div class="card"><div class="card-header"><h2>Register</h2></div><div class="card-body">'
     + '<div id="form-alert"></div>'
     + sessionPickerHTML
+    + '<div id="form-type-note" style="font-size:13px;color:#145466;font-weight:600;margin:0 0 10px"></div>'
     + buildReturningFamilyBanner()
     + participantSection
     + (customFields.length ? '<div class="section-divider">Additional Information</div>'+customFieldInputs(customFields) : '')
@@ -1203,6 +1209,8 @@ var bundleSelected = false
 // A date's theme ("Superhero Day") and description, under its name
 function sessionThemeHTML(s, muted){
   var h = ''
+  var base = (program && (program._baseFormType || program.registration_form_type)) || 'youth'
+  if(s.audience && s.audience !== base) h += '<div style="display:inline-block;font-size:11.5px;font-weight:700;background:'+(muted?'#f3f4f6':'#fef3c7')+';color:'+(muted?'#9ca3af':'#92400e')+';border-radius:20px;padding:1px 8px;margin-top:4px">'+(s.audience==='youth'?'For kids &amp; teens: a parent or guardian registers':'For adults')+'</div>'
   if(s.theme) h += '<div style="font-size:13px;font-weight:700;color:'+(muted?'#9ca3af':'#7c3aed')+';margin-top:3px;text-decoration:none">✦ '+escHtml(s.theme)+'</div>'
   if(s.description) h += '<div style="font-size:12.5px;color:'+(muted?'#9ca3af':'#4b5563')+';margin-top:3px;line-height:1.45;white-space:pre-line;text-decoration:none">'+escHtml(s.description)+'</div>'
   return h
@@ -1811,6 +1819,66 @@ function updateSessionPicker(){
     }
     paySection.innerHTML = buildPaymentOptions(progForPayment)
   }
+  applyEffectiveForm()
+}
+
+// ── Questions that follow the picked dates ──────────────────────────────
+// A date can be for a different audience than the class (a teen date on an
+// adult class needs a parent/guardian), and a question can be limited to
+// certain dates. When the picked dates change what's needed, the form is
+// rebuilt and everything already typed is put back.
+var _formSig = null, _applyingForm = false
+function effectiveForm(){
+  var baseType = program._baseFormType || program.registration_form_type || 'youth'
+  var baseFields = program._baseCustomFields || []
+  var ids = (selectedSessionIds || []).slice()
+  var sess = program._sessions || []
+  var type = baseType
+  if(program.sessions_enabled && ids.length){
+    var kinds = {}
+    sess.forEach(function(s){ if(ids.indexOf(s.id) >= 0) kinds[s.audience || baseType] = 1 })
+    if(Object.keys(kinds).length) type = kinds.youth ? 'youth' : 'adult'
+  }
+  var fields = baseFields.filter(function(f){
+    var only = Array.isArray(f.only_sessions) ? f.only_sessions : []
+    if(!only.length) return true
+    return ids.some(function(id){ return only.indexOf(id) >= 0 })
+  })
+  return {type: type, fields: fields, changedType: type !== baseType}
+}
+function applyEffectiveForm(){
+  if(_applyingForm || !program || !program.sessions_enabled) return
+  var wrap = document.getElementById('action-wrap'); if(!wrap || !document.getElementById('submit-btn')) return
+  var eff = effectiveForm()
+  var sig = eff.type + '|' + eff.fields.map(function(f){ return f.name }).join('|')
+  if(_formSig === null){ _formSig = (program.registration_form_type||'youth') + '|' + (program.custom_fields||[]).map(function(f){ return f.name }).join('|') }
+  if(sig === _formSig) return
+  _formSig = sig
+  _applyingForm = true
+  try{
+    // remember what's been typed and picked
+    var vals = {}, radios = {}
+    wrap.querySelectorAll('input,select,textarea').forEach(function(el){
+      if(el.type === 'radio'){ if(el.checked) radios[el.name] = el.value }
+      else if(el.id){ vals[el.id] = el.type === 'checkbox' ? el.checked : el.value }
+    })
+    var picked = (selectedSessionIds||[]).slice(), keepBundle = bundleSelected
+    program.registration_form_type = eff.type
+    program.custom_fields = eff.fields
+    var showCap = program.show_capacity_public !== false, showAlmost = program.show_almost_sold_out !== false
+    wrap.innerHTML = buildRegistrationForm(eff.type, eff.fields, showCap, showAlmost)
+    Object.keys(vals).forEach(function(id){ var el = document.getElementById(id); if(!el || !wrap.contains(el)) return; if(el.type === 'checkbox') el.checked = vals[id]; else el.value = vals[id] })
+    Object.keys(radios).forEach(function(n){ var el = wrap.querySelector('input[type=radio][name="'+n+'"][value="'+radios[n]+'"]'); if(el) el.checked = true })
+    wrap.querySelectorAll('.session-checkbox').forEach(function(cb){ cb.checked = picked.indexOf(cb.dataset.sid) >= 0 })
+    bundleSelected = keepBundle
+    if(typeof paintBundle === 'function') paintBundle()
+    if(typeof initBookingCalendar === 'function') initBookingCalendar()
+    updateSessionPicker()
+    var note = document.getElementById('form-type-note')
+    if(note) note.innerHTML = eff.changedType
+      ? (eff.type === 'youth' ? 'One of the dates you picked is for young people, so we\'ll ask for a parent or guardian too.' : 'The dates you picked are for adults, so you can register yourself.')
+      : ''
+  } finally { _applyingForm = false }
 }
 
 

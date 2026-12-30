@@ -2431,6 +2431,8 @@ def init_db():
         "ALTER TABLE youth_programs ADD COLUMN IF NOT EXISTS schedule_kind TEXT DEFAULT ''",
         # 'mixed' when a class has teen sessions and adult sessions (each session says which)
         "ALTER TABLE youth_programs ADD COLUMN IF NOT EXISTS audience_mode TEXT DEFAULT ''",
+        # Session packages: [{id, label, price (cents), scope: all|youth|adult|pick, session_ids}]
+        "ALTER TABLE youth_programs ADD COLUMN IF NOT EXISTS packages TEXT DEFAULT '[]'",
         """CREATE TABLE IF NOT EXISTS pending_donations (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -15952,6 +15954,17 @@ def save_registration_settings(pid):
             return jsonify({'error': 'Enter a price for the all-dates package, or turn it off.'}), 400
         execute(conn, 'UPDATE youth_programs SET bundle_enabled=%s, bundle_price=%s, bundle_label=%s WHERE id=%s',
                 (bool(d.get('bundle_enabled')), _bp, (d.get('bundle_label') or '').strip()[:80] or 'All dates', pid))
+    if 'packages' in d:
+        _clean = []
+        for _pk in (d.get('packages') or [])[:12]:
+            try: _price = int(round(float(_pk.get('price') or 0)))
+            except Exception: _price = 0
+            _scope = _pk.get('scope') if _pk.get('scope') in ('all', 'youth', 'adult', 'pick') else 'all'
+            if not (_pk.get('label') or '').strip() or _price <= 0:
+                continue
+            _clean.append({'id': str(_pk.get('id') or secrets.token_hex(4))[:20], 'label': _pk['label'].strip()[:80], 'price': _price,
+                           'scope': _scope, 'session_ids': [str(x) for x in (_pk.get('session_ids') or [])][:200] if _scope == 'pick' else []})
+        execute(conn, 'UPDATE youth_programs SET packages=%s WHERE id=%s', (json.dumps(_clean), pid))
     if 'audience_mode' in d:
         execute(conn, 'UPDATE youth_programs SET audience_mode=%s WHERE id=%s', ('mixed' if d.get('audience_mode') == 'mixed' else '', pid))
     if d.get('schedule_kind') in ('one', 'weekly', 'dates', 'range', 'slots', 'ongoing'):
@@ -33471,7 +33484,13 @@ def _auto_create_events_for_registration(conn, reg, prog):
     'Create Event' by hand. Safe to call repeatedly: skips any session that
     already has a linked event, and never raises (a failure here should
     never block the registration itself)."""
-    if not prog or not reg.get('session_ids'):
+    if not prog:
+        return
+    if not prog.get('sessions_enabled'):
+        # a whole-class course: every date goes on the calendar once someone's in
+        _ensure_whole_class_events(conn, prog)
+        return
+    if not reg.get('session_ids'):
         return
     try:
         session_ids = json.loads(reg.get('session_ids') or '[]')
@@ -33500,6 +33519,62 @@ def _auto_create_events_for_registration(conn, reg, prog):
             conn.commit()
         except Exception as e:
             app.logger.warning(f'Auto-create event for session {sid} (registration {reg.get("id")}) failed: {e}')
+
+def _class_event_name(prog, sname=''):
+    pname = (prog.get('name') if prog else '') or ''
+    return ((pname + ' — ' + sname) if (pname and sname and pname.lower() not in sname.lower()) else (sname or pname or 'Class Session'))[:200]
+
+
+def _ensure_whole_class_events(conn, prog, cutoff=None):
+    """Calendar events for a class people sign up for as a whole (one date, a
+    run of days, or weekly/specific dates bought together). One draft event
+    per date, made once, the same way session classes get theirs. Returns
+    how many were created. Never raises."""
+    import datetime as _dtw
+    made = 0
+    try:
+        pid = prog['id']
+        cutoff = cutoff or (today_eastern() - _dtw.timedelta(days=7)).isoformat()
+        st, et = (prog.get('meeting_start_time') or '')[:5] or None, (prog.get('meeting_end_time') or '')[:5] or None
+        loc = prog.get('program_location') or ''
+        days = []   # (date, start, end, session id or None, session name)
+        sess = fetchall(conn, "SELECT * FROM program_sessions WHERE program_id=%s AND start_date IS NOT NULL AND start_date <> '' ORDER BY start_date, start_time", (pid,)) or []
+        if sess:
+            # the class setup saves a whole-class course's dates as sessions
+            for x in sess:
+                days.append((str(x['start_date'])[:10], (x.get('start_time') or '')[:5] or st, (x.get('end_time') or '')[:5] or et, x['id'], ''))
+        elif prog.get('schedule_type') == 'single' and (prog.get('single_date') or prog.get('start_date')):
+            days.append((str(prog.get('single_date') or prog.get('start_date'))[:10], st, et, None, ''))
+        elif prog.get('start_date') and prog.get('end_date'):
+            # a run of days (e.g. a camp): every day, or only the meeting days if set
+            try: md = json.loads(prog.get('meeting_days') or '[]')
+            except Exception: md = []
+            names = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+            d = _dtw.date.fromisoformat(str(prog['start_date'])[:10]); end = _dtw.date.fromisoformat(str(prog['end_date'])[:10])
+            while d <= end and len(days) < 120:
+                if not md or names[d.weekday()] in md:
+                    days.append((d.isoformat(), st, et, None, ''))
+                d += _dtw.timedelta(days=1)
+        for (day, a, b, sid, _n) in days:
+            if day < cutoff:
+                continue
+            if sid and fetchone(conn, 'SELECT id FROM events WHERE linked_session_id=%s', (sid,)):
+                continue
+            if not sid and fetchone(conn, '''SELECT id FROM events WHERE program_id=%s AND event_date=%s
+                    AND COALESCE(start_time::text,'') LIKE %s AND COALESCE(status,'') <> 'cancelled' ''', (pid, day, (a or '') + '%')):
+                continue
+            execute(conn, '''INSERT INTO events
+                (id,name,event_date,start_time,end_time,location,program_id,linked_session_id,status,auto_log_hours)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'draft',TRUE)''',
+                (str(uuid.uuid4()), _class_event_name(prog), day, a, b, loc, pid, sid))
+            made += 1
+        conn.commit()
+    except Exception as e:
+        try: conn.rollback()
+        except Exception: pass
+        app.logger.warning(f'Whole-class events for program {prog.get("id")} failed: {e}')
+    return made
+
 
 def ensure_session_events(conn, program_id=None):
     """Catch-up for _auto_create_events_for_registration: registrations that
@@ -33535,7 +33610,17 @@ def ensure_session_events(conn, program_id=None):
             progs[r['program_id']] = fetchone(conn, 'SELECT * FROM youth_programs WHERE id=%s', (r['program_id'],))
         _auto_create_events_for_registration(conn, {'id': r['id'], 'session_ids': json.dumps(keep)}, progs[r['program_id']])
     after = (fetchone(conn, 'SELECT COUNT(*) AS n FROM events WHERE linked_session_id IS NOT NULL') or {}).get('n') or 0
-    return int(after) - int(before)
+    made = int(after) - int(before)
+    # whole-class courses with someone confirmed
+    q2 = '''SELECT DISTINCT yp.* FROM youth_programs yp JOIN program_registrations pr ON pr.program_id=yp.id
+        WHERE NOT COALESCE(yp.sessions_enabled, FALSE) AND pr.status IN ('confirmed','paid','active')
+          AND COALESCE(yp.status,'') NOT IN ('archived','completed')'''
+    p2 = []
+    if program_id:
+        q2 += ' AND yp.id=%s'; p2.append(program_id)
+    for wp in (fetchall(conn, q2, tuple(p2)) or []):
+        made += _ensure_whole_class_events(conn, wp, cutoff)
+    return made
 
 
 @app.route('/api/youth-programs/<pid>/ensure-session-events', methods=['POST'])
@@ -35783,6 +35868,7 @@ def public_submit_registration(slug):
     # Dates can be for a different audience than the class (a teen date on an
     # adult class). The form follows the dates picked, and so do the rules here.
     p = dict(p)
+    p['_base_form_type'] = p.get('registration_form_type') or 'youth'
     p['registration_form_type'] = effective_form_type(conn, p, d)
     d['registration_form_type'] = p['registration_form_type']
 
@@ -36058,11 +36144,14 @@ def public_submit_registration(slug):
             # "All dates" package: the server decides both the dates (every
             # open date still to come) and the price (the program's bundle
             # price). The page's own numbers are never trusted.
-            if not (p.get('bundle_enabled') and p.get('bundle_price')):
+            _pkg = next((x for x in program_packages(p) if x.get('id') == d.get('package_id')), None) if d.get('package_id') else None
+            if not _pkg and not (p.get('bundle_enabled') and p.get('bundle_price')):
                 conn.close()
-                return jsonify({'error': 'The all-dates option isn\'t offered for this class. Pick your dates instead.'}), 400
+                return jsonify({'error': 'That package isn\'t offered for this class any more. Pick your dates instead.'}), 400
             session_rows = [s_ for s_ in (fetchall(conn, """SELECT * FROM program_sessions WHERE program_id=%s AND status='open'
                 ORDER BY start_date, start_time, sort_order""", (p['id'],)) or []) if not s_.get('start_date') or s_['start_date'] >= today_str]
+            if _pkg:
+                session_rows = package_sessions(p, _pkg, session_rows)
             if not session_rows:
                 conn.close()
                 return jsonify({'error': 'Registration is closed — all dates for this class have already taken place.'}), 400
@@ -36075,7 +36164,7 @@ def public_submit_registration(slug):
                         conn.close()
                         return jsonify({'error': f'{s_.get("name") or "One of the dates"} is full, so the all-dates package isn\'t available. Pick your dates instead.'}), 400
             session_ids = [s_['id'] for s_ in session_rows]
-            session_price_total = int(p['bundle_price'])
+            session_price_total = int(_pkg['price']) if _pkg else int(p['bundle_price'])
             price = session_price_total
         else:
             # Block if all sessions have passed
@@ -37760,6 +37849,23 @@ def create_program_session(pid):
     return jsonify({'ok': True, 'id': sid})
 
 
+def program_packages(p):
+    try: pk = json.loads(p.get('packages') or '[]')
+    except Exception: pk = []
+    return pk if isinstance(pk, list) else []
+
+
+def package_sessions(p, pkg, rows):
+    """Which of these sessions a package covers."""
+    if not pkg or pkg.get('scope') in (None, '', 'all'):
+        return list(rows)
+    base = p.get('_base_form_type') or p.get('registration_form_type') or 'youth'
+    if pkg['scope'] in ('youth', 'adult'):
+        return [r for r in rows if ((r.get('audience') or base) == pkg['scope'])]
+    ids = set(pkg.get('session_ids') or [])
+    return [r for r in rows if r['id'] in ids]
+
+
 def effective_form_type(conn, p, d):
     """'youth' or 'adult' for this registration. The class's own setting,
     unless the picked dates say otherwise: any youth date makes it youth
@@ -37769,7 +37875,9 @@ def effective_form_type(conn, p, d):
         return base
     ids = [str(x) for x in (d.get('session_ids') or []) if x]
     if d.get('is_bundle'):
-        rows = fetchall(conn, "SELECT COALESCE(audience,'') AS audience FROM program_sessions WHERE program_id=%s AND status='open'", (p['id'],)) or []
+        rows = fetchall(conn, "SELECT id, COALESCE(audience,'') AS audience FROM program_sessions WHERE program_id=%s AND status='open'", (p['id'],)) or []
+        pkg = next((x for x in program_packages(p) if x.get('id') == d.get('package_id')), None)
+        if pkg: rows = package_sessions(p, pkg, rows)
     elif ids:
         rows = fetchall(conn, "SELECT COALESCE(audience,'') AS audience FROM program_sessions WHERE program_id=%s AND id = ANY(%s)", (p['id'], ids)) or []
     else:
@@ -37787,6 +37895,12 @@ def _save_session_theme(conn, pid, sid, d):
         execute(conn, 'UPDATE program_sessions SET description=%s WHERE id=%s AND program_id=%s', ((d.get('description') or '').strip()[:2000], sid, pid))
     if 'name' in d and (d.get('name') or '').strip():
         execute(conn, 'UPDATE program_sessions SET name=%s WHERE id=%s AND program_id=%s', ((d.get('name') or '').strip()[:200], sid, pid))
+    for _k in ('min_age', 'max_age', 'age_grace_days'):
+        if _k in d:
+            _v = d.get(_k)
+            try: _v = int(_v) if _v not in (None, '') else None
+            except Exception: _v = None
+            execute(conn, f'UPDATE program_sessions SET {_k}=%s WHERE id=%s AND program_id=%s', (_v, sid, pid))
     if 'audience' in d:
         aud = (d.get('audience') or '').strip()
         execute(conn, 'UPDATE program_sessions SET audience=%s WHERE id=%s AND program_id=%s', (aud if aud in ('youth', 'adult') else '', sid, pid))

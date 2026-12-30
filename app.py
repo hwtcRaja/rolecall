@@ -4715,6 +4715,25 @@ def require_permission(section, level='edit'):
     return jsonify({'error': f'Permission denied: need {level} access for {section}. Contact an admin to update your permissions.'}), 403
 
 
+def require_schedule_edit(pid):
+    """Who can add, move or remove a class's sessions. Staff always; an
+    instructor only on a bookable-slots class (private lessons, studio
+    time), where setting their own open times is the point. A class with
+    set dates is planned by staff, so its instructor sees the dates but
+    can't change them."""
+    err = require_own_program(pid)
+    if err: return err
+    if session.get('role') == 'instructor':
+        conn = get_db()
+        try:
+            p = fetchone(conn, 'SELECT booking_mode FROM youth_programs WHERE id=%s', (pid,)) or {}
+        finally:
+            conn.close()
+        if not p.get('booking_mode'):
+            return jsonify({'error': "This class's dates are set by staff. Ask an admin if a date needs to change."}), 403
+    return None
+
+
 def require_own_program(pid, fallback_section='youth'):
     """Access check for program-scoped routes that also need to work for
     the restricted 'instructor' role: admins and anyone with normal
@@ -9633,15 +9652,24 @@ def update_youth_program(pid):
     err = require_own_program(pid, 'youth')
     if err: return err
     d = request.json or {}
+    if session.get('role') == 'instructor':
+        # Instructors edit the class description and room setup only. Name,
+        # type, dates, status, who teaches it and pay are set by staff.
+        conn = get_db()
+        execute(conn, 'UPDATE youth_programs SET description=%s WHERE id=%s', ((d.get('description') or '').strip()[:4000], pid))
+        if 'setup_needs' in d:
+            execute(conn, 'UPDATE youth_programs SET setup_needs=%s WHERE id=%s', ((d.get('setup_needs') or '').strip()[:1000], pid))
+        conn.commit()
+        row = fetchone(conn, '''SELECT yp.*, v.name as default_elic_name FROM youth_programs yp LEFT JOIN elics el ON yp.default_elic_id=el.id LEFT JOIN volunteers v ON el.volunteer_id=v.id WHERE yp.id=%s''', (pid,))
+        if row:
+            paid = pid in _instructor_paid_program_ids(conn)
+            for f in PROGRAM_PAY_FIELDS:
+                row.pop(f, None)
+            row['is_paid_instruction'] = paid
+        conn.close()
+        return jsonify(row)
     if not (d.get('name') or '').strip(): return jsonify({'error': 'Name is required'}), 400
     conn = get_db()
-    if session.get('role') == 'instructor':
-        # Instructors can edit their program, but not who teaches it or the pay
-        cur = fetchone(conn, 'SELECT instructor_id, instructor_expected_pay, is_paid_instruction, pay_rate_type, pay_rate_amount FROM youth_programs WHERE id=%s', (pid,)) or {}
-        d = dict(d)
-        for f in ('instructor_id', 'instructor_expected_pay', 'is_paid_instruction', 'pay_rate_type', 'pay_rate_amount'):
-            d[f] = cur.get(f)
-        d.pop('own_student_rate', None)
     if 'bundle_enabled' not in d:
         # this form doesn't show the all-dates package; keep what Registration Settings saved
         _b = fetchone(conn, 'SELECT bundle_enabled, bundle_price, bundle_label FROM youth_programs WHERE id=%s', (pid,)) or {}
@@ -37791,7 +37819,7 @@ def get_program_sessions(pid):
 
 @app.route('/api/programs/<pid>/sessions', methods=['POST'])
 def create_program_session(pid):
-    err = require_own_program(pid)
+    err = require_schedule_edit(pid)
     if err: return err
     d = request.json or {}
     conn = get_db()
@@ -37912,6 +37940,9 @@ def update_program_session_theme(pid, sid):
     err = require_own_program(pid)
     if err: return err
     d = request.json or {}
+    if require_schedule_edit(pid) is not None:
+        # an instructor on a set-dates class: themes and notes only
+        d = {k: v for k, v in d.items() if k in ('theme', 'description')}
     conn = get_db()
     try:
         if not fetchone(conn, 'SELECT 1 AS x FROM program_sessions WHERE id=%s AND program_id=%s', (sid, pid)):
@@ -37926,7 +37957,7 @@ def update_program_session_theme(pid, sid):
 @app.route('/api/programs/<pid>/sessions/generate', methods=['POST'])
 def generate_program_sessions(pid):
     """Generate multiple time slots at once for booking mode."""
-    err = require_own_program(pid)
+    err = require_schedule_edit(pid)
     if err: return err
     import uuid as _usg
     import datetime as _dt
@@ -38121,7 +38152,7 @@ def bulk_import_program_sessions(pid):
 
 @app.route('/api/programs/<pid>/sessions/<sid>', methods=['PUT'])
 def update_program_session(pid, sid):
-    err = require_own_program(pid)
+    err = require_schedule_edit(pid)
     if err: return err
     d = request.json or {}
     min_age = d.get('min_age')
@@ -38160,7 +38191,7 @@ def update_program_session(pid, sid):
 @app.route('/api/programs/<pid>/sessions-bulk', methods=['PUT'])
 def bulk_update_program_sessions(pid):
     """Class setup: change spots (and/or clear per-date prices) on every date at once."""
-    err = require_own_program(pid)
+    err = require_schedule_edit(pid)
     if err: return err
     d = request.json or {}
     conn = get_db()
@@ -38180,7 +38211,7 @@ def bulk_update_program_sessions(pid):
 
 @app.route('/api/programs/<pid>/sessions/<sid>', methods=['DELETE'])
 def delete_program_session(pid, sid):
-    err = require_own_program(pid)
+    err = require_schedule_edit(pid)
     if err: return err
     conn = get_db()
     execute(conn, 'DELETE FROM program_sessions WHERE id=%s AND program_id=%s', (sid, pid))

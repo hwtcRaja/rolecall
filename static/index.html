@@ -41751,6 +41751,33 @@ function auditLine(created_at, created_by_name, updated_at, updated_by_name){
 <script src="https://cdn.quilljs.com/1.3.7/quill.min.js"></script>
 <script src="https://unpkg.com/lucide@0.427.0/dist/umd/lucide.min.js" onerror="window._lucideFailed=true" onload="if(window._currentNavIcons)applyNavIcons(window._currentNavIcons)"></script>
 <!-- ═══════════════ TICKETING UI (Phase 1) — modals + logic ═══════════════ -->
+<div class="modal-overlay" id="modal-tk-copy">
+  <div class="modal">
+    <div class="modal-header">
+      <div class="modal-title">Copy Performance</div>
+      <button class="modal-close" onclick="closeModal('modal-tk-copy')">×</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="tk-copy-pid"/>
+      <input type="hidden" id="tk-copy-fid"/>
+      <div id="tk-copy-src" style="font-size:13px;color:var(--text-muted);margin-bottom:12px"></div>
+      <div style="font-size:13px;margin-bottom:8px">Copies get the same venue, seating, notes, rush setting and ticket types. Each one starts as a <b>Draft</b>. Doors and sales close move with the new time; sales open stays the same.</div>
+      <div id="tk-copy-rows"></div>
+      <button class="btn btn-secondary btn-sm" onclick="tkCopyAddRow()" style="margin:4px 0 12px">+ Add another date</button>
+      <div class="form-group" id="tk-copy-holds-wrap">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" id="tk-copy-holds" style="width:auto"/>
+          Also copy held seats (house seats, staff holds)
+        </label>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal('modal-tk-copy')">Cancel</button>
+      <button class="btn btn-primary" id="tk-copy-save" onclick="tkSaveCopy()">Copy</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-overlay" id="modal-tk-perf">
   <div class="modal">
     <div class="modal-header">
@@ -41978,6 +42005,7 @@ async function loadTicketsTab(pid){
       +     '<div style="display:flex;flex-direction:column;gap:6px;align-items:stretch;min-width:130px">'
       +       '<button class="btn btn-secondary btn-sm" onclick="openPerfTicketTypesToggle(\''+p.id+'\',\''+escHtml((p.name||tkFmtDate(p.performance_date))).replace(/'/g,"\\'")+'\')">Ticket Types</button>'
       +       '<button class="btn btn-secondary btn-sm" onclick="ticketPerfModal(\''+pid+'\',\''+p.id+'\')">Edit</button>'
+      +       '<button class="btn btn-secondary btn-sm" onclick="tkCopyPerfModal(\''+pid+'\',\''+p.id+'\')">Copy</button>'
       +       (p.reserved_seating && p.seat_map_id ? '<button class="btn btn-secondary btn-sm" onclick="openLiveSeatMap(\''+p.id+'\')">Live Seat Map</button>'
                + '<button class="btn btn-secondary btn-sm" onclick="openStaffSeatHolds(\''+p.id+'\')">Hold / Book Seats</button>' : '')
       +       (p.status==='on_sale'
@@ -43505,6 +43533,63 @@ async function tkSetStatus(perfId, status, pid){
   if(res && res.error){ toast(res.error,'error'); return; }
   toast('Status updated','success');
   loadTicketsTab(pid);
+}
+
+var _tkCopySrc = null
+async function tkCopyPerfModal(pid, perfId){
+  var perfs = await api('/api/productions/'+pid+'/performances')
+  var p = (perfs||[]).find(function(x){ return x.id===perfId })
+  if(!p){ toast('Performance not found','error'); return }
+  _tkCopySrc = p
+  document.getElementById('tk-copy-pid').value = pid
+  document.getElementById('tk-copy-fid').value = perfId
+  document.getElementById('tk-copy-src').innerHTML = 'Copying <b>'+escHtml(p.name||'Performance')+'</b> · '+escHtml(tkFmtDate(p.performance_date))+(p.performance_time?' · '+escHtml(p.performance_time):'')+' · '+escHtml(p.venue_name||'No venue')
+  document.getElementById('tk-copy-holds').checked = false
+  document.getElementById('tk-copy-holds-wrap').style.display = (p.reserved_seating && p.seat_map_id) ? '' : 'none'
+  document.getElementById('tk-copy-rows').innerHTML = ''
+  // Start with the next day at the same time
+  var next = ''
+  try { var dt = new Date(String(p.performance_date).slice(0,10)+'T12:00:00'); dt.setDate(dt.getDate()+1); next = dt.toISOString().slice(0,10) } catch(e){}
+  tkCopyAddRow(next, p.performance_time||'')
+  openModal('modal-tk-copy')
+}
+function tkCopyAddRow(date, time){
+  var rows = document.getElementById('tk-copy-rows')
+  if(rows.children.length >= 30){ toast('Up to 30 dates at a time','info'); return }
+  var last = rows.lastElementChild
+  if(date === undefined && last){
+    // default the new row to a day after the last one, same time
+    var ld = last.querySelector('.tk-copy-date').value, lt = last.querySelector('.tk-copy-time').value
+    try { var dt = new Date(ld+'T12:00:00'); dt.setDate(dt.getDate()+1); date = ld ? dt.toISOString().slice(0,10) : '' } catch(e){ date = '' }
+    time = lt
+  }
+  var div = document.createElement('div')
+  div.className = 'form-row'
+  div.style.alignItems = 'flex-end'
+  div.innerHTML = '<div class="form-group"><label>Date *</label><input type="date" class="tk-copy-date" value="'+(date||'')+'"/></div>'
+    + '<div class="form-group"><label>Curtain Time</label><input type="time" class="tk-copy-time" value="'+((time||'').slice(0,5))+'"/></div>'
+    + '<div class="form-group"><label>Label (optional)</label><input type="text" class="tk-copy-name" placeholder="e.g. Matinee"/></div>'
+    + '<div class="form-group" style="flex:0 0 auto"><button class="btn btn-secondary btn-sm" title="Remove" onclick="this.closest(\'.form-row\').remove()">×</button></div>'
+  rows.appendChild(div)
+}
+async function tkSaveCopy(){
+  var pid = document.getElementById('tk-copy-pid').value, fid = document.getElementById('tk-copy-fid').value
+  var dates = Array.prototype.map.call(document.querySelectorAll('#tk-copy-rows .form-row'), function(r){
+    return { performance_date: r.querySelector('.tk-copy-date').value,
+             performance_time: r.querySelector('.tk-copy-time').value,
+             name: r.querySelector('.tk-copy-name').value.trim() }
+  }).filter(function(x){ return x.performance_date })
+  if(!dates.length){ toast('Pick at least one date','error'); return }
+  var src = _tkCopySrc || {}
+  var dup = dates.find(function(x){ return x.performance_date === String(src.performance_date||'').slice(0,10) && (x.performance_time||'').slice(0,5) === String(src.performance_time||'').slice(0,5) })
+  if(dup && !confirm('One copy has the same date and time as the original. Copy anyway?')) return
+  var btn = document.getElementById('tk-copy-save'); btn.disabled = true
+  var res = await api('/api/performances/'+fid+'/copy', 'POST', {dates: dates, copy_seat_blocks: document.getElementById('tk-copy-holds').checked})
+  btn.disabled = false
+  if(!res || res.error){ toast((res && res.error) || 'Could not copy','error'); return }
+  toast('Copied to '+res.created.length+' date'+(res.created.length===1?'':'s')+' (drafts)','success')
+  closeModal('modal-tk-copy')
+  loadTicketsTab(pid)
 }
 
 async function tkDeletePerf(perfId, pid){

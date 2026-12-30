@@ -37781,6 +37781,8 @@ def _save_session_theme(conn, pid, sid, d):
         execute(conn, 'UPDATE program_sessions SET theme=%s WHERE id=%s AND program_id=%s', ((d.get('theme') or '').strip()[:120], sid, pid))
     if 'description' in d:
         execute(conn, 'UPDATE program_sessions SET description=%s WHERE id=%s AND program_id=%s', ((d.get('description') or '').strip()[:2000], sid, pid))
+    if 'name' in d and (d.get('name') or '').strip():
+        execute(conn, 'UPDATE program_sessions SET name=%s WHERE id=%s AND program_id=%s', ((d.get('name') or '').strip()[:200], sid, pid))
     if 'audience' in d:
         aud = (d.get('audience') or '').strip()
         execute(conn, 'UPDATE program_sessions SET audience=%s WHERE id=%s AND program_id=%s', (aud if aud in ('youth', 'adult') else '', sid, pid))
@@ -37878,17 +37880,21 @@ def generate_program_sessions(pid):
                     slot_start = s_end + gap_td
                     continue
                 label = f'{cur.strftime("%A, %B %-d")} · {slot_start.strftime("%-I:%M %p")} – {s_end.strftime("%-I:%M %p")}'
+                # class setup: several times on the same day, e.g. "Teens" 7–8 and "Adults" 8–9
+                _prefix = (d.get('name_prefix') or '').strip()[:60]
+                if _prefix: label = _prefix + ' · ' + label
+                _aud = d.get('audience') if d.get('audience') in ('youth', 'adult') else ''
                 execute(conn, '''INSERT INTO program_sessions
                     (id, program_id, name, day_of_week, start_time, end_time,
-                     start_date, end_date, location, capacity, price_override, status, sort_order)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'open',%s)''',
+                     start_date, end_date, location, capacity, price_override, status, sort_order, audience)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'open',%s,%s)''',
                     (str(_usg.uuid4()), pid, label, day_name,
                      slot_start.strftime('%H:%M'), s_end.strftime('%H:%M'),
                      cur.isoformat(), cur.isoformat(),
                      location or None,
                      capacity,
                      int(price_override) if price_override is not None else None,
-                     sort_order))
+                     sort_order, _aud))
                 sort_order += 1
                 created += 1
                 slot_start = s_end + gap_td

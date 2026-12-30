@@ -53898,6 +53898,68 @@ def _bloombooks_key_ok():
     return bool(stored) and hmac.compare_digest(hashlib.sha256(key.encode()).hexdigest(), stored)
 
 
+# ── Show-night sales (concessions) totals for BloomBooks ───────────────────
+# Adds up concession_report() for every performance that has happened. That
+# means one Square search per performance, which is too slow to do inside the
+# BloomBooks request (it waits ~6s), so totals are worked out in a background
+# thread and kept for 10 minutes. The first request after a cold start returns
+# "pending"; BloomBooks shows the line on its next refresh.
+_CONC_TOTALS = {}       # production id -> {'at': datetime, 'data': {...}}
+_CONC_TOTALS_BUSY = set()
+
+
+def _compute_production_concessions(pid):
+    import datetime as _dtk
+    conn = get_db()
+    try:
+        perfs = fetchall(conn, '''SELECT * FROM performances WHERE production_id=%s AND status <> 'cancelled' AND performance_date <= %s
+                ORDER BY performance_date, performance_time''', (pid, today_eastern().isoformat())) or []
+        net = items = orders = cash = card = unrung = fees = fees_pending = 0
+        per, failed = [], 0
+        for pf in perfs:
+            try:
+                rep = concession_report(conn, pf, lookup_fees=True)
+            except Exception as e:
+                failed += 1
+                per.append({'id': pf['id'], 'date': str(pf['performance_date'])[:10], 'error': str(e)[:160]})
+                continue
+            un = int((rep.get('cash_box') or {}).get('unrung_cash_cents') or 0)
+            qty = sum(float(c.get('qty') or 0) for c in rep.get('categories') or [])
+            net += int(rep['net_cents']); orders += int(rep['transactions']); items += qty
+            cash += int(rep['cash_cents']); card += int(rep['card_cents']); unrung += un
+            fees += int(rep.get('card_fees_cents') or 0); fees_pending += int(rep.get('card_fees_pending') or 0)
+            per.append({'id': pf['id'], 'date': str(pf['performance_date'])[:10], 'time': pf.get('performance_time') or '',
+                        'concessions_cents': int(rep['net_cents']) + un, 'transactions': int(rep['transactions'])})
+        data = {'concessions_cents': net + unrung, 'square_net_cents': net, 'unrung_cash_cents': unrung,
+                'cash_cents': cash, 'card_cents': card, 'items': int(items), 'orders': orders,
+                'card_fees_cents': fees, 'card_fees_pending': fees_pending,
+                'performances_counted': len(perfs) - failed, 'performances_failed': failed, 'by_performance': per,
+                'categories_filter': sorted(json.loads(_setting(conn, 'sales_categories') or '[]') or [])}
+        _CONC_TOTALS[pid] = {'at': _dtk.datetime.now(), 'data': data}
+    except Exception as e:
+        print(f'[CONCESSIONS] totals for production {pid} failed: {e}')
+    finally:
+        _CONC_TOTALS_BUSY.discard(pid)
+        try: conn.close()
+        except Exception: pass
+
+
+def production_concession_totals(pid):
+    """Cached totals (possibly up to 10 minutes old), or None while the first
+    calculation is still running. Starts a refresh in the background when the
+    cached copy is missing or stale."""
+    import datetime as _dtk
+    import threading
+    if not SQUARE_ACCESS_TOKEN:
+        return None
+    entry = _CONC_TOTALS.get(pid)
+    stale = not entry or (_dtk.datetime.now() - entry['at']).total_seconds() > 600
+    if stale and pid not in _CONC_TOTALS_BUSY:
+        _CONC_TOTALS_BUSY.add(pid)
+        threading.Thread(target=_compute_production_concessions, args=(pid,), daemon=True).start()
+    return entry['data'] if entry else None
+
+
 def production_financials(conn, pid):
     prod = fetchone(conn, '''SELECT id, name, slug, stage, status, start_date, end_date FROM productions WHERE id=%s''', (pid,))
     if not prod:
@@ -53933,7 +53995,11 @@ def production_financials(conn, pid):
     ticket_cents = int(tix.get('ticket_cents') or 0)
     svc = int(om.get('service_fee_cents') or 0)
     sq = int(om.get('square_fee_cents') or 0)
-    return {
+    conc = production_concession_totals(prod['id'])
+    conc_cents = int(conc['concessions_cents']) if conc else 0
+    conc_fees = int(conc.get('card_fees_cents') or 0) if conc else 0
+    conc_by_perf = {p['id']: p for p in (conc or {}).get('by_performance') or []}
+    out = {
         'production': {'id': prod['id'], 'name': prod['name'], 'slug': prod.get('slug'), 'stage': prod.get('stage'),
                        'status': prod.get('status'), 'start_date': prod.get('start_date'), 'end_date': prod.get('end_date')},
         'as_of': now_eastern().strftime('%Y-%m-%dT%H:%M:%S') + ' America/New_York',
@@ -53943,22 +54009,33 @@ def production_financials(conn, pid):
             'presale_ticket_sales_cents': int(tix.get('presale_cents') or 0),
             'service_fees_cents': svc,
             'program_ads_cents': int(ads.get('c') or 0),
+            **({'concessions_cents': conc_cents} if conc else {}),
             'discounts_given_cents': int(om.get('discount_cents') or 0),
             'refunds_cents': int(refunds.get('c') or 0)},
         'contributed_revenue': {'checkout_donations_cents': donations},
-        'expenses': {'square_processing_fees_cents': sq, 'square_fees_still_pending_orders': int(om.get('fees_pending') or 0)},
-        'net_cents': ticket_cents + svc + donations + int(ads.get('c') or 0) - sq,
+        'expenses': {'square_processing_fees_cents': sq, 'square_fees_still_pending_orders': int(om.get('fees_pending') or 0),
+                     **({'concession_square_fees_cents': conc_fees,
+                         'concession_fees_still_pending': int(conc.get('card_fees_pending') or 0)} if conc else {})},
+        'net_cents': ticket_cents + svc + donations + int(ads.get('c') or 0) + conc_cents - sq - conc_fees,
         'counts': {'tickets_sold': int(tix.get('tickets') or 0), 'orders': int(om.get('orders') or 0),
                    'comps': int(tix.get('comps') or 0), 'comp_face_value_cents': int(tix.get('comp_face_cents') or 0),
-                   'program_ad_items': int(ads.get('n') or 0)},
+                   'program_ad_items': int(ads.get('n') or 0),
+                   **({'concession_items': conc['items'], 'concession_orders': conc['orders']} if conc else {})},
+        'concessions': (dict(conc, status='ready') if conc
+                        else {'status': 'pending' if SQUARE_ACCESS_TOKEN else 'square_not_connected'}),
         'performances': [{'id': r['id'], 'date': str(r['performance_date'])[:10], 'time': r.get('performance_time') or '',
                           'status': r.get('status'), 'tickets_sold': int(r['tickets'] or 0), 'ticket_sales_cents': int(r['ticket_cents'] or 0),
                           'service_fees_cents': int((perf_fees.get(r['id']) or {}).get('service_fee_cents') or 0),
-                          'square_processing_fees_cents': int((perf_fees.get(r['id']) or {}).get('square_fee_cents') or 0)}
+                          'square_processing_fees_cents': int((perf_fees.get(r['id']) or {}).get('square_fee_cents') or 0),
+                          **({'concessions_cents': conc_by_perf[r['id']].get('concessions_cents', 0)} if r['id'] in conc_by_perf else {})}
                          for r in perfs],
-        'notes': ('net_cents = ticket sales + service fees + checkout donations + program ads - Square processing fees '
-                  '(Program ad Square fees are not yet tracked, so net is slightly high when ads exist). Test orders excluded. '
+        'notes': ('net_cents = ticket sales + service fees + checkout donations + program ads + concessions '
+                  '- Square processing fees on tickets and on concession card sales '
+                  '(Square fees on program ads are not yet tracked, so net is slightly high when ads exist). '
+                  'Concessions = in-person Square sales in each performance\'s sales window, in the show-night sales categories, '
+                  'net of refunds, plus unrung cash from the cash box count. Test orders excluded. '
                   'Checkout donations are contributed revenue, not show earned revenue.')}
+    return out
 
 
 @app.route('/api/integrations/bloombooks/productions', methods=['GET'])
@@ -57012,6 +57089,97 @@ def update_performance(fid):
     row = fetchone(conn, 'SELECT * FROM performances WHERE id=%s', (fid,))
     conn.close()
     return jsonify(row or {'ok': True})
+
+
+@app.route('/api/performances/<fid>/copy', methods=['POST'])
+def copy_performance(fid):
+    """Copy a performance to one or more new dates — venue, seat map, GA
+    capacity, notes, rush on/off, which ticket types are enabled, and
+    (optionally) held/blocked seats all come along. Each copy starts as a
+    draft with no orders. Body: {"dates": [{"performance_date": "YYYY-MM-DD",
+    "performance_time": "19:30", "name": ""}, ...], "copy_seat_blocks": bool}.
+    Sales open stays the same (it's usually one date for the whole run);
+    sales close, doors time and seat-hold dates move with the performance."""
+    import datetime as _dt
+    err = _require_ticketing()
+    if err: return err
+    d = request.json or {}
+    targets = [t for t in (d.get('dates') or []) if (t.get('performance_date') or '').strip()]
+    if not targets:
+        return jsonify({'error': 'Pick at least one date to copy to'}), 400
+    if len(targets) > 30:
+        return jsonify({'error': 'Copy to 30 dates or fewer at a time'}), 400
+    conn = get_db()
+    try:
+        src = fetchone(conn, 'SELECT * FROM performances WHERE id=%s', (fid,))
+        if not src:
+            return jsonify({'error': 'Performance not found'}), 404
+        skip = {'id', 'performance_date', 'performance_time', 'doors_time', 'name', 'status',
+                'sales_open_at', 'sales_close_at', 'created_at', 'updated_at', 'auto_sold_out'}
+        cols = [r['column_name'] for r in fetchall(conn, """SELECT column_name FROM information_schema.columns
+                WHERE table_name='performances' AND table_schema=current_schema() ORDER BY ordinal_position""")
+                if r['column_name'] not in skip]
+        col_sql = ', '.join('"%s"' % c for c in cols)
+
+        def _parse_dt(day, tm):
+            try:
+                return _dt.datetime.fromisoformat(str(day)[:10] + 'T' + ((tm or '00:00').strip()[:5] or '00:00'))
+            except ValueError:
+                return None
+
+        def _shift(val, delta, day_delta):
+            """Move a 'YYYY-MM-DDTHH:MM' value by delta, or a 'YYYY-MM-DD' value
+            by day_delta (calendar days); leave anything else alone."""
+            v = (val or '').strip()
+            if not v:
+                return v
+            try:
+                if len(v) == 10:
+                    return (_dt.date.fromisoformat(v) + _dt.timedelta(days=day_delta)).isoformat() if day_delta is not None else v
+                return (_dt.datetime.fromisoformat(v[:16]) + delta).strftime('%Y-%m-%dT%H:%M') if delta is not None else v
+            except ValueError:
+                return v
+
+        src_start = _parse_dt(src.get('performance_date'), src.get('performance_time'))
+        src_doors = _parse_dt(src.get('performance_date'), src.get('doors_time')) if src.get('doors_time') else None
+        enabled = [r['ticket_type_id'] for r in fetchall(conn,
+                   'SELECT ticket_type_id FROM performance_ticket_types WHERE performance_id=%s', (fid,))]
+        blocks = fetchall(conn, 'SELECT seat_id, holder_name, note, hold_until FROM performance_seat_blocks WHERE performance_id=%s',
+                          (fid,)) if d.get('copy_seat_blocks') else []
+        created = []
+        for t in targets:
+            day = t['performance_date'].strip()[:10]
+            tm = (t.get('performance_time') if t.get('performance_time') is not None else src.get('performance_time')) or ''
+            tm = tm.strip()
+            new_start = _parse_dt(day, tm)
+            delta = (new_start - src_start) if (new_start and src_start) else None
+            day_delta = (new_start.date() - src_start.date()).days if (new_start and src_start) else None
+            doors = ''
+            if src_doors and src_start and new_start:
+                doors = (new_start - (src_start - src_doors)).strftime('%H:%M')
+            new_id = str(uuid.uuid4())
+            execute(conn, f'''INSERT INTO performances (id, performance_date, performance_time, doors_time, name, status,
+                    sales_open_at, sales_close_at{", " + col_sql if cols else ""})
+                SELECT %s, %s, %s, %s, %s, 'draft', %s, %s{", " + col_sql if cols else ""} FROM performances WHERE id=%s''',
+                (new_id, day, tm, doors, (t.get('name') or '').strip(),
+                 (src.get('sales_open_at') or ''), _shift(src.get('sales_close_at'), delta, day_delta), fid))
+            for tid in enabled:
+                execute(conn, 'INSERT INTO performance_ticket_types (performance_id, ticket_type_id) VALUES (%s,%s) ON CONFLICT DO NOTHING',
+                        (new_id, tid))
+            for b in blocks:
+                execute(conn, '''INSERT INTO performance_seat_blocks (id, performance_id, seat_id, holder_name, note, hold_until, created_by)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (performance_id, seat_id) DO NOTHING''',
+                    (uuid.uuid4().hex, new_id, b['seat_id'], b['holder_name'], b.get('note') or '',
+                     _shift(b.get('hold_until'), delta, day_delta) or None, session.get('name') or session.get('email') or ''))
+            created.append({'id': new_id, 'performance_date': day, 'performance_time': tm})
+        conn.commit()
+        return jsonify({'ok': True, 'created': created, 'ticket_types': len(enabled), 'seat_blocks': len(blocks)})
+    except Exception as e:
+        conn.rollback()
+        app.logger.warning(f'copy performance {fid} failed: {e}')
+        return jsonify({'error': 'Could not copy the performance'}), 500
+    finally:
+        conn.close()
 
 
 @app.route('/api/performances/<fid>/status', methods=['POST'])
@@ -62640,7 +62808,41 @@ def _sales_window(perf):
     return opens, start + _dtw.timedelta(hours=4)
 
 
-def concession_report(conn, perf, start_local=None, end_local=None):
+_POS_FEE_CACHE = {}   # Square payment id -> settled processing fee (cents); final fees never change
+
+
+def _pos_tender_fee(t, lookup):
+    """Square's processing fee on one in-person tender, in cents. Cash and
+    other non-card tenders have none. Returns None while Square hasn't
+    reported the fee yet (it can take a few minutes after a sale)."""
+    if t.get('type') not in ('CARD', 'WALLET'):
+        return 0
+    pf = (t.get('processing_fee_money') or {}).get('amount')
+    if pf is not None:
+        return int(pf)
+    pid = t.get('payment_id') or t.get('id')
+    if not pid:
+        return None
+    if pid in _POS_FEE_CACHE:
+        return _POS_FEE_CACHE[pid]
+    if not lookup:
+        return None
+    try:
+        r = requests.get(f'{SQUARE_API_BASE}/v2/payments/{pid}', headers=square_headers(), timeout=6)
+        fees = ((r.json() or {}).get('payment') or {}).get('processing_fee') or []
+    except Exception:
+        return None
+    if not fees:
+        return None
+    fee = sum(int((f.get('amount_money') or {}).get('amount') or 0) for f in fees)
+    _POS_FEE_CACHE[pid] = fee
+    return fee
+
+
+def concession_report(conn, perf, start_local=None, end_local=None, lookup_fees=False):
+    """lookup_fees=True also asks Square for any card fee the order doesn't
+    carry yet (one call per such payment) — used by the background totals for
+    BloomBooks, not by the live Concessions screen."""
     from zoneinfo import ZoneInfo
     import datetime as _dtc
     w_start, w_end = _sales_window(perf)
@@ -62684,6 +62886,7 @@ def concession_report(conn, perf, start_local=None, end_local=None):
         nm, cat = cat_map.get(li.get('catalog_object_id'), ('', ''))
         return nm, cat or ('Custom amounts' if not li.get('catalog_object_id') else 'Uncategorized')
     total = cash = card = other = refunds = 0
+    fees = fees_pending = 0
     counted = 0
     cats = {}
     for o in pos:
@@ -62699,6 +62902,9 @@ def concession_report(conn, perf, start_local=None, end_local=None):
         total += amt; refunds += ref
         for t in o.get('tenders') or []:
             a = int(round(int(((t.get('amount_money') or {}).get('amount')) or 0) * share))
+            fee = _pos_tender_fee(t, lookup_fees)
+            if fee is None: fees_pending += 1
+            else: fees += int(round(fee * share))
             if t.get('type') == 'CASH': cash += a
             elif t.get('type') == 'CARD': card += a
             else: other += a
@@ -62725,6 +62931,7 @@ def concession_report(conn, perf, start_local=None, end_local=None):
             'categories_filter': sorted(allowed), 'catalog_error': _CATALOG_INDEX.get('error') or '',
             'transactions': counted, 'total_cents': total, 'refunds_cents': refunds, 'net_cents': total - refunds,
             'avg_cents': int(total / counted) if counted else 0, 'cash_cents': cash, 'card_cents': card, 'other_cents': other,
+            'card_fees_cents': fees, 'card_fees_pending': fees_pending,
             'categories': cat_list,
             'cash_box': {'starting_cash_cents': box.get('starting_cash_cents'), 'ending_cash_cents': box.get('ending_cash_cents'),
                          'unrung_cash_cents': box.get('unrung_cash_cents') or 0, 'notes': box.get('notes') or '',

@@ -2425,6 +2425,10 @@ def init_db():
         # Per-date theme ("Superhero Day") and a longer note, shown on the registration page
         "ALTER TABLE program_sessions ADD COLUMN IF NOT EXISTS theme TEXT DEFAULT ''",
         "ALTER TABLE program_sessions ADD COLUMN IF NOT EXISTS description TEXT DEFAULT ''",
+        # Who a date is for, when it differs from the class ('' = same as the class, 'youth', 'adult')
+        "ALTER TABLE program_sessions ADD COLUMN IF NOT EXISTS audience TEXT DEFAULT ''",
+        # Which "When does it meet?" option the class setup used: one, weekly, dates, range, slots, ongoing
+        "ALTER TABLE youth_programs ADD COLUMN IF NOT EXISTS schedule_kind TEXT DEFAULT ''",
         """CREATE TABLE IF NOT EXISTS pending_donations (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -15946,6 +15950,8 @@ def save_registration_settings(pid):
             return jsonify({'error': 'Enter a price for the all-dates package, or turn it off.'}), 400
         execute(conn, 'UPDATE youth_programs SET bundle_enabled=%s, bundle_price=%s, bundle_label=%s WHERE id=%s',
                 (bool(d.get('bundle_enabled')), _bp, (d.get('bundle_label') or '').strip()[:80] or 'All dates', pid))
+    if d.get('schedule_kind') in ('one', 'weekly', 'dates', 'range', 'slots', 'ongoing'):
+        execute(conn, 'UPDATE youth_programs SET schedule_kind=%s WHERE id=%s', (d['schedule_kind'], pid))
     images = d.get('program_images') or []
     custom_fields = d.get('custom_fields') or []
     execute(conn, '''UPDATE youth_programs SET
@@ -35770,6 +35776,11 @@ def public_submit_registration(slug):
     if not p or program_hidden_from_request(p):
         conn.close()
         return jsonify({'error': 'Program not found'}), 404
+    # Dates can be for a different audience than the class (a teen date on an
+    # adult class). The form follows the dates picked, and so do the rules here.
+    p = dict(p)
+    p['registration_form_type'] = effective_form_type(conn, p, d)
+    d['registration_form_type'] = p['registration_form_type']
 
     reg_type = d.get('type', 'registration')  # 'registration' or 'interest'
     email = (d.get('guardian_email') or d.get('email') or '').strip().lower()
@@ -37745,6 +37756,24 @@ def create_program_session(pid):
     return jsonify({'ok': True, 'id': sid})
 
 
+def effective_form_type(conn, p, d):
+    """'youth' or 'adult' for this registration. The class's own setting,
+    unless the picked dates say otherwise: any youth date makes it youth
+    (a guardian is needed), and all-adult dates make it adult."""
+    base = p.get('registration_form_type') or 'youth'
+    if not p.get('sessions_enabled'):
+        return base
+    ids = [str(x) for x in (d.get('session_ids') or []) if x]
+    if d.get('is_bundle'):
+        rows = fetchall(conn, "SELECT COALESCE(audience,'') AS audience FROM program_sessions WHERE program_id=%s AND status='open'", (p['id'],)) or []
+    elif ids:
+        rows = fetchall(conn, "SELECT COALESCE(audience,'') AS audience FROM program_sessions WHERE program_id=%s AND id = ANY(%s)", (p['id'], ids)) or []
+    else:
+        return base
+    kinds = {(r['audience'] or base) for r in rows} or {base}
+    return 'youth' if 'youth' in kinds else 'adult'
+
+
 def _save_session_theme(conn, pid, sid, d):
     """Theme and description are only touched when the request sends them,
     so older callers that don't know about them never wipe them."""
@@ -37752,6 +37781,9 @@ def _save_session_theme(conn, pid, sid, d):
         execute(conn, 'UPDATE program_sessions SET theme=%s WHERE id=%s AND program_id=%s', ((d.get('theme') or '').strip()[:120], sid, pid))
     if 'description' in d:
         execute(conn, 'UPDATE program_sessions SET description=%s WHERE id=%s AND program_id=%s', ((d.get('description') or '').strip()[:2000], sid, pid))
+    if 'audience' in d:
+        aud = (d.get('audience') or '').strip()
+        execute(conn, 'UPDATE program_sessions SET audience=%s WHERE id=%s AND program_id=%s', (aud if aud in ('youth', 'adult') else '', sid, pid))
 
 
 @app.route('/api/programs/<pid>/sessions/<sid>/theme', methods=['PUT'])
@@ -37792,7 +37824,8 @@ def generate_program_sessions(pid):
     close_time = d.get('close_time')  # e.g. '16:00'
     slot_duration = int(d.get('slot_duration_minutes') or 45)
     gap_minutes = int(d.get('gap_minutes') or 0)
-    capacity = int(d.get('capacity') or 1)
+    _c = d.get('capacity')
+    capacity = int(_c) if _c not in (None, '', 0, '0') else (None if d.get('allow_unlimited') else 1)
     price_override = d.get('price_override')
     location = (d.get('location') or '').strip()
 
@@ -38000,6 +38033,27 @@ def update_program_session(pid, sid):
     return jsonify({'ok': True})
 
 
+@app.route('/api/programs/<pid>/sessions-bulk', methods=['PUT'])
+def bulk_update_program_sessions(pid):
+    """Class setup: change spots (and/or clear per-date prices) on every date at once."""
+    err = require_own_program(pid)
+    if err: return err
+    d = request.json or {}
+    conn = get_db()
+    try:
+        if 'capacity' in d:
+            cap = d.get('capacity')
+            cap = int(cap) if cap not in (None, '') else None
+            execute(conn, 'UPDATE program_sessions SET capacity=%s WHERE program_id=%s', (cap, pid))
+        if d.get('clear_prices'):
+            execute(conn, 'UPDATE program_sessions SET price_override=NULL WHERE program_id=%s', (pid,))
+        conn.commit()
+        sync_hours_store_for_program(conn, pid)
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
 @app.route('/api/programs/<pid>/sessions/<sid>', methods=['DELETE'])
 def delete_program_session(pid, sid):
     err = require_own_program(pid)
@@ -38023,6 +38077,7 @@ def public_program_sessions(slug):
         ps.end_time, ps.start_date, ps.end_date, ps.location, ps.capacity,
         ps.price_override, ps.status, ps.sort_order,
         ps.min_age, ps.max_age, ps.age_grace_days, COALESCE(ps.theme,'') AS theme, COALESCE(ps.description,'') AS description,
+        COALESCE(ps.audience,'') AS audience,
         (SELECT COUNT(*) FROM program_registrations
          WHERE program_id=%s AND session_ids LIKE '%%"' || ps.id || '"%%'
          AND status NOT IN ('cancelled','waitlisted')) AS enrolled_count
@@ -59762,6 +59817,14 @@ def post_daily_ticket_report(force=False):
         url = (_setting(conn, 'slack_ticket_webhook') or '').strip()
         if not url or (not force and _setting(conn, 'slack_daily_enabled', '0') != '1'):
             return None
+        if not force:
+            # Nothing on sale: skip today's post instead of sending an empty
+            # report. (A show's last day still gets its final report.)
+            close_past_performances(conn)
+            if not fetchone(conn, '''SELECT 1 AS x FROM performances WHERE performance_date >= %s
+                    AND status IN ('presale','on_sale','sold_out') LIMIT 1''', (today_eastern().isoformat(),)):
+                app.logger.info('Daily ticket report skipped: no performances on sale')
+                return None
         payload = build_daily_ticket_report(conn)
     finally:
         conn.close()

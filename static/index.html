@@ -45397,6 +45397,7 @@ async function setRcReportsTo(roleId, reportsToId){
 var CS = null   // {pid, p (saved program row), sessions:[], step, kind, signup, dirty}
 var CS_STEPS = [['basics','Basics'],['who','Who it\'s for'],['when','When it meets'],['price','Price & spots'],['questions','Questions'],['reg','Registration']]
 var CS_DAYS = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday']
+var CS_DEFAULT_LOC = 'HWTC Studio | 1220 Winter Garden Vineland Rd, Suite 108'
 
 function csEsc(s){ return escHtml(s == null ? '' : String(s)) }
 function csD(v){ return v ? String(v).slice(0,10) : '' }
@@ -45449,7 +45450,7 @@ async function openClassSetup(pid, step){
     await csLoadSessions()
     CS_STEPS.forEach(function(s){ CS.done[s[0]] = true })
   } else {
-    CS.p = {program_type:'class', registration_form_type:'youth', registration_status:'draft', status:'active'}
+    CS.p = {program_type:'class', registration_form_type:'youth', registration_status:'draft', status:'active', program_location: CS_DEFAULT_LOC}
   }
   CS.kind = csInferKind(CS.p)
   CS.signup = CS.p.sessions_enabled ? 'pick' : 'whole'
@@ -45670,15 +45671,15 @@ function csStepWhen(){
   var kinds = [['one','One date','A single workshop, performance or event'],['weekly','Weekly / repeating','Every Saturday from Jan 16 to Mar 27, skipping any dates'],
     ['dates','Specific dates','A hand-picked list of dates with no pattern'],['range','A run of days','A camp or intensive, e.g. June 15–26, Mon–Fri'],
     ['slots','Bookable time slots','Private lessons or studio time; each booking takes one slot'],['ongoing','No set dates','Ongoing, or dates to be announced']]
-  var h = '<div style="max-width:700px">'
+  var h = '<div style="max-width:760px">'
     + csField('How does it meet?', '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'+kinds.map(function(x){ return csCard('cs-kind', x[0], k, x[1], x[2], 'csKindChanged()') }).join('')+'</div>')
     + '<div id="cs-when-detail" style="border-top:1px solid var(--border);padding-top:16px;margin-top:4px">'+csWhenDetail()+'</div>'
-    + csField('Location', csInput('cs-loc', p.program_location, 'placeholder="e.g. HWTC Studio, 1220 Winter Garden Vineland Rd, Suite 108"'))
+    + csField('Location', csInput('cs-loc', p.program_location || CS_DEFAULT_LOC, 'placeholder="'+csEsc(CS_DEFAULT_LOC)+'"'))
     + csField('Schedule notes (optional)', '<textarea id="cs-notes" rows="2" style="'+CS_INP+';resize:vertical" placeholder="e.g. Final showcase for families on the last day">'+csEsc(csUserNotes(p.schedule_notes))+'</textarea>', 'Shown with the schedule on the registration page.')
     + '</div>'
   return h
 }
-function csKindChanged(){ CS.kind = csRadio('cs-kind'); CS.skip = null; CS.picked = null; csCardPaint('cs-kind'); document.getElementById('cs-when-detail').innerHTML = csWhenDetail(); csWhenPreview() }
+function csKindChanged(){ CS.kind = csRadio('cs-kind'); CS.skip = null; CS.picked = null; CS.blocks = null; csCardPaint('cs-kind'); document.getElementById('cs-when-detail').innerHTML = csWhenDetail(); csWhenPreview() }
 function csTimes(st, et){
   return '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">'
     + csField('Starts at', '<input type="time" id="cs-st" value="'+(st||'')+'" style="'+CS_INP+'"/>')
@@ -45731,11 +45732,57 @@ function csWhenDetail(){
     h += csField('Add dates', '<div style="display:flex;gap:8px"><input type="date" id="cs-add-date" style="'+CS_INP+';max-width:220px"/><button class="btn btn-secondary btn-sm" onclick="csAddDate()">Add date</button></div>', 'Add each date, then untick any you change your mind about.')
     CS.picked = CS.picked || CS.sessions.map(function(s){ return csD(s.start_date) })
   }
-  h += csTimes(st, et)
+  CS.blocks = CS.blocks || csInitBlocks(st, et)
+  h += '<div style="margin-bottom:14px"><label style="'+CS_LBL+'">Times</label><div id="cs-blocks">'+csBlocksHTML()+'</div>'
+    + '<button class="btn btn-secondary btn-sm" onclick="csBlockAdd()">+ Add another time on the same day</button>'
+    + '<div style="font-size:11.5px;color:var(--text-muted);margin-top:5px;line-height:1.45">For example Teens 7:00–8:00 and Adults 8:00–9:00. Each time becomes its own session people can pick, and each can be for a different group.</div></div>'
   h += '<div id="cs-preview" style="margin:4px 0 16px"></div>'
   h += csSignupChoice()
   return h
 }
+
+// ── Several times on the same day (Teens 7–8, Adults 8–9) ──
+// A session's name is "<label> · <date> · <time>", so the label can be read back.
+function csSessPrefix(name){ var parts = String(name||'').split(' · '); return parts.length >= 3 ? parts.slice(0, parts.length-2).join(' · ') : '' }
+function csSessBase(name){ var parts = String(name||'').split(' · '); return parts.length >= 2 ? parts.slice(-2).join(' · ') : String(name||'') }
+function csInitBlocks(st, et){
+  var seen = {}, out = []
+  CS.sessions.forEach(function(s){
+    var k = csT(s.start_time)+'|'+csT(s.end_time)
+    if(!seen[k]){ seen[k] = {st: csT(s.start_time), et: csT(s.end_time), label: csSessPrefix(s.name), aud: {}}; out.push(seen[k]) }
+    seen[k].aud[s.audience||''] = (seen[k].aud[s.audience||'']||0) + 1
+  })
+  out.forEach(function(b){ var best = '', n = -1; Object.keys(b.aud).forEach(function(a){ if(b.aud[a] > n){ n = b.aud[a]; best = a } }); b.audience = best; delete b.aud })
+  out.sort(function(a,b){ return a.st.localeCompare(b.st) })
+  return out.length ? out : [{st: st || '', et: et || '', label: '', audience: ''}]
+}
+function csBlocksHTML(){
+  var multi = CS.blocks.length > 1
+  return CS.blocks.map(function(b, i){
+    return '<div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">'
+      + (multi ? '<input value="'+csEsc(b.label)+'" placeholder="Label, e.g. Teens" oninput="CS.blocks['+i+'].label=this.value" style="'+CS_INP+';width:120px"/>' : '')
+      + '<input type="time" value="'+csEsc(b.st)+'" oninput="CS.blocks['+i+'].st=this.value" style="'+CS_INP+';width:120px"/><span style="color:var(--text-muted)">to</span>'
+      + '<input type="time" value="'+csEsc(b.et)+'" oninput="CS.blocks['+i+'].et=this.value" style="'+CS_INP+';width:120px"/>'
+      + (multi ? '<select onchange="CS.blocks['+i+'].audience=this.value" style="'+CS_INP+';width:auto">'+[['','Same group as the class'],['youth','Kids & teens'],['adult','Adults']].map(function(o){ return '<option value="'+o[0]+'"'+((b.audience||'')===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select>'
+         + '<button class="btn btn-secondary btn-sm" style="padding:3px 9px;color:#b91c1c" onclick="csBlockRemove('+i+')">Remove</button>' : '')
+      + '</div>'
+  }).join('')
+}
+function csBlockAdd(){
+  var last = CS.blocks[CS.blocks.length-1] || {}
+  var st = last.et || '', et = ''
+  if(st && last.st){ var m = (parseInt(last.et.slice(0,2))*60+parseInt(last.et.slice(3,5))) + ((parseInt(last.et.slice(0,2))*60+parseInt(last.et.slice(3,5))) - (parseInt(last.st.slice(0,2))*60+parseInt(last.st.slice(3,5)))); if(m < 24*60) et = String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0') }
+  CS.blocks.push({st: st, et: et, label: '', audience: ''})
+  document.getElementById('cs-blocks').innerHTML = csBlocksHTML(); csWhenPreview()
+}
+function csBlockRemove(i){ CS.blocks.splice(i, 1); document.getElementById('cs-blocks').innerHTML = csBlocksHTML(); csWhenPreview() }
+// how a session is named in lists: the date, plus time and label when a day has more than one
+function csSessLabel(s){
+  var multi = CS.sessions.some(function(o){ return o !== s && csD(o.start_date) === csD(s.start_date) })
+  var pre = csSessPrefix(s.name)
+  return csFmtDate(csD(s.start_date)) + (multi ? ' · ' + (pre ? pre + ' ' : '') + csFmtTime(csT(s.start_time)) : '')
+}
+
 // Dates the weekly/specific choice adds up to, merged with dates already saved
 function csWantedDates(){
   if(CS.kind === 'dates') return (CS.picked||[]).slice().sort()
@@ -45759,9 +45806,10 @@ function csWhenPreview(){
   box.querySelectorAll('input[name="cs-date"]').forEach(function(c){ if(c.checked) delete CS.skip[c.value]; else CS.skip[c.value] = 1 })
   var ds = csWantedDates()
   if(!ds.length){ box.innerHTML = '<div style="font-size:12.5px;color:var(--text-muted)">'+(CS.kind==='dates'?'No dates added yet.':'Pick the first date, last date and day to see the dates.')+'</div>'; return }
-  var bySaved = {}; CS.sessions.forEach(function(s){ bySaved[csD(s.start_date)] = s })
+  var bySaved = {}; CS.sessions.forEach(function(s){ if(!bySaved[csD(s.start_date)]) bySaved[csD(s.start_date)] = Object.assign({}, s); else bySaved[csD(s.start_date)].enrolled_count = (bySaved[csD(s.start_date)].enrolled_count||0) + (s.enrolled_count||0) })
   var on = ds.filter(function(x){ return !CS.skip[x] }).length
-  box.innerHTML = '<div style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px">Dates · <span style="text-transform:none;font-weight:600">'+on+' of '+ds.length+(ds.length>on?' ('+(ds.length-on)+' skipped)':'')+'</span></div>'
+  var nb = (CS.blocks||[]).length || 1
+  box.innerHTML = '<div style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px">Dates · <span style="text-transform:none;font-weight:600">'+on+' of '+ds.length+(ds.length>on?' ('+(ds.length-on)+' skipped)':'')+(nb>1?' · '+nb+' times each = '+(on*nb)+' sessions':'')+'</span></div>'
     + '<div style="display:flex;flex-wrap:wrap;gap:6px">'+ds.map(function(x){ var sv = bySaved[x], off = !!CS.skip[x]
       return '<label title="'+(sv&&sv.enrolled_count?sv.enrolled_count+' registered':'')+'" style="display:flex;align-items:center;gap:5px;padding:5px 9px;border:1.5px solid '+(off?'var(--border-md)':'#145466')+';border-radius:8px;font-size:12.5px;cursor:pointer;background:'+(off?'var(--bg)':'#f0f9fb')+';color:'+(off?'var(--text-muted)':'var(--text)')+';text-decoration:'+(off?'line-through':'none')+'">'
         + '<input type="checkbox" name="cs-date" value="'+x+'" '+(off?'':'checked')+' onchange="csWhenPreview()" style="accent-color:#145466"/>'+csFmtDate(x)+(sv&&sv.theme?' · '+csEsc(sv.theme):'')+(sv&&sv.enrolled_count?' <strong style="color:#145466">('+sv.enrolled_count+')</strong>':'')+'</label>' }).join('')+'</div>'
@@ -45795,6 +45843,13 @@ async function csDeleteSlot(sid, n){
 }
 async function csSaveWhen(){
   var k = CS.kind || csRadio('cs-kind'), st = csVal('cs-st'), et = csVal('cs-et')
+  if((k === 'weekly' || k === 'dates') && CS.blocks && CS.blocks.length){
+    var bad = CS.blocks.find(function(b){ return !b.st || !b.et || b.et <= b.st })
+    if(bad){ csMsg('Each time needs a start and an end, and the end has to be after the start', true); return false }
+    var dupe = CS.blocks.find(function(b, i){ return CS.blocks.some(function(o, j){ return j < i && o.st === b.st }) })
+    if(dupe){ csMsg('Two times start at '+csFmtTime(dupe.st)+'. Give each a different start time.', true); return false }
+    st = CS.blocks[0].st; et = CS.blocks[0].et
+  }
   if(st && et && et <= st){ csMsg('The end time has to be after the start time', true); return false }
   var notes = csVal('cs-notes').trim(), loc = csVal('cs-loc').trim()
   var ch = {schedule_kind: k, program_location: loc, meeting_start_time: st, meeting_end_time: et, booking_mode: false, sessions_enabled: false, single_date: '', meeting_days: [], schedule_notes: notes}
@@ -45814,23 +45869,46 @@ async function csSaveWhen(){
     csWhenPreview()
     var want = csWantedDates().filter(function(x){ return !CS.skip[x] })
     if(!want.length){ csMsg('Pick at least one date', true); return false }
-    if(!st || !et){ csMsg('Set the start and end time', true); return false }
-    var have = {}; CS.sessions.forEach(function(s){ have[csD(s.start_date)] = s })
-    var gone = CS.sessions.filter(function(s){ return want.indexOf(csD(s.start_date)) < 0 })
+    var blocks = (CS.blocks && CS.blocks.length) ? CS.blocks : [{st: st, et: et, label: '', audience: ''}]
+    // one session per date per time; a session is matched by its date and start time
+    var key = function(d, t){ return d+'|'+t }
+    var wantKeys = {}; want.forEach(function(d){ blocks.forEach(function(b){ wantKeys[key(d, b.st)] = b }) })
+    var have = {}; CS.sessions.forEach(function(s){ have[key(csD(s.start_date), csT(s.start_time))] = s })
+    var gone = CS.sessions.filter(function(s){ return !wantKeys[key(csD(s.start_date), csT(s.start_time))] })
     var booked = gone.filter(function(s){ return s.enrolled_count })
-    if(booked.length && !confirm(booked.length+' of the dates you unticked already have people registered ('+booked.map(function(s){ return csFmtDate(csD(s.start_date)) }).join(', ')+'). Remove them anyway? Their registrations stay.')) return false
+    if(booked.length && !confirm(booked.length+' of the sessions you removed already have people registered ('+booked.map(csSessLabel).join(', ')+'). Remove them anyway? Their registrations stay.')) return false
     for(var i=0;i<gone.length;i++) await api('/api/programs/'+CS.pid+'/sessions/'+gone[i].id,'DELETE')
-    var add = want.filter(function(x){ return !have[x] })
-    if(add.length){
-      var mins = (parseInt(et.slice(0,2))*60+parseInt(et.slice(3,5))) - (parseInt(st.slice(0,2))*60+parseInt(st.slice(3,5)))
-      var spots = CS.sessions.length ? CS.sessions[0].capacity : (CS.p.capacity || null)
-      var r = await api('/api/programs/'+CS.pid+'/sessions/generate','POST',{start_date: add[0], end_date: add[add.length-1], only_dates: add,
-        days_of_week: Array.from(new Set(add.map(function(x){ return ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][new Date(x+'T12:00:00').getDay()] }))),
-        open_time: st, close_time: et, slot_duration_minutes: mins, gap_minutes: 0, capacity: spots, allow_unlimited: true, location: loc, skip_existing: true})
-      if(!r || r.error){ csMsg((r&&r.error)||'Could not add the dates', true); return false }
-      if(r.skipped_closed && r.skipped_closed.length) toast('Skipped '+r.skipped_closed.length+' date(s) the studio is closed','info')
+    var spots = CS.sessions.length ? CS.sessions[0].capacity : (CS.p.capacity || null)
+    var closedSkipped = 0
+    for(var bi=0; bi<blocks.length; bi++){
+      var b = blocks[bi]
+      var add = want.filter(function(d){ return !have[key(d, b.st)] })
+      // existing sessions at this time: keep their label, group and end time in step
+      var keep = want.map(function(d){ return have[key(d, b.st)] }).filter(Boolean)
+      for(var ki=0; ki<keep.length; ki++){
+        var s = keep[ki], ch2 = {}
+        if(csT(s.end_time) !== b.et){
+          // end time changed: easiest is to recreate this session if nobody's in it
+          if(!s.enrolled_count){ await api('/api/programs/'+CS.pid+'/sessions/'+s.id,'DELETE'); add.push(csD(s.start_date)); continue }
+        }
+        var wantName = (b.label ? b.label.trim()+' · ' : '') + csSessBase(s.name)
+        if((b.label||'').trim() !== csSessPrefix(s.name)) ch2.name = wantName
+        if((s.audience||'') !== (b.audience||'') && blocks.length > 1) ch2.audience = b.audience || ''
+        if(Object.keys(ch2).length) await api('/api/programs/'+CS.pid+'/sessions/'+s.id+'/theme','PUT',ch2)
+      }
+      if(add.length){
+        add.sort()
+        var mins = (parseInt(b.et.slice(0,2))*60+parseInt(b.et.slice(3,5))) - (parseInt(b.st.slice(0,2))*60+parseInt(b.st.slice(3,5)))
+        var r = await api('/api/programs/'+CS.pid+'/sessions/generate','POST',{start_date: add[0], end_date: add[add.length-1], only_dates: add,
+          days_of_week: Array.from(new Set(add.map(function(x){ return ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][new Date(x+'T12:00:00').getDay()] }))),
+          open_time: b.st, close_time: b.et, slot_duration_minutes: mins, gap_minutes: 0, capacity: spots, allow_unlimited: true, location: loc, skip_existing: true,
+          name_prefix: (b.label||'').trim(), audience: blocks.length > 1 ? (b.audience||'') : ''})
+        if(!r || r.error){ csMsg((r&&r.error)||'Could not add the dates', true); return false }
+        if(r.skipped_closed && r.skipped_closed.length) closedSkipped = r.skipped_closed.length
+      }
     }
-    await csLoadSessions()
+    if(closedSkipped) toast('Skipped '+closedSkipped+' date(s) the studio is closed','info')
+    await csLoadSessions(); CS.blocks = null
     var days = Array.from(new Set(want.map(function(x){ return CS_DAYS[(new Date(x+'T12:00:00').getDay()+6)%7] })))
     var skipped = csWantedDates().filter(function(x){ return CS.skip[x] })
     Object.assign(ch, {schedule_type: k === 'weekly' ? 'recurring' : 'date_range', meeting_days: k === 'weekly' ? days : [], start_date: want[0], end_date: want[want.length-1],
@@ -45922,7 +46000,7 @@ function csStepQuestions(){
       + '<div style="font-size:12px;color:var(--text-muted);margin:-2px 0 8px;line-height:1.5">Normally every date follows the class ('+(ft==='youth'?'kids &amp; teens':'adults')+'). Change a date here if it\'s for a different group. If someone picks any kids &amp; teens date, the form asks for a parent or guardian.</div>'
       + '<div style="max-height:260px;overflow:auto;border:1px solid var(--border);border-radius:8px;background:var(--surface)">'
       + CS.sessions.map(function(s){ var a = s.audience || ''
-          return '<div style="display:flex;align-items:center;gap:10px;padding:7px 10px;border-bottom:1px solid var(--border);font-size:12.5px"><div style="flex:1;min-width:0">'+csFmtDate(csD(s.start_date))+(s.theme?' · <span style="color:#7c3aed;font-weight:600">'+csEsc(s.theme)+'</span>':'')+'</div>'
+          return '<div style="display:flex;align-items:center;gap:10px;padding:7px 10px;border-bottom:1px solid var(--border);font-size:12.5px"><div style="flex:1;min-width:0">'+csSessLabel(s)+(s.theme?' · <span style="color:#7c3aed;font-weight:600">'+csEsc(s.theme)+'</span>':'')+'</div>'
             + '<select data-sid="'+s.id+'" class="cs-aud-sel" style="padding:4px 8px;border:1.5px solid '+(a?'#7c3aed':'var(--border-md)')+';border-radius:6px;font-family:inherit;font-size:12px">'
             + [['','Same as the class'],['youth','Kids & teens'],['adult','Adults']].map(function(o){ return '<option value="'+o[0]+'"'+(a===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select></div>' }).join('')
       + '</div></div>'
@@ -45945,7 +46023,7 @@ function csCfRows(){
           + '<select onchange="CS.cf['+i+'].only_sessions=this.value===\'all\'?[]:(CS.cf['+i+'].only_sessions&&CS.cf['+i+'].only_sessions.length?CS.cf['+i+'].only_sessions:[]);CS.cf['+i+']._scoped=this.value===\'some\';csCfRedraw()" style="padding:4px 8px;border:1.5px solid var(--border-md);border-radius:6px;font-family:inherit;font-size:12px">'
           + '<option value="all"'+(only.length||f._scoped?'':' selected')+'>All dates</option><option value="some"'+(only.length||f._scoped?' selected':'')+'>Only some dates</option></select>'
           + (only.length || f._scoped ? '<div style="flex-basis:100%;display:flex;flex-wrap:wrap;gap:5px">'+CS.sessions.map(function(s){ var on = only.indexOf(s.id) >= 0
-              return '<label style="display:flex;align-items:center;gap:4px;padding:3px 8px;border:1.5px solid '+(on?'#145466':'var(--border-md)')+';border-radius:6px;font-size:11.5px;cursor:pointer"><input type="checkbox" '+(on?'checked':'')+' onchange="csCfScope('+i+',\''+s.id+'\',this.checked)" style="accent-color:#145466"/>'+csFmtDate(csD(s.start_date))+'</label>' }).join('')+'</div>' : '')
+              return '<label style="display:flex;align-items:center;gap:4px;padding:3px 8px;border:1.5px solid '+(on?'#145466':'var(--border-md)')+';border-radius:6px;font-size:11.5px;cursor:pointer"><input type="checkbox" '+(on?'checked':'')+' onchange="csCfScope('+i+',\''+s.id+'\',this.checked)" style="accent-color:#145466"/>'+csSessLabel(s)+'</label>' }).join('')+'</div>' : '')
           + '</div>' : '')
       + '</div>'
   }).join('')

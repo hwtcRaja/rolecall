@@ -2429,6 +2429,8 @@ def init_db():
         "ALTER TABLE program_sessions ADD COLUMN IF NOT EXISTS audience TEXT DEFAULT ''",
         # Which "When does it meet?" option the class setup used: one, weekly, dates, range, slots, ongoing
         "ALTER TABLE youth_programs ADD COLUMN IF NOT EXISTS schedule_kind TEXT DEFAULT ''",
+        # 'mixed' when a class has teen sessions and adult sessions (each session says which)
+        "ALTER TABLE youth_programs ADD COLUMN IF NOT EXISTS audience_mode TEXT DEFAULT ''",
         """CREATE TABLE IF NOT EXISTS pending_donations (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -15950,6 +15952,8 @@ def save_registration_settings(pid):
             return jsonify({'error': 'Enter a price for the all-dates package, or turn it off.'}), 400
         execute(conn, 'UPDATE youth_programs SET bundle_enabled=%s, bundle_price=%s, bundle_label=%s WHERE id=%s',
                 (bool(d.get('bundle_enabled')), _bp, (d.get('bundle_label') or '').strip()[:80] or 'All dates', pid))
+    if 'audience_mode' in d:
+        execute(conn, 'UPDATE youth_programs SET audience_mode=%s WHERE id=%s', ('mixed' if d.get('audience_mode') == 'mixed' else '', pid))
     if d.get('schedule_kind') in ('one', 'weekly', 'dates', 'range', 'slots', 'ongoing'):
         execute(conn, 'UPDATE youth_programs SET schedule_kind=%s WHERE id=%s', (d['schedule_kind'], pid))
     images = d.get('program_images') or []

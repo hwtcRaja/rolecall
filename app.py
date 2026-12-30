@@ -937,6 +937,9 @@ def init_db():
         "UPDATE waiver_types SET required_for_volunteering=required_all WHERE required_all=TRUE AND (required_for_volunteering IS NULL OR required_for_volunteering=FALSE)",
         "ALTER TABLE events ADD COLUMN IF NOT EXISTS start_time TEXT",
         "ALTER TABLE events ADD COLUMN IF NOT EXISTS auto_log_hours BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE events ADD COLUMN IF NOT EXISTS schedule_synced BOOLEAN DEFAULT FALSE",
+        """CREATE TABLE IF NOT EXISTS schedule_event_skips (owner_id TEXT NOT NULL, event_date TEXT NOT NULL,
+            start_time TEXT DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""",
         "ALTER TABLE events ADD COLUMN IF NOT EXISTS end_time TEXT",
         # How the room should be set up for this event (shown to whoever closes up before it)
         "ALTER TABLE events ADD COLUMN IF NOT EXISTS setup_needs TEXT DEFAULT ''",
@@ -8029,6 +8032,13 @@ def delete_event(eid):
         err = require_permission('events')
     if err: conn.close(); return err
     try:
+        # a calendar event made from a class/production schedule stays
+        # deleted (the schedule sync would otherwise put it back)
+        _se = fetchone(conn, 'SELECT program_id, production_id, event_date, start_time FROM events WHERE id=%s AND schedule_synced=TRUE', (eid,))
+        if _se and (_se.get('program_id') or _se.get('production_id')):
+            execute(conn, 'INSERT INTO schedule_event_skips (owner_id, event_date, start_time) VALUES (%s,%s,%s)',
+                    (_se.get('program_id') or _se.get('production_id'), str(_se['event_date'])[:10], str(_se.get('start_time') or '')[:5]))
+            conn.commit()
         _delete_event_cascade(conn, eid)
         conn.close()
         return jsonify({'ok': True})
@@ -18091,6 +18101,8 @@ def delete_production(pid):
     if err: return err
     conn = get_db()
     execute(conn, 'DELETE FROM productions WHERE id=%s', (pid,))
+    # its audition page goes with it (otherwise the dates stay public)
+    execute(conn, "UPDATE audition_settings SET is_open=FALSE WHERE context_type='production' AND context_id=%s", (pid,))
     conn.commit(); conn.close()
     return jsonify({'ok': True})
 
@@ -33528,6 +33540,7 @@ def _auto_create_events_for_registration(conn, reg, prog):
         try:
             already = fetchone(conn, 'SELECT id FROM events WHERE linked_session_id=%s', (sid,))
             if already:
+                execute(conn, 'UPDATE events SET auto_log_hours=TRUE WHERE id=%s', (already['id'],)); conn.commit()
                 continue
             s = fetchone(conn, 'SELECT * FROM program_sessions WHERE id=%s', (sid,))
             if not s or not s.get('start_date'):
@@ -33586,10 +33599,11 @@ def _ensure_whole_class_events(conn, prog, cutoff=None):
         for (day, a, b, sid, _n) in days:
             if day < cutoff:
                 continue
-            if sid and fetchone(conn, 'SELECT id FROM events WHERE linked_session_id=%s', (sid,)):
-                continue
-            if not sid and fetchone(conn, '''SELECT id FROM events WHERE program_id=%s AND event_date=%s
-                    AND COALESCE(start_time::text,'') LIKE %s AND COALESCE(status,'') <> 'cancelled' ''', (pid, day, (a or '') + '%')):
+            have = fetchone(conn, 'SELECT id FROM events WHERE linked_session_id=%s', (sid,)) if sid else \
+                fetchone(conn, '''SELECT id FROM events WHERE program_id=%s AND event_date=%s
+                    AND COALESCE(start_time::text,'') LIKE %s AND COALESCE(status,'') <> 'cancelled' ''', (pid, day, (a or '') + '%'))
+            if have:
+                execute(conn, 'UPDATE events SET auto_log_hours=TRUE WHERE id=%s', (have['id'],))
                 continue
             execute(conn, '''INSERT INTO events
                 (id,name,event_date,start_time,end_time,location,program_id,linked_session_id,status,auto_log_hours)
@@ -37453,6 +37467,192 @@ def public_programs_list():
 
 
 # ─────────────────────────────────────────────
+# Class and production dates → back-end calendar events
+#
+# Every scheduled date of an open class, camp, event or production
+# registration gets a draft event right away (the same kind registration
+# makes), so the studio calendar matches the public /calendar. Events made
+# this way are marked schedule_synced; if a date moves or is removed they're
+# taken off again, as long as nobody has logged time or checked in.
+# Private-lesson open times (booking mode) are left out on purpose: they'd
+# bury the calendar in empty slots. A synced event staff delete stays
+# deleted (remembered in schedule_event_skips).
+# ─────────────────────────────────────────────
+def _offering_dates(conn, prog, start, end, is_production=False):
+    """[(date, start_time, end_time, session_row_or_None)] for a class or
+    production between start and end (dates), plus a flag that's True when
+    only a first day is known (long ongoing runs). Classes with dated
+    sessions use those; otherwise the schedule fields."""
+    s_iso, e_iso = start.isoformat(), end.isoformat()
+    if not is_production:
+        rows = fetchall(conn, """SELECT * FROM program_sessions WHERE program_id=%s
+                AND start_date IS NOT NULL AND start_date <> ''
+                AND COALESCE(status,'open') NOT IN ('cancelled','closed')
+                ORDER BY start_date, start_time""", (prog['id'],)) or []
+        if rows or prog.get('sessions_enabled'):
+            return [(str(r['start_date'])[:10], (r.get('start_time') or '')[:5], (r.get('end_time') or '')[:5], r)
+                    for r in rows if s_iso <= str(r['start_date'])[:10] <= e_iso], False
+    dates, note = _cal_dates_for(prog, start, end)
+    st, et = (prog.get('meeting_start_time') or '')[:5], (prog.get('meeting_end_time') or '')[:5]
+    return [(d, st, et, None) for d in dates], note == 'starts'
+
+
+def sync_schedule_events(conn, program_id=None, production_id=None):
+    """Create/remove the draft calendar events for scheduled class and
+    production dates. With no ids, does every class and production. Returns
+    (created, removed). Never raises."""
+    import datetime as _dt
+    made = removed = 0
+    today = today_eastern()
+    horizon = today + _dt.timedelta(days=400)
+    try:
+        skips = {(r['owner_id'], r['event_date'], r['start_time'] or '') for r in
+                 (fetchall(conn, 'SELECT owner_id, event_date, start_time FROM schedule_event_skips') or [])}
+        jobs = []
+        if production_id is None:
+            q = 'SELECT * FROM youth_programs' + (' WHERE id=%s' if program_id else '')
+            for p in (fetchall(conn, q, (program_id,) if program_id else ()) or []):
+                jobs.append(('p', p))
+            if program_id and not jobs:
+                jobs.append(('p', {'id': program_id, '_gone': True}))
+        if program_id is None:
+            q = 'SELECT * FROM productions' + (' WHERE id=%s' if production_id else '')
+            for p in (fetchall(conn, q, (production_id,) if production_id else ()) or []):
+                jobs.append(('r', p))
+            if production_id and not jobs:
+                jobs.append(('r', {'id': production_id, '_gone': True}))
+
+        for kind, p in jobs:
+            col = 'program_id' if kind == 'p' else 'production_id'
+            if p.get('_gone'):
+                active, wanted = False, []
+            elif kind == 'p':
+                active = (not p.get('booking_mode')
+                          and (p.get('status') or 'active') not in ('archived', 'cancelled', 'inactive', 'completed', 'draft'))
+                wanted, starts_only = _offering_dates(conn, p, today, horizon) if active else ([], False)
+                if starts_only:
+                    wanted = []   # no real meeting dates to put on the calendar
+            else:
+                active = ((p.get('registration_status') or '') == 'open'
+                          and (p.get('status') or 'active') not in ('closed', 'archived', 'cancelled', 'draft'))
+                wanted, starts_only = _offering_dates(conn, p, today, horizon, True) if active else ([], False)
+                if starts_only:
+                    wanted = []
+            # Only classes open for registration get new events; a class whose
+            # registration closed keeps the ones it has (it's still running).
+            may_create = active and (p.get('registration_status') or '') == 'open'
+            keep = set()
+            for (day, a, b, srow) in wanted:
+                keep.add((day, a or ''))
+                if srow is not None:
+                    keep.add(('s', srow['id']))
+                if srow is None and (not may_create or (p['id'], day, a or '') in skips):
+                    continue
+                if srow is not None:
+                    have = fetchone(conn, 'SELECT id, event_date, start_time, end_time, schedule_synced, status FROM events WHERE linked_session_id=%s', (srow['id'],))
+                    if have:
+                        # the class date or time moved: its event follows
+                        if (str(have['event_date'])[:10] != day or str(have.get('start_time') or '')[:5] != (a or '')
+                                or str(have.get('end_time') or '')[:5] != (b or '')) and (have.get('status') or 'draft') in ('draft', 'scheduled'):
+                            execute(conn, 'UPDATE events SET event_date=%s, start_time=%s, end_time=%s WHERE id=%s',
+                                    (day, a or None, b or None, have['id']))
+                        continue
+                    if not may_create or (p['id'], day, a or '') in skips:
+                        continue
+                    name = _class_event_name(p, srow.get('name') or '') if p.get('sessions_enabled') else _class_event_name(p)
+                    loc = srow.get('location') or p.get('program_location') or ''
+                else:
+                    if fetchone(conn, f'''SELECT id FROM events WHERE {col}=%s AND event_date=%s
+                            AND (%s = '' OR COALESCE(start_time::text,'') LIKE %s OR %s = 'r')''',
+                            (p['id'], day, a or '', (a or '') + '%', kind)):
+                        continue
+                    name = _class_event_name(p) if kind == 'p' else (p.get('name') or 'Production')[:200]
+                    loc = p.get('program_location') or ''
+                execute(conn, f'''INSERT INTO events (id,name,event_date,start_time,end_time,location,{col},
+                        linked_session_id,status,auto_log_hours,schedule_synced)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'draft',FALSE,TRUE)''',
+                    (str(uuid.uuid4()), name, day, a or None, b or None, loc, p['id'],
+                     srow['id'] if srow is not None else None))
+                made += 1
+            # take off synced events whose date is gone, if nothing hangs on them
+            olds = fetchall(conn, f'''SELECT e.id, e.event_date, e.start_time, e.linked_session_id FROM events e
+                WHERE e.{col}=%s AND e.schedule_synced=TRUE AND COALESCE(e.status,'draft')='draft'
+                  AND e.event_date >= %s
+                  AND NOT EXISTS (SELECT 1 FROM hours h WHERE h.event_id=e.id)
+                  AND NOT EXISTS (SELECT 1 FROM pending_hours ph WHERE ph.event_id=e.id)
+                  AND NOT EXISTS (SELECT 1 FROM event_logs el WHERE el.event_id=e.id)''',
+                (p['id'], today.isoformat())) or []
+            for o in olds:
+                if o.get('linked_session_id') and ('s', o['linked_session_id']) in keep:
+                    continue
+                if (str(o['event_date'])[:10], (str(o.get('start_time') or ''))[:5]) in keep:
+                    continue
+                if o.get('linked_session_id') and fetchone(conn, """SELECT 1 FROM program_registrations
+                        WHERE session_ids LIKE %s AND status NOT IN ('cancelled','waitlisted')""",
+                        ('%"' + o['linked_session_id'] + '"%',)):
+                    continue
+                _delete_event_cascade(conn, o['id'])
+                removed += 1
+        conn.commit()
+    except Exception as e:
+        try: conn.rollback()
+        except Exception: pass
+        app.logger.warning(f'Schedule event sync failed: {e}')
+    return made, removed
+
+
+_SYNC_PROG_RE = re.compile(r'^/api/(?:youth-programs|programs)/([^/]+)(?:/|$)')
+_SYNC_PROD_RE = re.compile(r'^/api/productions/([^/]+)(?:/(registration[^/]*|settings|schedule))?/?$')
+
+
+@app.after_request
+def _sync_schedule_events_after_save(resp):
+    """After a class or production is saved, created or deleted (or its
+    dates change), bring its calendar events up to date."""
+    try:
+        if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and 200 <= resp.status_code < 300:
+            path = request.path
+            pid = prod = None
+            m = _SYNC_PROG_RE.match(path)
+            if m and m.group(1) not in ('import', 'bulk', 'reorder'):
+                pid = m.group(1)
+            m2 = _SYNC_PROD_RE.match(path)
+            if m2 and m2.group(1) not in ('members', 'reorder'):
+                prod = m2.group(1)
+            if (path in ('/api/youth-programs', '/api/programs', '/api/productions')) and request.method == 'POST':
+                body = resp.get_json(silent=True) or {}
+                if isinstance(body, dict) and body.get('id'):
+                    if path == '/api/productions':
+                        prod = body['id']
+                    else:
+                        pid = body['id']
+            if pid or prod:
+                c = get_db()
+                try:
+                    if pid:
+                        sync_schedule_events(c, program_id=pid)
+                    if prod:
+                        sync_schedule_events(c, production_id=prod)
+                finally:
+                    c.close()
+    except Exception as e:
+        app.logger.warning(f'Schedule sync hook: {e}')
+    return resp
+
+
+@app.route('/api/admin/sync-schedule-events', methods=['POST'])
+def api_sync_schedule_events():
+    err = require_permission('events')
+    if err: return err
+    conn = get_db()
+    try:
+        made, removed = sync_schedule_events(conn)
+    finally:
+        conn.close()
+    return jsonify({'ok': True, 'created': made, 'removed': removed})
+
+
+# ─────────────────────────────────────────────
 # Public "What's On" calendar  (/calendar)
 #
 # One month-at-a-glance view of everything the public can sign up for or buy:
@@ -37611,12 +37811,12 @@ def public_whats_on():
                         full=bool(cap) and left <= 0,
                         few=bool(cap) and 0 < left <= 3 and bool(p.get('show_almost_sold_out'))))
                 continue
-            dates, note = _cal_dates_for(p, start, end)
+            odates, starts_only = _offering_dates(conn, p, start, end)
             full = bool(p.get('capacity')) and get_registration_count(conn, p['id']) >= int(p['capacity'])
-            for dt in dates:
-                items.append(dict(base, date=dt, start=(p.get('meeting_start_time') or '')[:5],
-                    end=(p.get('meeting_end_time') or '')[:5], full=full,
-                    subtitle=('First day · runs through ' + _cal_nice_date(p.get('end_date'))) if note == 'starts' and p.get('end_date') else ''))
+            for (dt, a, b, srow) in odates:
+                items.append(dict(base, date=dt, start=a, end=b, full=full,
+                    subtitle=((srow.get('theme') or '').strip() if srow else '')
+                        or (('First day · runs through ' + _cal_nice_date(p.get('end_date'))) if starts_only and p.get('end_date') else '')))
 
         # ── Productions people register to be in (camp shows, youth shows) ──
         prods = fetchall(conn, """SELECT id, name, slug, description, price, start_date, end_date, schedule_type,
@@ -37668,7 +37868,9 @@ def public_whats_on():
             FROM audition_settings a
             LEFT JOIN productions pr ON a.context_type='production' AND pr.id = a.context_id
             LEFT JOIN youth_programs yp ON a.context_type<>'production' AND yp.id = a.context_id
-            WHERE a.is_open = TRUE""") or []
+            WHERE a.is_open = TRUE AND (pr.id IS NOT NULL OR yp.id IS NOT NULL)
+              AND COALESCE(pr.status, 'active') NOT IN ('closed','archived','cancelled')
+              AND COALESCE(yp.status, 'active') NOT IN ('archived','cancelled','inactive')""") or []
         for a in auds:
             url = ('/audition/' + a['page_slug']) if a.get('page_slug') else f"/audition/{a['context_type']}/{a['context_id']}"
             title = (a.get('title') or '').strip() or ((a.get('ctx_name') or 'Show') + ' Auditions')
@@ -41618,6 +41820,14 @@ def _build_and_start_scheduler():
             except Exception as e:
                 app.logger.warning(f'Daily hours store sync error: {e}')
         scheduler.add_job(_daily_hours_store_sync, CronTrigger(hour=2, minute=10), id='daily_hours_store_sync',
+                          max_instances=1, coalesce=True)
+        def _schedule_events_tick():
+            c = get_db()
+            try:
+                sync_schedule_events(c)
+            finally:
+                c.close()
+        scheduler.add_job(_schedule_events_tick, CronTrigger(minute='7,37'), id='schedule_events_sync',
                           max_instances=1, coalesce=True)
         def _daily_ticket_report_tick():
             try:

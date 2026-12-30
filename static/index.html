@@ -45554,7 +45554,7 @@ function csSettingsPayload(p){
     meeting_days: csJSON(p.meeting_days, []), meeting_start_time: csT(p.meeting_start_time), meeting_end_time: csT(p.meeting_end_time),
     single_date: csD(p.single_date), schedule_notes: p.schedule_notes || '',
     start_date: csD(p.start_date) || null, end_date: csD(p.end_date) || null, hours_store_enabled: !!p.hours_store_enabled,
-    schedule_kind: p.schedule_kind || ''
+    schedule_kind: p.schedule_kind || '', audience_mode: p.audience_mode || ''
   }
 }
 function csProgramPayload(p){
@@ -45642,26 +45642,57 @@ async function csSaveBasics(){
 }
 
 // ═══ Step 2: Who it's for ═══
-function csStepWho(){
-  var p = CS.p, ft = p.registration_form_type || 'youth'
-  return '<div style="max-width:620px">'
-    + csField('Who registers?', '<div style="display:flex;flex-direction:column;gap:8px">'
-      + csCard('cs-aud','youth',ft,'Kids &amp; teens','A parent or guardian fills out the form for each child. Asks for the guardian\'s contact details.','csCardPaint(\'cs-aud\')')
-      + csCard('cs-aud','adult',ft,'Adults','People register themselves. If someone says they\'re under 18, we ask for their date of birth.','csCardPaint(\'cs-aud\')')
-      + '</div>', 'If some dates are for a different group (say, one teen-only Saturday on an adult class), set that per date in the <strong>Questions</strong> step.')
-    + '<div style="display:grid;grid-template-columns:1fr 1fr 1.4fr;gap:12px">'
-    + csField('Youngest age', '<input type="number" id="cs-min-age" min="0" max="99" value="'+(p.min_age==null?'':p.min_age)+'" placeholder="No minimum" style="'+CS_INP+'"/>')
-    + csField('Oldest age', '<input type="number" id="cs-max-age" min="0" max="99" value="'+(p.max_age==null?'':p.max_age)+'" placeholder="No maximum" style="'+CS_INP+'"/>')
-    + csField('Just under the minimum age?', '<select id="cs-grace" style="'+CS_INP+'">'+[[0,'Not allowed'],[30,'OK within 30 days'],[60,'OK within 60 days'],[90,'OK within 90 days'],[365,'OK if they turn it this year']].map(function(o){ return '<option value="'+o[0]+'"'+(((p.age_grace_days==null?30:p.age_grace_days))===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select>')
-    + '</div><div style="font-size:12px;color:var(--text-muted);margin-top:-6px">Ages are checked on the first day of the class. Leave both blank for no age limit.</div>'
-    + '</div>'
-}
+// Three plain choices. "Both" means each session is for one group, set on
+// the session's time in "When it meets" (the class itself stays kids & teens
+// underneath, so a session nobody set still asks for a parent or guardian).
 function csCardPaint(name){ document.querySelectorAll('input[name="'+name+'"]').forEach(function(r){ var l = r.closest('label'); l.style.borderColor = r.checked ? 'var(--teal-dark,#145466)' : 'var(--border-md)'; l.style.background = r.checked ? '#f0f9fb' : 'var(--surface)' }) }
+function csAudMode(p){ p = p || CS.p; return p.audience_mode === 'mixed' ? 'mixed' : (p.registration_form_type === 'adult' ? 'adult' : 'youth') }
+function csStepWho(){
+  var p = CS.p, mode = csAudMode(p)
+  var mn = p.min_age == null ? '' : p.min_age, mx = p.max_age == null ? '' : p.max_age
+  return '<div style="max-width:640px">'
+    + csField('Who is this for?', '<div style="display:flex;flex-direction:column;gap:8px">'
+      + csCard('cs-aud','youth',mode,'Kids &amp; teens','A parent or guardian signs them up.','csWhoChanged()')
+      + csCard('cs-aud','adult',mode,'Adults','People sign themselves up.','csWhoChanged()')
+      + csCard('cs-aud','mixed',mode,'Both, in separate sessions','For example teens at 7:00 and adults at 8:00. You\'ll choose the group for each session in the next step.','csWhoChanged()')
+      + '</div>')
+    + '<div id="cs-who-form" style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:18px;font-size:13px;line-height:1.55">'+csWhoFormText(mode)+'</div>'
+    + '<label style="'+CS_LBL+'">Age limits <span style="text-transform:none;font-weight:500">(optional)</span></label>'
+    + '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap;font-size:13.5px">Ages'
+    + '<input type="number" id="cs-min-age" min="0" max="99" value="'+mn+'" placeholder="any" oninput="csWhoGrace()" style="'+CS_INP+';width:80px"/> to'
+    + '<input type="number" id="cs-max-age" min="0" max="99" value="'+mx+'" placeholder="any" style="'+CS_INP+';width:80px"/></div>'
+    + '<div style="font-size:12px;color:var(--text-muted);margin-bottom:12px">Age is counted on the first day of the class. Leave both blank for any age.</div>'
+    + '<div id="cs-grace-row" style="display:'+(mn===''?'none':'block')+'">'
+    + csField('Someone a little younger than <span id="cs-grace-age">'+(mn||'')+'</span>', '<select id="cs-grace" style="'+CS_INP+';max-width:360px">'
+      + [[0,'Can\'t sign up'],[30,'Can sign up if they turn '+(mn||'that age')+' within 30 days'],[60,'Can sign up if they turn it within 60 days'],[90,'Can sign up if they turn it within 90 days'],[365,'Can sign up if they turn it this year']]
+          .map(function(o){ return '<option value="'+o[0]+'"'+(((p.age_grace_days==null?30:p.age_grace_days))===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select>')
+    + '</div></div>'
+}
+function csWhoFormText(mode){
+  var row = function(t, d){ return '<div><strong>'+t+'</strong> '+d+'</div>' }
+  var h = '<div style="font-weight:700;color:var(--teal-dark);margin-bottom:4px">The form will ask for</div>'
+  if(mode === 'adult') return h + row('Their own','name, email and phone') + '<div style="color:var(--text-muted);font-size:12px;margin-top:4px">If someone says they\'re under 18, it also asks their birthday.</div>'
+  if(mode === 'youth') return h + row('Parent or guardian:','name, email and phone') + row('Each child:','name and birthday') + '<div style="color:var(--text-muted);font-size:12px;margin-top:4px">A parent can sign up more than one child at once.</div>'
+  return h + row('Teen sessions:','a parent or guardian\'s details and the teen\'s name and birthday') + row('Adult sessions:','their own name, email and phone')
+    + '<div style="color:var(--text-muted);font-size:12px;margin-top:4px">The form switches as people pick sessions. You can change the other questions in the Questions step.</div>'
+}
+function csWhoChanged(){ csCardPaint('cs-aud'); document.getElementById('cs-who-form').innerHTML = csWhoFormText(csRadio('cs-aud')) }
+function csWhoGrace(){ var v = csVal('cs-min-age'); document.getElementById('cs-grace-row').style.display = v === '' ? 'none' : 'block'; document.getElementById('cs-grace-age').textContent = v
+  var o = document.querySelector('#cs-grace option[value="30"]'); if(o) o.textContent = 'Can sign up if they turn '+(v||'that age')+' within 30 days' }
 async function csSaveWho(){
-  var mn = csVal('cs-min-age'), mx = csVal('cs-max-age')
-  if(mn !== '' && mx !== '' && parseInt(mn) > parseInt(mx)){ csMsg('The youngest age is higher than the oldest age', true); return false }
-  var ok = await csPutSettings({registration_form_type: csRadio('cs-aud') || 'youth', min_age: mn === '' ? null : parseInt(mn), max_age: mx === '' ? null : parseInt(mx), age_grace_days: parseInt(csVal('cs-grace')||0)})
+  var mn = csVal('cs-min-age'), mx = csVal('cs-max-age'), mode = csRadio('cs-aud') || 'youth'
+  if(mn !== '' && mx !== '' && parseInt(mn) > parseInt(mx)){ csMsg('The first age is higher than the second', true); return false }
+  // leaving "Both": sessions set to a group would otherwise keep switching the form
+  var tagged = CS.sessions.filter(function(s){ return s.audience })
+  if(mode !== 'mixed' && csAudMode() === 'mixed' && tagged.length){
+    if(confirm(tagged.length+' session'+(tagged.length===1?' is':'s are')+' set to a group. Make every session follow this choice instead?')){
+      for(var i=0;i<tagged.length;i++){ await api('/api/programs/'+CS.pid+'/sessions/'+tagged[i].id+'/theme','PUT',{audience: ''}); tagged[i].audience = '' }
+    }
+  }
+  var ok = await csPutSettings({registration_form_type: mode === 'adult' ? 'adult' : 'youth', audience_mode: mode === 'mixed' ? 'mixed' : '',
+    min_age: mn === '' ? null : parseInt(mn), max_age: mx === '' ? null : parseInt(mx), age_grace_days: mn === '' ? 30 : parseInt(csVal('cs-grace')||0)})
   if(ok && CS.p.program_type === 'event') ok = await csPutProgram({})   // keeps the event's own "who it's for" in step
+  if(ok && mode === 'mixed') CS.signup = 'pick'
   return ok
 }
 
@@ -45690,6 +45721,7 @@ function csDaysPicker(sel){
     return '<label style="display:flex;align-items:center;gap:5px;padding:6px 11px;border:1.5px solid '+(on?'#145466':'var(--border-md)')+';border-radius:20px;cursor:pointer;font-size:12.5px;font-weight:600;background:'+(on?'#f0f9fb':'var(--surface)')+'"><input type="checkbox" name="cs-day" value="'+d+'" '+(on?'checked':'')+' onchange="csWhenPreview();this.closest(\'label\').style.borderColor=this.checked?\'#145466\':\'var(--border-md)\'" style="accent-color:#145466"/>'+d.slice(0,3)+'</label>' }).join('')+'</div>'
 }
 function csSignupChoice(){
+  if(csAudMode() === 'mixed'){ CS.signup = 'pick'; return '<div style="font-size:12.5px;color:var(--text-muted);margin-bottom:14px">Since this class has separate teen and adult sessions, people pick the sessions they\'re signing up for.</div>' }
   return csField('How do people sign up?', '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'
     + csCard('cs-signup','whole',CS.signup,'For the whole class','One registration covers every date, at one price.','CS.signup=csRadio(\'cs-signup\');csCardPaint(\'cs-signup\')')
     + csCard('cs-signup','pick',CS.signup,'They pick their dates','Each date is priced on its own. You can also offer all dates as a package.','CS.signup=csRadio(\'cs-signup\');csCardPaint(\'cs-signup\')')
@@ -45700,6 +45732,8 @@ function csWhenDetail(){
   var st = csT(p.meeting_start_time), et = csT(p.meeting_end_time)
   var first = CS.sessions[0], last = CS.sessions[CS.sessions.length-1]
   if(!st && first) st = csT(first.start_time); if(!et && first) et = csT(first.end_time)
+  var mixWarn = (csAudMode() === 'mixed' && ['one','ongoing','range'].indexOf(k) >= 0) ? '<div style="font-size:12.5px;background:#fef3c7;color:#92400e;border-radius:8px;padding:8px 10px;margin-bottom:12px">This class is for teens and adults in separate sessions, which needs sessions people pick. Choose Weekly, Specific dates or Bookable time slots, or change Who it\'s for.</div>' : ''
+  if(mixWarn) return mixWarn
   if(k === 'one') return csField('Date', '<input type="date" id="cs-date" value="'+(csD(p.single_date)||csD(p.start_date))+'" style="'+CS_INP+';max-width:240px"/>') + csTimes(st, et)
   if(k === 'ongoing') return '<div style="font-size:13px;color:var(--text-muted)">No dates are shown on the registration page. Use the schedule notes below to describe when it meets.</div>'
   if(k === 'range'){
@@ -45757,14 +45791,16 @@ function csInitBlocks(st, et){
   return out.length ? out : [{st: st || '', et: et || '', label: '', audience: ''}]
 }
 function csBlocksHTML(){
-  var multi = CS.blocks.length > 1
+  var mixed = csAudMode() === 'mixed'
+  var multi = CS.blocks.length > 1 || mixed
+  var audOpts = mixed ? [['youth','Kids & teens'],['adult','Adults']] : [['','Same group as the class'],['youth','Kids & teens'],['adult','Adults']]
   return CS.blocks.map(function(b, i){
     return '<div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">'
       + (multi ? '<input value="'+csEsc(b.label)+'" placeholder="Label, e.g. Teens" oninput="CS.blocks['+i+'].label=this.value" style="'+CS_INP+';width:120px"/>' : '')
       + '<input type="time" value="'+csEsc(b.st)+'" oninput="CS.blocks['+i+'].st=this.value" style="'+CS_INP+';width:120px"/><span style="color:var(--text-muted)">to</span>'
       + '<input type="time" value="'+csEsc(b.et)+'" oninput="CS.blocks['+i+'].et=this.value" style="'+CS_INP+';width:120px"/>'
-      + (multi ? '<select onchange="CS.blocks['+i+'].audience=this.value" style="'+CS_INP+';width:auto">'+[['','Same group as the class'],['youth','Kids & teens'],['adult','Adults']].map(function(o){ return '<option value="'+o[0]+'"'+((b.audience||'')===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select>'
-         + '<button class="btn btn-secondary btn-sm" style="padding:3px 9px;color:#b91c1c" onclick="csBlockRemove('+i+')">Remove</button>' : '')
+      + (multi ? '<select onchange="CS.blocks['+i+'].audience=this.value" style="'+CS_INP+';width:auto">'+audOpts.map(function(o){ return '<option value="'+o[0]+'"'+(((b.audience||'') || (mixed?'youth':''))===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select>'
+         + (CS.blocks.length > 1 ? '<button class="btn btn-secondary btn-sm" style="padding:3px 9px;color:#b91c1c" onclick="csBlockRemove('+i+')">Remove</button>' : '') : '')
       + '</div>'
   }).join('')
 }
@@ -45851,6 +45887,7 @@ async function csSaveWhen(){
     st = CS.blocks[0].st; et = CS.blocks[0].et
   }
   if(st && et && et <= st){ csMsg('The end time has to be after the start time', true); return false }
+  if(csAudMode() === 'mixed' && ['one','ongoing','range'].indexOf(k) >= 0){ csMsg('A class with separate teen and adult sessions needs Weekly, Specific dates or time slots', true); return false }
   var notes = csVal('cs-notes').trim(), loc = csVal('cs-loc').trim()
   var ch = {schedule_kind: k, program_location: loc, meeting_start_time: st, meeting_end_time: et, booking_mode: false, sessions_enabled: false, single_date: '', meeting_days: [], schedule_notes: notes}
   if(k === 'one'){
@@ -45893,7 +45930,8 @@ async function csSaveWhen(){
         }
         var wantName = (b.label ? b.label.trim()+' · ' : '') + csSessBase(s.name)
         if((b.label||'').trim() !== csSessPrefix(s.name)) ch2.name = wantName
-        if((s.audience||'') !== (b.audience||'') && blocks.length > 1) ch2.audience = b.audience || ''
+        var bAud = csAudMode() === 'mixed' ? (b.audience || 'youth') : (blocks.length > 1 ? (b.audience || '') : (s.audience || ''))
+        if((s.audience||'') !== bAud) ch2.audience = bAud
         if(Object.keys(ch2).length) await api('/api/programs/'+CS.pid+'/sessions/'+s.id+'/theme','PUT',ch2)
       }
       if(add.length){
@@ -45902,7 +45940,7 @@ async function csSaveWhen(){
         var r = await api('/api/programs/'+CS.pid+'/sessions/generate','POST',{start_date: add[0], end_date: add[add.length-1], only_dates: add,
           days_of_week: Array.from(new Set(add.map(function(x){ return ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][new Date(x+'T12:00:00').getDay()] }))),
           open_time: b.st, close_time: b.et, slot_duration_minutes: mins, gap_minutes: 0, capacity: spots, allow_unlimited: true, location: loc, skip_existing: true,
-          name_prefix: (b.label||'').trim(), audience: blocks.length > 1 ? (b.audience||'') : ''})
+          name_prefix: (b.label||'').trim(), audience: csAudMode() === 'mixed' ? (b.audience || 'youth') : (blocks.length > 1 ? (b.audience||'') : '')})
         if(!r || r.error){ csMsg((r&&r.error)||'Could not add the dates', true); return false }
         if(r.skipped_closed && r.skipped_closed.length) closedSkipped = r.skipped_closed.length
       }
@@ -45989,20 +46027,21 @@ function csStepQuestions(){
   CS.cf = CS.cf || csJSON(p.custom_fields, []).map(function(f){ return Object.assign({}, f) })
   var dated = p.sessions_enabled && CS.sessions.length
   var h = '<div style="max-width:720px">'
-    + '<div style="font-size:13px;color:var(--text-muted);margin-bottom:14px;line-height:1.5">Name and email are always asked. '+(ft==='youth'?'Since this is for <strong>kids &amp; teens</strong>, the parent or guardian\'s details are asked too.':'Since this is for <strong>adults</strong>, people fill it out for themselves.')+'</div>'
+    + '<div style="font-size:13px;color:var(--text-muted);margin-bottom:14px;line-height:1.5">Name and email are always asked. '+(csAudMode()==='mixed'?'Teen sessions also ask for a parent or guardian; adult sessions don\'t.':ft==='youth'?'Since this is for <strong>kids &amp; teens</strong>, the parent or guardian\'s details are asked too.':'Since this is for <strong>adults</strong>, people fill it out for themselves.')+'</div>'
     + csField('Also ask for', '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">'+CS_BUILTIN.map(function(f){
         var on = ff.hasOwnProperty(f.key) ? ff[f.key] : f.def, dis = f.youthOnly && ft !== 'youth'
         return '<label style="display:flex;align-items:center;gap:7px;padding:7px 10px;border:1.5px solid var(--border-md);border-radius:8px;font-size:12.5px;cursor:pointer;background:var(--surface);opacity:'+(dis?.5:1)+'" title="'+(dis?'Only asked on kids & teens forms':'')+'"><input type="checkbox" name="cs-ff" value="'+f.key+'" '+(on?'checked':'')+' style="accent-color:#145466"/>'+f.label+'</label>' }).join('')+'</div>')
     + '<div style="margin-bottom:14px"><label style="'+CS_LBL+'">Your own questions</label><div id="cs-cf">'+csCfRows()+'</div>'
     + '<button class="btn btn-secondary btn-sm" onclick="csCfAdd()">+ Add a question</button></div>'
   if(dated){
-    h += '<div style="border-top:1px solid var(--border);padding-top:14px"><label style="'+CS_LBL+'">Dates for a different group</label>'
-      + '<div style="font-size:12px;color:var(--text-muted);margin:-2px 0 8px;line-height:1.5">Normally every date follows the class ('+(ft==='youth'?'kids &amp; teens':'adults')+'). Change a date here if it\'s for a different group. If someone picks any kids &amp; teens date, the form asks for a parent or guardian.</div>'
+    var mixedQ = csAudMode() === 'mixed'
+    h += '<div style="border-top:1px solid var(--border);padding-top:14px"><label style="'+CS_LBL+'">'+(mixedQ?'Group for each session':'Dates for a different group')+'</label>'
+      + '<div style="font-size:12px;color:var(--text-muted);margin:-2px 0 8px;line-height:1.5">'+(mixedQ?'Set when you added the times. Change any session here.':'Normally every date follows the class ('+(ft==='youth'?'kids &amp; teens':'adults')+'). Change a date here if it\'s for a different group.')+' If someone picks any kids &amp; teens session, the form asks for a parent or guardian.</div>'
       + '<div style="max-height:260px;overflow:auto;border:1px solid var(--border);border-radius:8px;background:var(--surface)">'
       + CS.sessions.map(function(s){ var a = s.audience || ''
           return '<div style="display:flex;align-items:center;gap:10px;padding:7px 10px;border-bottom:1px solid var(--border);font-size:12.5px"><div style="flex:1;min-width:0">'+csSessLabel(s)+(s.theme?' · <span style="color:#7c3aed;font-weight:600">'+csEsc(s.theme)+'</span>':'')+'</div>'
             + '<select data-sid="'+s.id+'" class="cs-aud-sel" style="padding:4px 8px;border:1.5px solid '+(a?'#7c3aed':'var(--border-md)')+';border-radius:6px;font-family:inherit;font-size:12px">'
-            + [['','Same as the class'],['youth','Kids & teens'],['adult','Adults']].map(function(o){ return '<option value="'+o[0]+'"'+(a===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select></div>' }).join('')
+            + (mixedQ ? [['youth','Kids & teens'],['adult','Adults']] : [['','Same as the class'],['youth','Kids & teens'],['adult','Adults']]).map(function(o){ return '<option value="'+o[0]+'"'+((mixedQ ? (a||'youth') : a)===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select></div>' }).join('')
       + '</div></div>'
   }
   return h + '</div>'
@@ -46082,7 +46121,7 @@ function csSummary(){
   var price = p.booking_mode ? '$'+csMoney(p.price||0)+' per slot' : p.sessions_enabled ? '$'+csMoney(p.price||0)+' per date'+(p.bundle_enabled?' · '+csEsc(p.bundle_label||'All dates')+' $'+csMoney(p.bundle_price):'') : (p.price ? '$'+csMoney(p.price) : 'Free')+(p.capacity?' · '+p.capacity+' spots':'')
   var cf = csJSON(p.custom_fields, []), overrides = CS.sessions.filter(function(s){ return s.audience }).length
   var rows = [['Basics', csEsc(p.name)+' · '+((PROGRAM_TYPE_LABELS||{})[p.program_type]||p.program_type), 'basics'],
-    ['Who it\'s for', (p.registration_form_type==='adult'?'Adults':'Kids & teens (parent/guardian registers)')+(p.min_age!=null||p.max_age!=null?' · ages '+(p.min_age!=null?p.min_age:'any')+'–'+(p.max_age!=null?p.max_age:'any'):''), 'who'],
+    ['Who it\'s for', (csAudMode(p)==='mixed'?'Teens and adults, in separate sessions':p.registration_form_type==='adult'?'Adults':'Kids & teens (parent/guardian signs up)')+(p.min_age!=null||p.max_age!=null?' · ages '+(p.min_age!=null?p.min_age:'any')+'–'+(p.max_age!=null?p.max_age:'any'):''), 'who'],
     ['When', when+(p.program_location?' · '+csEsc(p.program_location):''), 'when'],
     ['Price', price, 'price'],
     ['Questions', (cf.length?cf.length+' of your own':'Standard questions')+(overrides?' · '+overrides+' date'+(overrides===1?'':'s')+' for a different group':''), 'questions']]

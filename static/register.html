@@ -1210,7 +1210,8 @@ var bundleSelected = false
 function sessionThemeHTML(s, muted){
   var h = ''
   var base = (program && (program._baseFormType || program.registration_form_type)) || 'youth'
-  if(s.audience && s.audience !== base) h += '<div style="display:inline-block;font-size:11.5px;font-weight:700;background:'+(muted?'#f3f4f6':'#fef3c7')+';color:'+(muted?'#9ca3af':'#92400e')+';border-radius:20px;padding:1px 8px;margin-top:4px">'+(s.audience==='youth'?'For kids &amp; teens: a parent or guardian registers':'For adults')+'</div>'
+  var mixed = program && program.audience_mode === 'mixed', aud = s.audience || (mixed ? 'youth' : '')
+  if(aud && (mixed || aud !== base)) h += '<div style="display:inline-block;font-size:11.5px;font-weight:700;background:'+(muted?'#f3f4f6':aud==='youth'?'#fef3c7':'#e0f2fe')+';color:'+(muted?'#9ca3af':aud==='youth'?'#92400e':'#075985')+';border-radius:20px;padding:1px 8px;margin-top:4px">'+(aud==='youth'?'For kids &amp; teens: a parent or guardian signs up':'For adults: sign yourself up')+'</div>'
   if(s.theme) h += '<div style="font-size:13px;font-weight:700;color:'+(muted?'#9ca3af':'#7c3aed')+';margin-top:3px;text-decoration:none">✦ '+escHtml(s.theme)+'</div>'
   if(s.description) h += '<div style="font-size:12.5px;color:'+(muted?'#9ca3af':'#4b5563')+';margin-top:3px;line-height:1.45;white-space:pre-line;text-decoration:none">'+escHtml(s.description)+'</div>'
   return h

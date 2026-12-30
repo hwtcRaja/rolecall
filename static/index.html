@@ -45395,7 +45395,7 @@ async function setRcReportsTo(roleId, reportsToId){
 // gets reset. (The server replaces every field on save.)
 // ═══════════════════════════════════════════════════════════════════════
 var CS = null   // {pid, p (saved program row), sessions:[], step, kind, signup, dirty}
-var CS_STEPS = [['basics','Basics'],['who','Who it\'s for'],['when','When it meets'],['price','Price & spots'],['questions','Questions'],['reg','Registration']]
+var CS_STEPS = [['basics','Basics'],['who','Who it\'s for'],['when','When it meets'],['price','Price & spots'],['pay','Payment options'],['questions','Questions'],['page','Page & photos'],['reg','Registration']]
 var CS_DAYS = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday']
 var CS_DEFAULT_LOC = 'HWTC Studio | 1220 Winter Garden Vineland Rd, Suite 108'
 
@@ -45494,15 +45494,16 @@ function csRender(){
       + '<span style="width:24px;height:24px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;flex-shrink:0;background:'+(on?'#145466':CS.done[s[0]]?'#d1fae5':'var(--bg)')+';color:'+(on?'#fff':CS.done[s[0]]?'#065f46':'var(--text-muted)')+'">'+(CS.done[s[0]] && !on ? '✓' : (i+1))+'</span>'
       + '<span style="font-size:13.5px;font-weight:'+(on?800:600)+';color:'+(on?'var(--teal-dark)':'var(--text)')+'">'+s[1]+'</span></div>'
   }).join('') + (CS.pid ? '<div style="margin-top:18px;padding:10px 12px;border-top:1px solid var(--border);font-size:12px;line-height:1.6">'
-      + '<a href="#" onclick="csOpenAdvanced();return false" style="color:var(--teal);font-weight:700">More settings</a><div style="color:var(--text-muted)">Page text &amp; photos, discount codes, deposits, sibling discount, Step Up, Square item</div>'
-      + '<a href="#" onclick="csOpenPay();return false" style="color:var(--teal);font-weight:700;display:inline-block;margin-top:8px">Instructor pay &amp; accounting</a></div>' : '')
+      + '<a href="#" onclick="csOpenPay();return false" style="color:var(--teal);font-weight:700">Instructor pay &amp; accounting</a><div style="color:var(--text-muted)">Pay rates and ELICs</div></div>' : '')
   document.getElementById('cs-back').style.visibility = idx > 0 ? 'visible' : 'hidden'
   document.getElementById('cs-next').innerHTML = idx === CS_STEPS.length-1 ? 'Save &amp; finish' : (CS.pid ? 'Save &amp; continue' : 'Create draft &amp; continue')
   document.getElementById('cs-msg').textContent = ''
   var body = document.getElementById('cs-body')
-  body.innerHTML = ({basics: csStepBasics, who: csStepWho, when: csStepWhen, price: csStepPrice, questions: csStepQuestions, reg: csStepReg})[CS.step]()
+  body.innerHTML = ({basics: csStepBasics, who: csStepWho, when: csStepWhen, price: csStepPrice, pay: csStepPay, questions: csStepQuestions, page: csStepPage, reg: csStepReg})[CS.step]()
   body.scrollTop = 0
   if(CS.step === 'when') csWhenPreview()
+  if(CS.step === 'pay'){ loadDiscountCodes(CS.pid); loadSquareCatalogItems(CS.p.square_catalog_item_id || '') }
+  if(CS.step === 'page') csPageInit()
 }
 async function csJump(step){
   if(step === CS.step) return
@@ -45554,7 +45555,7 @@ function csSettingsPayload(p){
     meeting_days: csJSON(p.meeting_days, []), meeting_start_time: csT(p.meeting_start_time), meeting_end_time: csT(p.meeting_end_time),
     single_date: csD(p.single_date), schedule_notes: p.schedule_notes || '',
     start_date: csD(p.start_date) || null, end_date: csD(p.end_date) || null, hours_store_enabled: !!p.hours_store_enabled,
-    schedule_kind: p.schedule_kind || '', audience_mode: p.audience_mode || ''
+    schedule_kind: p.schedule_kind || '', audience_mode: p.audience_mode || '', packages: csJSON(p.packages, [])
   }
 }
 function csProgramPayload(p){
@@ -45591,7 +45592,7 @@ async function csPutProgram(changes){
   if(!r || r.error){ csMsg((r && r.error) || 'Could not save', true); return false }
   await csRefreshProgram(); return true
 }
-function csSave(){ return ({basics: csSaveBasics, who: csSaveWho, when: csSaveWhen, price: csSavePrice, questions: csSaveQuestions, reg: csSaveReg})[CS.step]() }
+function csSave(){ return ({basics: csSaveBasics, who: csSaveWho, when: csSaveWhen, price: csSavePrice, pay: csSavePay, questions: csSaveQuestions, page: csSavePage, reg: csSaveReg})[CS.step]() }
 
 // ═══ Step 1: Basics ═══
 function csStepBasics(){
@@ -45769,7 +45770,7 @@ function csWhenDetail(){
   CS.blocks = CS.blocks || csInitBlocks(st, et)
   h += '<div style="margin-bottom:14px"><label style="'+CS_LBL+'">Times</label><div id="cs-blocks">'+csBlocksHTML()+'</div>'
     + '<button class="btn btn-secondary btn-sm" onclick="csBlockAdd()">+ Add another time on the same day</button>'
-    + '<div style="font-size:11.5px;color:var(--text-muted);margin-top:5px;line-height:1.45">For example Teens 7:00–8:00 and Adults 8:00–9:00. Each time becomes its own session people can pick, and each can be for a different group.</div></div>'
+    + '<div style="font-size:11.5px;color:var(--text-muted);margin-top:5px;line-height:1.45">For example Teens 7:00–8:00 (ages 13–17) and Adults 8:00–9:00 (18 and up). Each time becomes its own session people can pick, with its own group and ages. Leave ages blank to use the class\'s ages.</div></div>'
   h += '<div id="cs-preview" style="margin:4px 0 16px"></div>'
   h += csSignupChoice()
   return h
@@ -45783,12 +45784,12 @@ function csInitBlocks(st, et){
   var seen = {}, out = []
   CS.sessions.forEach(function(s){
     var k = csT(s.start_time)+'|'+csT(s.end_time)
-    if(!seen[k]){ seen[k] = {st: csT(s.start_time), et: csT(s.end_time), label: csSessPrefix(s.name), aud: {}}; out.push(seen[k]) }
+    if(!seen[k]){ seen[k] = {st: csT(s.start_time), et: csT(s.end_time), label: csSessPrefix(s.name), aud: {}, min: s.min_age == null ? '' : s.min_age, max: s.max_age == null ? '' : s.max_age}; out.push(seen[k]) }
     seen[k].aud[s.audience||''] = (seen[k].aud[s.audience||'']||0) + 1
   })
   out.forEach(function(b){ var best = '', n = -1; Object.keys(b.aud).forEach(function(a){ if(b.aud[a] > n){ n = b.aud[a]; best = a } }); b.audience = best; delete b.aud })
   out.sort(function(a,b){ return a.st.localeCompare(b.st) })
-  return out.length ? out : [{st: st || '', et: et || '', label: '', audience: ''}]
+  return out.length ? out : [{st: st || '', et: et || '', label: '', audience: '', min: '', max: ''}]
 }
 function csBlocksHTML(){
   var mixed = csAudMode() === 'mixed'
@@ -45800,6 +45801,8 @@ function csBlocksHTML(){
       + '<input type="time" value="'+csEsc(b.st)+'" oninput="CS.blocks['+i+'].st=this.value" style="'+CS_INP+';width:120px"/><span style="color:var(--text-muted)">to</span>'
       + '<input type="time" value="'+csEsc(b.et)+'" oninput="CS.blocks['+i+'].et=this.value" style="'+CS_INP+';width:120px"/>'
       + (multi ? '<select onchange="CS.blocks['+i+'].audience=this.value" style="'+CS_INP+';width:auto">'+audOpts.map(function(o){ return '<option value="'+o[0]+'"'+(((b.audience||'') || (mixed?'youth':''))===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select>'
+         + '<span style="font-size:12.5px;color:var(--text-muted)">Ages</span><input type="number" min="0" max="99" value="'+csEsc(b.min)+'" placeholder="any" title="Youngest age for this time" oninput="CS.blocks['+i+'].min=this.value" style="'+CS_INP+';width:62px;padding:9px 6px"/>'
+         + '<span style="color:var(--text-muted)">–</span><input type="number" min="0" max="99" value="'+csEsc(b.max)+'" placeholder="any" title="Oldest age for this time" oninput="CS.blocks['+i+'].max=this.value" style="'+CS_INP+';width:62px;padding:9px 6px"/>'
          + (CS.blocks.length > 1 ? '<button class="btn btn-secondary btn-sm" style="padding:3px 9px;color:#b91c1c" onclick="csBlockRemove('+i+')">Remove</button>' : '') : '')
       + '</div>'
   }).join('')
@@ -45808,7 +45811,7 @@ function csBlockAdd(){
   var last = CS.blocks[CS.blocks.length-1] || {}
   var st = last.et || '', et = ''
   if(st && last.st){ var m = (parseInt(last.et.slice(0,2))*60+parseInt(last.et.slice(3,5))) + ((parseInt(last.et.slice(0,2))*60+parseInt(last.et.slice(3,5))) - (parseInt(last.st.slice(0,2))*60+parseInt(last.st.slice(3,5)))); if(m < 24*60) et = String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0') }
-  CS.blocks.push({st: st, et: et, label: '', audience: ''})
+  CS.blocks.push({st: st, et: et, label: '', audience: '', min: '', max: ''})
   document.getElementById('cs-blocks').innerHTML = csBlocksHTML(); csWhenPreview()
 }
 function csBlockRemove(i){ CS.blocks.splice(i, 1); document.getElementById('cs-blocks').innerHTML = csBlocksHTML(); csWhenPreview() }
@@ -45884,7 +45887,8 @@ async function csSaveWhen(){
     if(bad){ csMsg('Each time needs a start and an end, and the end has to be after the start', true); return false }
     var dupe = CS.blocks.find(function(b, i){ return CS.blocks.some(function(o, j){ return j < i && o.st === b.st }) })
     if(dupe){ csMsg('Two times start at '+csFmtTime(dupe.st)+'. Give each a different start time.', true); return false }
-    st = CS.blocks[0].st; et = CS.blocks[0].et
+    // the class's own times span all of them (shown at the top of the registration page)
+    st = CS.blocks.map(function(b){ return b.st }).sort()[0]; et = CS.blocks.map(function(b){ return b.et }).sort().slice(-1)[0]
   }
   if(st && et && et <= st){ csMsg('The end time has to be after the start time', true); return false }
   if(csAudMode() === 'mixed' && ['one','ongoing','range'].indexOf(k) >= 0){ csMsg('A class with separate teen and adult sessions needs Weekly, Specific dates or time slots', true); return false }
@@ -45946,7 +45950,18 @@ async function csSaveWhen(){
       }
     }
     if(closedSkipped) toast('Skipped '+closedSkipped+' date(s) the studio is closed','info')
-    await csLoadSessions(); CS.blocks = null
+    await csLoadSessions()
+    // ages for each time (only when there are several times or groups)
+    if(blocks.length > 1 || csAudMode() === 'mixed'){
+      var num = function(v){ return v === '' || v == null ? null : parseInt(v) }
+      for(var si=0; si<CS.sessions.length; si++){
+        var ss = CS.sessions[si], bb = blocks.find(function(x){ return x.st === csT(ss.start_time) }); if(!bb) continue
+        if(num(bb.min) !== (ss.min_age == null ? null : ss.min_age) || num(bb.max) !== (ss.max_age == null ? null : ss.max_age))
+          await api('/api/programs/'+CS.pid+'/sessions/'+ss.id+'/theme','PUT',{min_age: num(bb.min), max_age: num(bb.max)})
+      }
+      await csLoadSessions()
+    }
+    CS.blocks = null
     var days = Array.from(new Set(want.map(function(x){ return CS_DAYS[(new Date(x+'T12:00:00').getDay()+6)%7] })))
     var skipped = csWantedDates().filter(function(x){ return CS.skip[x] })
     Object.assign(ch, {schedule_type: k === 'weekly' ? 'recurring' : 'date_range', meeting_days: k === 'weekly' ? days : [], start_date: want[0], end_date: want[want.length-1],
@@ -45983,12 +45998,9 @@ function csStepPrice(){
       + csField('Price per date ($)', '<input type="number" id="cs-price" min="0" step="0.01" value="'+csMoney(p.price)+'" placeholder="0 for free" style="'+CS_INP+'"/>')
       + csField('Spots per date', '<input type="number" id="cs-spots" min="1" value="'+(spotsNow==null?'':spotsNow)+'" placeholder="No limit" style="'+CS_INP+'"/>')
       + csField('Most dates per person', '<input type="number" id="cs-max" min="0" value="'+(p.max_sessions_per_reg||0)+'" style="'+CS_INP+'"/>', '0 = no limit') + '</div>'
-      + '<div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:14px">'
-      + '<label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:700;cursor:pointer"><input type="checkbox" id="cs-bundle" '+(p.bundle_enabled?'checked':'')+' onchange="document.getElementById(\'cs-bundle-f\').style.display=this.checked?\'grid\':\'none\'" style="accent-color:#145466"/> Also offer all dates as one package</label>'
-      + '<div id="cs-bundle-f" style="display:'+(p.bundle_enabled?'grid':'none')+';grid-template-columns:1fr 160px;gap:12px;margin-top:12px">'
-      + csField('Package name', csInput('cs-bundle-label', p.bundle_label && p.bundle_label!=='Book All Sessions' ? p.bundle_label : 'All dates'))
-      + csField('Package price ($)', '<input type="number" id="cs-bundle-price" min="0" step="0.01" value="'+csMoney(p.bundle_price)+'" style="'+CS_INP+'"/>')
-      + '<div style="grid-column:1/-1;font-size:11.5px;color:var(--text-muted);margin-top:-8px">Covers every date that hasn\'t happened yet. '+(CS.sessions.length?CS.sessions.length+' dates at the per-date price would be $'+((p.price||0)*CS.sessions.length/100).toFixed(2)+'.':'')+'</div></div></div>'
+      + '<div style="margin-bottom:14px"><label style="'+CS_LBL+'">Packages <span style="text-transform:none;font-weight:500">(optional)</span></label>'
+      + '<div style="font-size:12px;color:var(--text-muted);margin:-2px 0 8px;line-height:1.5">A package is a set of sessions sold together at one price, shown above the session list. For a class with teen and adult sessions, make one package for each group.</div>'
+      + '<div id="cs-pk">'+csPkRows()+'</div><button class="btn btn-secondary btn-sm" onclick="csPkAdd()">+ Add a package</button></div>'
       + (CS.sessions.some(function(s){ return s.price_override != null }) ? '<div style="font-size:12px;color:#92400e;background:#fef3c7;border-radius:8px;padding:8px 10px;margin-bottom:14px">Some dates have their own price. <a href="#" onclick="csClearDatePrices();return false" style="color:#92400e;font-weight:700">Use the price above for every date</a></div>' : '')
   } else {
     var ev = p.program_type === 'event'
@@ -45996,25 +46008,165 @@ function csStepPrice(){
       + csField(ev ? 'Price per person ($)' : 'Price for the whole '+(k==='one'?'session':'class')+' ($)', '<input type="number" id="cs-price" min="0" step="0.01" value="'+csMoney(p.price)+'" placeholder="0 for free" style="'+CS_INP+'"/>')
       + csField('Spots', '<input type="number" id="cs-cap" min="1" value="'+(p.capacity==null?'':p.capacity)+'" placeholder="No limit" style="'+CS_INP+'"/>', 'When full, new people go on the waitlist.') + '</div>'
   }
-  h += '<div style="font-size:12.5px;color:var(--text-muted);line-height:1.5;border-top:1px solid var(--border);padding-top:12px">Deposits, payment plans, sibling discounts, discount codes and Step Up are under <a href="#" onclick="csOpenAdvanced();return false" style="color:var(--teal);font-weight:700">More settings</a>.</div></div>'
+  h += '<div style="font-size:12.5px;color:var(--text-muted);line-height:1.5;border-top:1px solid var(--border);padding-top:12px">Deposits, sibling discounts, discount codes and Step Up are in the next step.</div></div>'
   return h
 }
+// ── Packages ──
+function csPkInit(){
+  if(CS.pk) return
+  var list = csJSON(CS.p.packages, [])
+  if(!list.length && CS.p.bundle_enabled && CS.p.bundle_price) list = [{id:'all', label: CS.p.bundle_label && CS.p.bundle_label !== 'Book All Sessions' ? CS.p.bundle_label : 'All sessions', price: CS.p.bundle_price, scope:'all'}]
+  CS.pk = list.map(function(x){ return {id: x.id, label: x.label, price: csMoney(x.price), scope: x.scope || 'all', session_ids: (x.session_ids||[]).slice()} })
+}
+function csPkCovered(pk){
+  var base = CS.p.registration_form_type || 'youth'
+  return CS.sessions.filter(function(s){
+    if(pk.scope === 'youth' || pk.scope === 'adult') return (s.audience || base) === pk.scope
+    if(pk.scope === 'pick') return (pk.session_ids||[]).indexOf(s.id) >= 0
+    return true
+  })
+}
+function csPkRows(){
+  csPkInit()
+  if(!CS.pk.length) return '<div style="font-size:12.5px;color:var(--text-muted);margin-bottom:8px">No packages.</div>'
+  var priceEach = csCents(csVal('cs-price')) || CS.p.price || 0
+  return CS.pk.map(function(pk, i){
+    var cov = csPkCovered(pk), each = cov.reduce(function(t, x){ return t + (x.price_override != null ? x.price_override : priceEach) }, 0)
+    return '<div style="border:1px solid var(--border);border-radius:9px;padding:10px 12px;margin-bottom:8px;background:var(--surface)">'
+      + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+      + '<input value="'+csEsc(pk.label)+'" placeholder="Name, e.g. All teen sessions" oninput="CS.pk['+i+'].label=this.value" style="'+CS_INP+';flex:2;min-width:180px;width:auto"/>'
+      + '<span style="color:var(--text-muted)">$</span><input type="number" min="0" step="0.01" value="'+csEsc(pk.price)+'" placeholder="Price" oninput="CS.pk['+i+'].price=this.value" style="'+CS_INP+';width:100px"/>'
+      + '<select onchange="CS.pk['+i+'].scope=this.value;csPkRedraw()" style="'+CS_INP+';width:auto">'+[['all','All sessions'],['youth','All kids & teens sessions'],['adult','All adult sessions'],['pick','Sessions I pick']].map(function(o){ return '<option value="'+o[0]+'"'+(pk.scope===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select>'
+      + '<button class="btn btn-secondary btn-sm" style="padding:3px 9px;color:#b91c1c" onclick="CS.pk.splice('+i+',1);csPkRedraw()">Remove</button></div>'
+      + (pk.scope === 'pick' ? '<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:8px">'+CS.sessions.map(function(x){ var on = pk.session_ids.indexOf(x.id) >= 0
+          return '<label style="display:flex;align-items:center;gap:4px;padding:3px 8px;border:1.5px solid '+(on?'#145466':'var(--border-md)')+';border-radius:6px;font-size:11.5px;cursor:pointer"><input type="checkbox" '+(on?'checked':'')+' onchange="csPkPick('+i+',\''+x.id+'\',this.checked)" style="accent-color:#145466"/>'+csSessLabel(x)+'</label>' }).join('')+'</div>' : '')
+      + '<div style="font-size:11.5px;color:var(--text-muted);margin-top:6px">Covers '+cov.length+' session'+(cov.length===1?'':'s')+(each?' · $'+csMoney(each)+' if bought one by one':'')+(cov.length?'':' · <span style="color:#b91c1c">no sessions match, so it won\'t show</span>')+'</div>'
+      + '</div>'
+  }).join('')
+}
+function csPkRedraw(){ var el = document.getElementById('cs-pk'); if(el) el.innerHTML = csPkRows() }
+function csPkAdd(){
+  csPkInit()
+  var mixed = csAudMode() === 'mixed', has = function(sc){ return CS.pk.some(function(x){ return x.scope === sc }) }
+  var scope = mixed ? (!has('youth') ? 'youth' : !has('adult') ? 'adult' : 'pick') : (has('all') ? 'pick' : 'all')
+  var label = {all:'All sessions', youth:'All teen sessions', adult:'All adult sessions', pick:''}[scope]
+  CS.pk.push({id: '', label: label, price: '', scope: scope, session_ids: []}); csPkRedraw()
+}
+function csPkPick(i, sid, on){ var pk = CS.pk[i]; pk.session_ids = pk.session_ids.filter(function(x){ return x !== sid }); if(on) pk.session_ids.push(sid); csPkRedraw() }
+
 async function csClearDatePrices(){ await api('/api/programs/'+CS.pid+'/sessions-bulk','PUT',{clear_prices: true}); await csLoadSessions(); csRender() }
 async function csSavePrice(){
   var p = CS.p, ch = {price_cents: csCents(csVal('cs-price'))}
   if(p.booking_mode){ ch.max_sessions_per_reg = parseInt(csVal('cs-max')||0) || 0 }
   else if(p.sessions_enabled){
     ch.max_sessions_per_reg = parseInt(csVal('cs-max')||0) || 0
-    ch.bundle_enabled = csChecked('cs-bundle'); ch.bundle_label = csVal('cs-bundle-label'); ch.bundle_price = csVal('cs-bundle-price')
-    if(ch.bundle_enabled && !parseFloat(ch.bundle_price)){ csMsg('Enter a package price, or untick the package', true); return false }
+    csPkInit()
+    var pks = CS.pk.filter(function(x){ return (x.label||'').trim() || x.price })
+    for(var pi=0; pi<pks.length; pi++){
+      var x = pks[pi]
+      if(!(x.label||'').trim()){ csMsg('Give each package a name', true); return false }
+      if(!(parseFloat(x.price) > 0)){ csMsg('Give "'+x.label+'" a price', true); return false }
+      if(x.scope === 'pick' && !x.session_ids.length){ csMsg('Pick the sessions "'+x.label+'" covers', true); return false }
+    }
+    ch.packages = pks.map(function(x){ return {id: x.id || Math.random().toString(36).slice(2, 10), label: x.label.trim(), price: csCents(x.price), scope: x.scope, session_ids: x.scope === 'pick' ? x.session_ids : []} })
+    // keep the older single "all dates" bundle in step, for older screens
+    var one = ch.packages.length === 1 && ch.packages[0].scope === 'all' ? ch.packages[0] : null
+    ch.bundle_enabled = !!one; ch.bundle_label = one ? one.label : (CS.p.bundle_label || ''); ch.bundle_price = one ? one.price/100 : ''
     var spots = csVal('cs-spots'), cur = CS.sessions.length ? CS.sessions[0].capacity : null
     if(String(spots||'') !== String(cur==null?'':cur)){ await api('/api/programs/'+CS.pid+'/sessions-bulk','PUT',{capacity: spots === '' ? null : parseInt(spots)}); await csLoadSessions() }
   } else {
     var cap = csVal('cs-cap'); ch.capacity = cap === '' ? null : parseInt(cap)
   }
   var ok = await csPutSettings(ch); if(!ok) return false
+  CS.pk = null
   if(p.program_type === 'event') return csPutProgram({})   // event price/spots live on the program too
   return true
+}
+
+// ═══ Payment options ═══
+function csStepPay(){
+  var p = CS.p
+  var box = function(inner){ return '<div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:12px">'+inner+'</div>' }
+  var tick = function(id, on, title, onch){ return '<label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:700;cursor:pointer"><input type="checkbox" id="'+id+'" '+(on?'checked':'')+' onchange="'+(onch||'')+'" style="accent-color:#145466"/> '+title+'</label>' }
+  var show = function(id){ return "document.getElementById('"+id+"').style.display=this.checked?'':'none'" }
+  return '<div style="max-width:660px">'
+    + box(tick('cs-dep-on', !!p.deposit_amount, 'Let people pay a deposit now and the rest later', show('cs-dep-f'))
+      + '<div id="cs-dep-f" style="display:'+(p.deposit_amount?'':'none')+';margin-top:10px">'+csField('Deposit ($)', '<input type="number" id="cs-dep" min="0" step="0.01" value="'+csMoney(p.deposit_amount)+'" style="'+CS_INP+';max-width:160px"/>')+'</div>')
+    + box(tick('cs-sib-on', !!p.sibling_discount_enabled, 'Sibling discount', "document.getElementById('cs-sib-f').style.display=this.checked?'grid':'none'")
+      + '<div style="font-size:12px;color:var(--text-muted);margin:4px 0 0 26px">Automatic discount for each additional child, no code needed.</div>'
+      + '<div id="cs-sib-f" style="display:'+(p.sibling_discount_enabled?'grid':'none')+';grid-template-columns:110px 110px 1fr;gap:10px;margin-top:10px">'
+      + csField('Amount', '<input type="number" id="cs-sib-val" min="0" value="'+(p.sibling_discount_value||'')+'" style="'+CS_INP+'"/>')
+      + csField('Type', '<select id="cs-sib-type" style="'+CS_INP+'"><option value="percent"'+(p.sibling_discount_type!=='fixed'?' selected':'')+'>% off</option><option value="fixed"'+(p.sibling_discount_type==='fixed'?' selected':'')+'>$ off</option></select>')
+      + csField('Taken off', '<select id="cs-sib-basis" style="'+CS_INP+'"><option value="per_child"'+((p.sibling_discount_basis||'per_child')!=='cart_total'?' selected':'')+'>Each additional child\'s price</option><option value="cart_total"'+(p.sibling_discount_basis==='cart_total'?' selected':'')+'>The whole total (2+ children)</option></select>')
+      + '</div>')
+    + box(tick('cs-su-on', !!p.step_up_hold_enabled, 'Allow Step Up scholarship holds', show('cs-su-f'))
+      + '<div id="cs-su-f" style="display:'+(p.step_up_hold_enabled?'':'none')+';margin-top:10px">'+csField('Days until the charge-by date', '<input type="number" id="cs-su-days" min="1" value="'+(p.step_up_hold_days||14)+'" style="'+CS_INP+';max-width:120px"/>', 'Set automatically at registration: today plus this many days.')+'</div>')
+    + box('<div style="font-weight:700;font-size:13.5px;margin-bottom:6px">Discount codes</div><div id="rs-discount-codes-list" style="margin-bottom:10px"></div>'
+      + '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">'
+      + '<input id="cs-dc-code" placeholder="CODE" style="'+CS_INP+';width:130px;text-transform:uppercase"/>'
+      + '<input id="cs-dc-val" type="number" min="1" placeholder="Amount" style="'+CS_INP+';width:90px"/>'
+      + '<select id="cs-dc-type" style="'+CS_INP+';width:auto"><option value="percent">% off</option><option value="fixed">cents off</option></select>'
+      + '<input id="cs-dc-max" type="number" min="1" placeholder="Max uses" style="'+CS_INP+';width:100px"/>'
+      + '<button class="btn btn-secondary btn-sm" onclick="csAddCode()">+ Add code</button></div>'
+      + '<div style="font-size:11.5px;color:var(--text-muted);margin-top:6px">Codes sync to Square automatically.</div>')
+    + box('<div style="font-weight:700;font-size:13.5px;margin-bottom:6px">Square item</div><select id="rs-catalog-item" style="'+CS_INP+'"><option value="">Loading...</option></select>'
+      + '<div style="font-size:11.5px;color:var(--text-muted);margin-top:6px">Which Square catalog item payments are recorded under. <a href="#" onclick="openCreateCatalogItemModal(CS.pid);return false" style="color:var(--teal);font-weight:700">Create a new item</a></div>')
+    + box(tick('cs-wl-charge', p.waitlist_auto_charge !== false, 'When someone comes off the waitlist, email them a payment link automatically')
+      + '<div style="height:8px"></div>' + tick('cs-hours', !!p.hours_store_enabled, 'List this class in the Hours Store'))
+    + '</div>'
+}
+async function csAddCode(){
+  var code = csVal('cs-dc-code').trim().toUpperCase(), val = parseInt(csVal('cs-dc-val')||0)
+  if(!code || !val){ csMsg('Enter a code and an amount', true); return }
+  var r = await api('/api/programs/'+CS.pid+'/discount-codes','POST',{code: code, discount_type: csVal('cs-dc-type'), discount_value: val, max_uses: parseInt(csVal('cs-dc-max'))||null, min_spend_cents: 0, is_sibling_discount: false})
+  if(r && r.ok){ toast('Code created','success'); ['cs-dc-code','cs-dc-val','cs-dc-max'].forEach(function(id){ document.getElementById(id).value = '' }); loadDiscountCodes(CS.pid) }
+  else csMsg((r && r.error) || 'Could not create the code', true)
+}
+async function csSavePay(){
+  var dep = csChecked('cs-dep-on') ? csCents(csVal('cs-dep')) : 0
+  if(csChecked('cs-dep-on') && !dep){ csMsg('Enter the deposit amount, or untick it', true); return false }
+  if(csChecked('cs-sib-on') && !(parseInt(csVal('cs-sib-val')) > 0)){ csMsg('Enter the sibling discount amount, or untick it', true); return false }
+  var cat = document.getElementById('rs-catalog-item')
+  return csPutSettings({deposit_amount: dep,
+    sibling_discount_enabled: csChecked('cs-sib-on'), sibling_discount_value: parseInt(csVal('cs-sib-val')||0) || 0, sibling_discount_type: csVal('cs-sib-type') || 'percent', sibling_discount_basis: csVal('cs-sib-basis') || 'per_child',
+    step_up_hold_enabled: csChecked('cs-su-on'), step_up_hold_days: parseInt(csVal('cs-su-days')||14) || 14,
+    waitlist_auto_charge: csChecked('cs-wl-charge'), hours_store_enabled: csChecked('cs-hours'),
+    square_catalog_item_id: cat && cat.options.length && cat.value !== undefined && !/Loading/.test(cat.options[0].text||'') ? (cat.value || null) : (CS.p.square_catalog_item_id || null)})
+}
+
+// ═══ Page & photos ═══
+function csStepPage(){
+  var p = CS.p, imgs = csJSON(p.program_images, [])
+  return '<div style="max-width:680px">'
+    + csField('Cover image', (imgs.length ? '<img src="'+csEsc(imgs[0])+'" alt="Cover" style="width:100%;max-height:180px;object-fit:cover;border-radius:10px;border:1px solid var(--border);margin-bottom:8px"/>' : '<div style="height:90px;border:2px dashed var(--border-md);border-radius:10px;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:13px;margin-bottom:8px">No cover image yet</div>')
+      + '<label class="btn btn-secondary btn-sm" style="cursor:pointer">'+(imgs.length?'Replace image':'Upload image')+'<input type="file" accept="image/*" onchange="csUploadCover(this)" style="display:none"/></label> <span id="cs-cover-st" style="font-size:12px;color:var(--text-muted)"></span>',
+      'Shown at the top of the registration page. JPG, PNG, GIF or WEBP.')
+    + csField('About this class', '<div id="cs-info-toolbar"><span class="ql-formats"><button class="ql-bold"></button><button class="ql-italic"></button><button class="ql-underline"></button></span><span class="ql-formats"><button class="ql-list" value="ordered"></button><button class="ql-list" value="bullet"></button></span><span class="ql-formats"><button class="ql-link"></button></span></div>'
+      + '<div id="cs-info" style="min-height:160px;background:var(--surface)"></div>', 'The longer description on the registration page: what to expect, what to bring, who teaches it.')
+    + csField('Note under the Register button (optional)', csInput('cs-note', p.registration_note, 'placeholder="e.g. Tap shoes required. Please bring water."'))
+    + '</div>'
+}
+function csPageInit(){
+  var html = CS.p.program_info || ''
+  if(window.Quill){ CS.quill = new Quill('#cs-info', {modules:{toolbar:'#cs-info-toolbar'}, theme:'snow'}); CS.quill.root.innerHTML = html }
+  else { CS.quill = null; document.getElementById('cs-info-toolbar').style.display = 'none'
+    document.getElementById('cs-info').outerHTML = '<textarea id="cs-info" rows="8" style="'+CS_INP+';resize:vertical">'+csEsc(html)+'</textarea>' }
+}
+async function csUploadCover(inp){
+  var f = inp.files[0]; if(!f) return
+  var st = document.getElementById('cs-cover-st'); st.textContent = 'Uploading...'
+  var fd = new FormData(); fd.append('file', f)
+  try{
+    var r = await fetch('/api/programs/'+CS.pid+'/upload-cover', {method:'POST', body: fd}); var d = await r.json()
+    if(!d.ok){ st.textContent = d.error || 'Upload failed'; return }
+    var keep = CS.quill ? CS.quill.root.innerHTML : csVal('cs-info'), note = csVal('cs-note')
+    await csRefreshProgram(); CS.p.program_info = keep; CS.p.registration_note = note; csRender(); toast('Cover image saved','success')
+  }catch(e){ st.textContent = 'Upload error' }
+}
+async function csSavePage(){
+  var html = CS.quill ? CS.quill.root.innerHTML : csVal('cs-info')
+  if(CS.quill && CS.quill.getText().trim() === '') html = ''
+  return csPutSettings({program_info: html, registration_note: csVal('cs-note').trim()})
 }
 
 // ═══ Step 5: Questions ═══
@@ -46035,13 +46187,15 @@ function csStepQuestions(){
     + '<button class="btn btn-secondary btn-sm" onclick="csCfAdd()">+ Add a question</button></div>'
   if(dated){
     var mixedQ = csAudMode() === 'mixed'
-    h += '<div style="border-top:1px solid var(--border);padding-top:14px"><label style="'+CS_LBL+'">'+(mixedQ?'Group for each session':'Dates for a different group')+'</label>'
-      + '<div style="font-size:12px;color:var(--text-muted);margin:-2px 0 8px;line-height:1.5">'+(mixedQ?'Set when you added the times. Change any session here.':'Normally every date follows the class ('+(ft==='youth'?'kids &amp; teens':'adults')+'). Change a date here if it\'s for a different group.')+' If someone picks any kids &amp; teens session, the form asks for a parent or guardian.</div>'
+    h += '<div style="border-top:1px solid var(--border);padding-top:14px"><label style="'+CS_LBL+'">Each session: group and ages</label>'
+      + '<div style="font-size:12px;color:var(--text-muted);margin:-2px 0 8px;line-height:1.5">'+(mixedQ?'Set when you added the times. Change any one session here.':'Normally every session follows the class ('+(ft==='youth'?'kids &amp; teens':'adults')+(CS.p.min_age!=null||CS.p.max_age!=null?', ages '+(CS.p.min_age!=null?CS.p.min_age:'any')+'–'+(CS.p.max_age!=null?CS.p.max_age:'any'):'')+'). Change one here if it\'s different.')+' Blank ages use the class\'s ages. If someone picks any kids &amp; teens session, the form asks for a parent or guardian.</div>'
       + '<div style="max-height:260px;overflow:auto;border:1px solid var(--border);border-radius:8px;background:var(--surface)">'
       + CS.sessions.map(function(s){ var a = s.audience || ''
           return '<div style="display:flex;align-items:center;gap:10px;padding:7px 10px;border-bottom:1px solid var(--border);font-size:12.5px"><div style="flex:1;min-width:0">'+csSessLabel(s)+(s.theme?' · <span style="color:#7c3aed;font-weight:600">'+csEsc(s.theme)+'</span>':'')+'</div>'
             + '<select data-sid="'+s.id+'" class="cs-aud-sel" style="padding:4px 8px;border:1.5px solid '+(a?'#7c3aed':'var(--border-md)')+';border-radius:6px;font-family:inherit;font-size:12px">'
-            + (mixedQ ? [['youth','Kids & teens'],['adult','Adults']] : [['','Same as the class'],['youth','Kids & teens'],['adult','Adults']]).map(function(o){ return '<option value="'+o[0]+'"'+((mixedQ ? (a||'youth') : a)===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select></div>' }).join('')
+            + (mixedQ ? [['youth','Kids & teens'],['adult','Adults']] : [['','Same as the class'],['youth','Kids & teens'],['adult','Adults']]).map(function(o){ return '<option value="'+o[0]+'"'+((mixedQ ? (a||'youth') : a)===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select>'
+            + '<span style="color:var(--text-muted)">Ages</span><input type="number" min="0" max="99" class="cs-sess-min" data-sid="'+s.id+'" value="'+(s.min_age==null?'':s.min_age)+'" placeholder="'+(CS.p.min_age==null?'any':CS.p.min_age)+'" style="width:56px;padding:4px 6px;border:1.5px solid var(--border-md);border-radius:6px;font-family:inherit;font-size:12px"/>'
+            + '<span style="color:var(--text-muted)">–</span><input type="number" min="0" max="99" class="cs-sess-max" data-sid="'+s.id+'" value="'+(s.max_age==null?'':s.max_age)+'" placeholder="'+(CS.p.max_age==null?'any':CS.p.max_age)+'" style="width:56px;padding:4px 6px;border:1.5px solid var(--border-md);border-radius:6px;font-family:inherit;font-size:12px"/></div>' }).join('')
       + '</div></div>'
   }
   return h + '</div>'
@@ -46082,6 +46236,16 @@ async function csSaveQuestions(){
   })
   var bad = CS.cf.find(function(f){ return f._scoped && !(f.only_sessions||[]).length && (f.name||'').trim() })
   if(bad){ csMsg('"'+bad.name+'" is set to only some dates, but no dates are ticked', true); return false }
+  // per-session ages
+  var mins = document.querySelectorAll('.cs-sess-min')
+  for(var mi=0; mi<mins.length; mi++){
+    var sidA = mins[mi].dataset.sid, sA = CS.sessions.find(function(x){ return x.id === sidA })
+    var mxEl = document.querySelector('.cs-sess-max[data-sid="'+sidA+'"]')
+    var vMin = mins[mi].value === '' ? null : parseInt(mins[mi].value), vMax = !mxEl || mxEl.value === '' ? null : parseInt(mxEl.value)
+    if(vMin != null && vMax != null && vMin > vMax){ csMsg(csSessLabel(sA)+': the first age is higher than the second', true); return false }
+    if(sA && (vMin !== (sA.min_age == null ? null : sA.min_age) || vMax !== (sA.max_age == null ? null : sA.max_age))){
+      await api('/api/programs/'+CS.pid+'/sessions/'+sidA+'/theme','PUT',{min_age: vMin, max_age: vMax}); sA.min_age = vMin; sA.max_age = vMax }
+  }
   // per-date audience
   var sels = document.querySelectorAll('.cs-aud-sel')
   for(var i=0;i<sels.length;i++){
@@ -46109,6 +46273,10 @@ function csStepReg(){
     + '<div style="font-size:12px;color:var(--text-muted);margin:-6px 0 14px">With an opening date, an Open class shows a countdown until then.</div>'
     + csField('Link', '<div style="display:flex;gap:8px;align-items:center"><span style="font-size:13px;color:var(--text-muted);white-space:nowrap">'+csEsc(location.host)+'/register/</span>'+csInput('cs-slug', p.slug || String(p.name||'').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,60), 'placeholder="saturday-acting-lab"')+'<button class="btn btn-secondary btn-sm" onclick="navigator.clipboard.writeText(\''+csEsc(url)+'\');toast(\'Link copied\',\'success\')">Copy</button></div>')
     + csField('', '<label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer"><input type="checkbox" id="cs-private" '+(p.is_private?'checked':'')+' style="accent-color:#145466"/> Private: only people with the link can see it (hidden from the class list)</label>')
+    + csField('On the registration page', '<div style="display:flex;flex-direction:column;gap:6px;font-size:13px">'
+      + '<label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" id="cs-show-cap" '+(p.show_capacity_public!==false?'checked':'')+' style="accent-color:#145466"/> Show how many spots are filled (e.g. 8 / 12)</label>'
+      + '<label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" id="cs-show-almost" '+(p.show_almost_sold_out!==false?'checked':'')+' style="accent-color:#145466"/> Show "Almost sold out" when 90% full</label>'
+      + '<label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" id="cs-show-strike" '+(p.show_sold_out_strikethrough?'checked':'')+' style="accent-color:#145466"/> Show full sessions crossed out (instead of greyed)</label></div>')
     + '<div style="border-top:1px solid var(--border);padding-top:14px"><div style="font-weight:800;font-size:13px;color:var(--teal-dark);margin-bottom:8px">Summary</div>'+csSummary()+'</div>'
     + '</div>'
 }
@@ -46118,13 +46286,16 @@ function csSummary(){
     range: 'Runs '+(p.start_date?csFmtDate(csD(p.start_date))+' – '+csFmtDate(csD(p.end_date)):''),
     slots: CS.sessions.length+' bookable slots', weekly: CS.sessions.length+' weekly dates', dates: CS.sessions.length+' dates'}[k] || ''
   if(p.meeting_start_time) when += ' · '+csFmtTime(csT(p.meeting_start_time))+(p.meeting_end_time?'–'+csFmtTime(csT(p.meeting_end_time)):'')
-  var price = p.booking_mode ? '$'+csMoney(p.price||0)+' per slot' : p.sessions_enabled ? '$'+csMoney(p.price||0)+' per date'+(p.bundle_enabled?' · '+csEsc(p.bundle_label||'All dates')+' $'+csMoney(p.bundle_price):'') : (p.price ? '$'+csMoney(p.price) : 'Free')+(p.capacity?' · '+p.capacity+' spots':'')
+  var pkSum = csJSON(p.packages, []).map(function(x){ return csEsc(x.label)+' $'+csMoney(x.price) }).join(', ') || (p.bundle_enabled ? csEsc(p.bundle_label||'All dates')+' $'+csMoney(p.bundle_price) : '')
+  var price = p.booking_mode ? '$'+csMoney(p.price||0)+' per slot' : p.sessions_enabled ? '$'+csMoney(p.price||0)+' per session'+(pkSum?' · '+pkSum:'') : (p.price ? '$'+csMoney(p.price) : 'Free')+(p.capacity?' · '+p.capacity+' spots':'')
   var cf = csJSON(p.custom_fields, []), overrides = CS.sessions.filter(function(s){ return s.audience }).length
   var rows = [['Basics', csEsc(p.name)+' · '+((PROGRAM_TYPE_LABELS||{})[p.program_type]||p.program_type), 'basics'],
     ['Who it\'s for', (csAudMode(p)==='mixed'?'Teens and adults, in separate sessions':p.registration_form_type==='adult'?'Adults':'Kids & teens (parent/guardian signs up)')+(p.min_age!=null||p.max_age!=null?' · ages '+(p.min_age!=null?p.min_age:'any')+'–'+(p.max_age!=null?p.max_age:'any'):''), 'who'],
     ['When', when+(p.program_location?' · '+csEsc(p.program_location):''), 'when'],
     ['Price', price, 'price'],
-    ['Questions', (cf.length?cf.length+' of your own':'Standard questions')+(overrides?' · '+overrides+' date'+(overrides===1?'':'s')+' for a different group':''), 'questions']]
+    ['Payments', [p.deposit_amount?'Deposit $'+csMoney(p.deposit_amount):'', p.sibling_discount_enabled?'Sibling discount':'', p.step_up_hold_enabled?'Step Up':''].filter(Boolean).join(' · ') || 'Pay in full', 'pay'],
+    ['Questions', (cf.length?cf.length+' of your own':'Standard questions')+(overrides?' · '+overrides+' session'+(overrides===1?'':'s')+' for a different group':''), 'questions'],
+    ['Page', (csJSON(p.program_images, []).length?'Cover image':'No cover image')+(p.program_info?' · description':''), 'page']]
   return '<div style="border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--surface)">'+rows.map(function(r){
     return '<div style="display:flex;gap:12px;padding:9px 12px;border-bottom:1px solid var(--border);font-size:13px;align-items:center"><div style="width:110px;color:var(--text-muted);font-weight:700;flex-shrink:0">'+r[0]+'</div><div style="flex:1">'+r[1]+'</div><a href="#" onclick="csJump(\''+r[2]+'\');return false" style="font-size:12px;color:var(--teal);font-weight:700">Edit</a></div>' }).join('')+'</div>'
 }
@@ -46135,7 +46306,8 @@ async function csSaveReg(){
     if((p.sessions_enabled) && !CS.sessions.length){ csMsg('Add dates in "When it meets" before opening registration', true); return false }
   }
   return csPutSettings({registration_status: rs, registration_open_date: csVal('cs-open-d') || null, registration_open_time: csVal('cs-open-t') || null,
-    registration_close_date: csVal('cs-close-d') || null, slug: csVal('cs-slug').trim().toLowerCase().replace(/[^a-z0-9-]/g,'-') || null, is_private: csChecked('cs-private')})
+    registration_close_date: csVal('cs-close-d') || null, slug: csVal('cs-slug').trim().toLowerCase().replace(/[^a-z0-9-]/g,'-') || null, is_private: csChecked('cs-private'),
+    show_capacity_public: csChecked('cs-show-cap'), show_almost_sold_out: csChecked('cs-show-almost'), show_sold_out_strikethrough: csChecked('cs-show-strike')})
 }
 
 </script>

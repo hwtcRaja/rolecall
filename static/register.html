@@ -407,7 +407,7 @@ function renderPage(){
     + buildScheduleHTML(program)
     + (program.program_location ? '<div style="font-size:13px;color:#6b7280;margin-bottom:8px">'+escHtml(program.program_location)+'</div>' : '')
     + capHTML
-    + (program.price?'<div class="price-tag">'+fmtPrice(program.price)+'<span> '+(program.program_type==='event'?'per person':'per participant')+'</span></div>':'<div style="margin:10px 0;font-size:14px;font-weight:700;color:#166534">Free</div>')
+    + (program.price?'<div class="price-tag">'+fmtPrice(program.price)+'<span> '+(program.program_type==='event'?'per person':(program.sessions_enabled&&!program.booking_mode)?'per session':'per participant')+'</span></div>':'<div style="margin:10px 0;font-size:14px;font-weight:700;color:#166534">Free</div>')
     + buildEventDetailsHTML(program)
     + imagesHTML
     + infoHTML
@@ -653,37 +653,28 @@ function buildRegistrationForm(formType, customFields, showCap, showAlmost){
         + calendarHTML
         + '<div id="session-total" style="display:none;margin-top:4px;padding:8px 12px;background:#f0f9ff;border-radius:8px;font-size:13px;font-weight:700;color:#0d3d4d;text-align:right"></div>'
     } else if(!allPast && !allUnavailable) {
-      // Build bundle button if enabled
+      // Packages: each covers all sessions, one group's sessions, or picked ones.
+      // A package is hidden if any session it covers is full, so nobody pays
+      // the package price for fewer sessions.
       var bundleHTML = ''
-      // The package covers every date still to come. Hide it if one of them
-      // is full, so nobody pays the package price for fewer dates.
-      var _today0 = new Date(new Date().toDateString())
-      var _upcoming = sessions.filter(function(s){ return !(s.start_date && new Date(s.start_date+'T12:00:00') < _today0) })
-      var _anyFull = _upcoming.some(function(s){ return s.capacity && (s.enrolled_count||0) >= s.capacity })
-      if(bundleEnabled && bundlePrice && _upcoming.length && !_anyFull){
-        var individualTotal = _upcoming.reduce(function(sum, s){
-          return sum + ((s.price_override !== null && s.price_override !== undefined) ? s.price_override : basePrice)
-        }, 0)
-        var savings = individualTotal - bundlePrice
-        bundleHTML = '<div id="bundle-option" style="border:2.5px solid #145466;border-radius:12px;padding:16px 18px;margin-bottom:16px;background:#f0f9fb;cursor:pointer" onclick="selectBundle()">'
-          + '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">'
-          + '<div>'
-          + '<div class="bundle-title" style="font-size:15px;font-weight:800;color:#0d3d4d">'+escHtml(bundleLabel)+'</div>'
-          + '<div style="font-size:13px;color:#145466;margin-top:2px">All '+_upcoming.length+' remaining date'+(_upcoming.length===1?'':'s')+' included</div>'
-          + (savings > 0 ? '<div style="font-size:12px;color:#16a34a;font-weight:700;margin-top:2px">Save $'+(savings/100).toFixed(2)+' vs buying individually</div>' : '')
-          + '</div>'
-          + '<div style="text-align:right">'
-          + '<div style="font-size:22px;font-weight:800;color:#145466">$'+(bundlePrice/100).toFixed(2)+'</div>'
-          + (savings > 0 ? '<div style="font-size:11px;color:#9ca3af;text-decoration:line-through">$'+(individualTotal/100).toFixed(2)+'</div>' : '')
-          + '</div>'
-          + '</div>'
-          + '</div>'
-      }
+      _pkgList = programPackages().filter(function(pk){ return pk._ids.length && !pk._full })
+      bundleHTML = _pkgList.map(function(pk, i){
+        var savings = pk._each - pk.price
+        return '<div id="pkg-'+i+'" class="pkg-option" style="border:2.5px solid #145466;border-radius:12px;padding:14px 16px;margin-bottom:10px;background:#f0f9fb;cursor:pointer" onclick="selectPackage('+i+')">'
+          + '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px"><div>'
+          + '<div class="bundle-title" style="font-size:15px;font-weight:800;color:#0d3d4d">'+escHtml(pk.label)+'</div>'
+          + '<div style="font-size:13px;color:#145466;margin-top:2px">'+pk._desc+'</div>'
+          + (savings > 0 ? '<div style="font-size:12px;color:#16a34a;font-weight:700;margin-top:2px">Save $'+(savings/100).toFixed(2)+' vs buying them one by one</div>' : '')
+          + '</div><div style="text-align:right"><div style="font-size:22px;font-weight:800;color:#145466">$'+(pk.price/100).toFixed(2)+'</div>'
+          + (savings > 0 ? '<div style="font-size:11px;color:#9ca3af;text-decoration:line-through">$'+(pk._each/100).toFixed(2)+'</div>' : '')
+          + '</div></div></div>'
+      }).join('')
 
       // Standard checkbox list
-      sessionPickerHTML = '<div class="section-divider">Choose Your Date(s)</div>'
-        + (bundleHTML ? bundleHTML + '<div style="font-size:12px;font-weight:600;color:#6b7280;margin-bottom:8px;text-align:center">— or pick individual dates below —</div>' : '<div style="font-size:13px;color:#6b7280;margin-bottom:10px">Select one or more dates. Price is per date.</div>')
-        + sessions.map(function(s){
+      var _multiPerDay = (function(){ var c = {}; return sessions.some(function(x){ var k = x.start_date||''; c[k] = (c[k]||0)+1; return k && c[k] > 1 }) })()
+      sessionPickerHTML = '<div class="section-divider">'+(_multiPerDay ? 'Choose Your Session(s)' : 'Choose Your Date(s)')+'</div>'
+        + (bundleHTML ? bundleHTML + '<div style="font-size:12px;font-weight:600;color:#6b7280;margin:4px 0 8px;text-align:center">— or pick sessions below —</div>' : '<div style="font-size:13px;color:#6b7280;margin-bottom:10px">Select one or more dates. Price is per date.</div>')
+        + sessionRowsHTML(sessions, function(s){
             var price = (s.price_override !== null && s.price_override !== undefined) ? s.price_override : basePrice
             var timeStr = (s.day_of_week ? s.day_of_week+' ' : '') + (s.start_time ? fmtTimeSess(s.start_time)+(s.end_time?' – '+fmtTimeSess(s.end_time):'') : '')
             var enrolled = s.enrolled_count || 0
@@ -700,9 +691,8 @@ function buildRegistrationForm(formType, customFields, showCap, showAlmost){
               return '<label style="display:flex;align-items:flex-start;gap:12px;padding:12px 14px;border:1.5px solid #e5e7eb;border-radius:10px;margin-bottom:8px;cursor:not-allowed;opacity:0.6" class="session-label">'
                 + '<input type="checkbox" class="session-checkbox" data-sid="'+s.id+'" data-price="'+price+'" disabled style="accent-color:#145466;width:16px;height:16px;flex-shrink:0;margin-top:2px"/>'
                 + '<div style="flex:1;text-decoration:line-through;color:#9ca3af">'
-                + '<div style="font-weight:700;font-size:14px">'+escHtml(s.name)+'</div>'
+                + '<div style="font-weight:700;font-size:14px">'+escHtml(sessTitle(s))+'</div>'
                 + sessionThemeHTML(s, true)
-                + (dateStr2 ? '<div style="font-size:12px;margin-top:2px">'+dateStr2+(timeStr?' · '+escHtml(timeStr):'')+'</div>' : (timeStr ? '<div style="font-size:12px;margin-top:2px">'+escHtml(timeStr)+'</div>' : ''))
                 + '<div style="font-size:12px;color:#dc2626;font-weight:700;margin-top:3px;text-decoration:none">Sold Out</div>'
                 + '</div>'
                 + '<div style="font-weight:700;font-size:14px;color:#9ca3af;text-decoration:line-through">$'+(price/100).toFixed(2)+'</div>'
@@ -711,9 +701,8 @@ function buildRegistrationForm(formType, customFields, showCap, showAlmost){
             return '<label style="display:flex;align-items:flex-start;gap:12px;padding:12px 14px;border:1.5px solid '+(isDisabled?'#e5e7eb':isAlmost?'#fbbf24':'#d1d5db')+';border-radius:10px;margin-bottom:8px;cursor:'+(isDisabled?'not-allowed':'pointer')+';opacity:'+(isDisabled?'0.5':'1')+';background:'+(isAlmost?'#fffbeb':'#fff')+'" class="session-label">'
               + '<input type="checkbox" class="session-checkbox" data-sid="'+s.id+'" data-price="'+price+'" '+(isDisabled?'disabled':'')+' style="accent-color:#145466;width:16px;height:16px;flex-shrink:0;margin-top:2px"/>'
               + '<div style="flex:1">'
-              + '<div style="font-weight:700;font-size:14px">'+escHtml(s.name)+(sessionAgeLabel(s)?' <span style="font-size:10px;font-weight:700;background:#ffedd5;color:#9a3412;border:1px solid #fdba74;padding:1px 7px;border-radius:20px;vertical-align:middle">'+sessionAgeLabel(s)+'</span>':'')+'</div>'
-              + (s.start_date ? '<div style="font-size:12px;color:#6b7280;margin-top:2px">'+new Date(s.start_date+'T12:00:00').toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'})+(timeStr?' · '+escHtml(timeStr):'')+'</div>' : (timeStr ? '<div style="font-size:12px;color:#6b7280;margin-top:2px">'+escHtml(timeStr)+'</div>' : ''))
-              + (s.location ? '<div style="font-size:12px;color:#6b7280">'+escHtml(s.location)+'</div>' : '')
+              + '<div style="font-weight:700;font-size:14px">'+escHtml(sessTitle(s))+(sessionAgeLabel(s)?' <span style="font-size:10px;font-weight:700;background:#ffedd5;color:#9a3412;border:1px solid #fdba74;padding:1px 7px;border-radius:20px;vertical-align:middle">'+sessionAgeLabel(s)+'</span>':'')+'</div>'
+              + (s.location && s.location !== program.program_location ? '<div style="font-size:12px;color:#6b7280">'+escHtml(s.location)+'</div>' : '')
               + sessionThemeHTML(s)
               + (isPast ? '<div style="font-size:12px;color:#9ca3af;font-weight:600;margin-top:3px">Registration closed — session date has passed</div>'
                 : cap && (showCap || isFull || (showAlmost && isAlmost)) ? '<div style="font-size:12px;margin-top:3px">'
@@ -725,7 +714,7 @@ function buildRegistrationForm(formType, customFields, showCap, showAlmost){
               + '</div>'
               + '<div style="font-weight:700;font-size:14px;color:'+(isDisabled?'#9ca3af':'#145466')+';white-space:nowrap">'+(isPast?'Passed':price > 0 ? '$'+(price/100).toFixed(2) : 'Free')+'</div>'
               + '</label>'
-          }).join('')
+          })
         + '<div id="session-age-warning" style="display:none"></div>'
         + '<div id="session-total" style="display:none;margin-top:4px;padding:8px 12px;background:#f0f9ff;border-radius:8px;font-size:13px;font-weight:700;color:#0d3d4d;text-align:right"></div>'
     }
@@ -1111,7 +1100,7 @@ document.addEventListener('change', function(e){
   if(e.target && e.target.classList.contains('session-checkbox')){
     // unticking a date while the all-dates package is on means they want
     // to pick dates themselves: drop the package, keep the other ticks
-    if(bundleSelected && !e.target.checked){ bundleSelected = false; paintBundle() }
+    if(bundleSelected && !e.target.checked){ bundleSelected = false; activePackage = null; paintBundle() }
     updateSessionPicker()
     checkAgeMismatch()
   }
@@ -1206,6 +1195,43 @@ function addSiblingBlock(){
 
 var bundleSelected = false
 
+// ── Session list: sessions grouped under their date ──
+// Names made by the class setup look like "Teens · Saturday, January 16 · 7:00 PM – 8:00 PM";
+// the date goes in a heading, and each row shows its label and time.
+var _WDAYS = /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),/
+function _fmtT(t){ if(!t) return ''; var pp = String(t).split(':'), h = parseInt(pp[0]), m = pp[1]; return ((h%12)||12)+(m && m !== '00' ? ':'+m : '')+(h>=12?' PM':' AM') }
+function sessLabelPart(s){ return String(s.name||'').split(' · ').filter(function(x){ return !_WDAYS.test(x) && !/\d{1,2}:\d{2}\s?[AP]M/.test(x) }).join(' · ') }
+function sessTimeStr(s){
+  if(!s.start_time) return ''
+  var a = _fmtT(s.start_time), b = _fmtT(s.end_time)
+  if(b && a.slice(-2) === b.slice(-2)) a = a.slice(0, -3)   // 7:00 – 8:00 PM
+  return a + (b ? ' – ' + b : '')
+}
+var _sessGrouped = false
+function sessTitle(s){
+  var label = sessLabelPart(s), time = sessTimeStr(s)
+  if(!s.start_date) return s.name || label || time
+  if(_sessGrouped) return (label ? label + ' · ' : '') + (time || '')
+  var d = new Date(s.start_date+'T12:00:00').toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'})
+  return (label ? label + ' · ' : '') + d + (time ? ' · ' + time : '')
+}
+function sessionRowsHTML(list, rowFn){
+  var byDate = {}
+  list.forEach(function(s){ var k = s.start_date || ''; byDate[k] = (byDate[k]||0) + 1 })
+  _sessGrouped = Object.keys(byDate).some(function(k){ return k && byDate[k] > 1 })
+  if(!_sessGrouped) return list.map(rowFn).join('')
+  var out = '', last = null
+  list.slice().sort(function(a,b){ return ((a.start_date||'9')+(a.start_time||'')).localeCompare((b.start_date||'9')+(b.start_time||'')) }).forEach(function(s){
+    var k = s.start_date || ''
+    if(k !== last){
+      out += '<div style="font-size:13px;font-weight:800;color:#0d3d4d;margin:'+(last===null?'4':'14')+'px 0 6px">'+(k ? new Date(k+'T12:00:00').toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'}) : 'Other times')+'</div>'
+      last = k
+    }
+    out += rowFn(s)
+  })
+  return out
+}
+
 // A date's theme ("Superhero Day") and description, under its name
 function sessionThemeHTML(s, muted){
   var h = ''
@@ -1218,6 +1244,12 @@ function sessionThemeHTML(s, muted){
 }
 
 function paintBundle(){
+  document.querySelectorAll('.pkg-option').forEach(function(el){
+    var i = parseInt(el.id.replace('pkg-','')), pk = _pkgList[i], on = !!(activePackage && pk && activePackage.id === pk.id && activePackage.label === pk.label)
+    el.style.border = on ? '2.5px solid #16a34a' : '2.5px solid #145466'
+    el.style.background = on ? '#f0fdf4' : '#f0f9fb'
+    var t = el.querySelector('.bundle-title'); if(t && pk) t.textContent = pk.label + (on ? ' ✓ Selected' : '')
+  })
   var bundleEl = document.getElementById('bundle-option')
   if(bundleEl){
     bundleEl.style.border = bundleSelected ? '2.5px solid #16a34a' : '2.5px solid #145466'
@@ -1230,6 +1262,41 @@ function paintBundle(){
   if(paySection && program) paySection.innerHTML = buildPaymentOptions(program)
 }
 
+var _pkgList = [], activePackage = null
+// Packages for this class. Older classes have a single "all dates" bundle.
+function programPackages(){
+  var list = []
+  try{ list = typeof program.packages === 'string' ? JSON.parse(program.packages||'[]') : (program.packages||[]) }catch(e){ list = [] }
+  if(!list.length && program.bundle_enabled && program.bundle_price) list = [{id:'', label: program.bundle_label || 'All dates', price: program.bundle_price, scope:'all'}]
+  var base = program._baseFormType || program.registration_form_type || 'youth'
+  var today0 = new Date(new Date().toDateString())
+  var basePrice = program.price || 0
+  var upcoming = (program._sessions||[]).filter(function(s){ return !(s.start_date && new Date(s.start_date+'T12:00:00') < today0) })
+  return list.map(function(pk){
+    var cov = upcoming.filter(function(s){
+      if(pk.scope === 'youth' || pk.scope === 'adult') return (s.audience || base) === pk.scope
+      if(pk.scope === 'pick') return (pk.session_ids||[]).indexOf(s.id) >= 0
+      return true
+    })
+    var each = cov.reduce(function(t, s){ return t + ((s.price_override != null) ? s.price_override : basePrice) }, 0)
+    var desc = pk.scope === 'youth' ? 'All '+cov.length+' kids &amp; teens session'+(cov.length===1?'':'s')
+      : pk.scope === 'adult' ? 'All '+cov.length+' adult session'+(cov.length===1?'':'s')
+      : pk.scope === 'pick' ? cov.length+' session'+(cov.length===1?'':'s')+' included'
+      : 'All '+cov.length+' remaining session'+(cov.length===1?'':'s')
+    return Object.assign({}, pk, {_ids: cov.map(function(s){ return s.id }), _full: cov.some(function(s){ return s.capacity && (s.enrolled_count||0) >= s.capacity }), _each: each, _desc: desc})
+  })
+}
+function selectPackage(i){
+  var pk = _pkgList[i]
+  activePackage = (activePackage && pk && activePackage.id === pk.id && activePackage.label === pk.label) ? null : pk
+  bundleSelected = !!activePackage
+  if(activePackage){ program.bundle_enabled = true; program.bundle_price = activePackage.price; program.bundle_label = activePackage.label }
+  document.querySelectorAll('.session-checkbox:not([disabled])').forEach(function(cb){
+    cb.checked = !!activePackage && activePackage._ids.indexOf(cb.dataset.sid) >= 0
+  })
+  paintBundle()
+  updateSessionPicker()
+}
 function selectBundle(){
   bundleSelected = !bundleSelected
   var bundleEl = document.getElementById('bundle-option')
@@ -1526,6 +1593,7 @@ async function submitRegistration(){
     reviewed_fields: getReviewedFields(),
     session_ids: selectedSessionIds,
     is_bundle: bundleSelected && !!(program.bundle_enabled),
+    package_id: (bundleSelected && activePackage) ? (activePackage.id || null) : null,
     bundle_price_override: (bundleSelected && program.bundle_price) ? program.bundle_price : null,
     discount_code: (_promoResult && _promoResult.valid) ? (_promoResult._code||'') : '',
     payment_type: paymentType,
@@ -1752,7 +1820,7 @@ function updateSessionPicker(){
   // If bundle is selected, use all available session IDs at bundle price
   if(bundleSelected && program.bundle_enabled && program.bundle_price){
     document.querySelectorAll('.session-checkbox:not([disabled])').forEach(function(cb){
-      selectedSessionIds.push(cb.dataset.sid)
+      if(!activePackage || activePackage._ids.indexOf(cb.dataset.sid) >= 0) selectedSessionIds.push(cb.dataset.sid)
     })
     total = program.bundle_price
   } else {
@@ -1804,7 +1872,7 @@ function updateSessionPicker(){
       var bundleLabel = (bundleSelected && program.bundle_enabled) ? (program.bundle_label||'Bundle') : null
       totalEl.textContent = bundleLabel
         ? bundleLabel + ' — $'+(displayTotal/100).toFixed(2)
-        : selectedSessionIds.length+' '+(isBookingMode?'slot':'date')+(selectedSessionIds.length===1?'':'s')+' selected'+(displayTotal>0?' — $'+(displayTotal/100).toFixed(2)+'/person':'')
+        : selectedSessionIds.length+' '+(isBookingMode?'slot':_sessGrouped?'session':'date')+(selectedSessionIds.length===1?'':'s')+' selected'+(displayTotal>0?' — $'+(displayTotal/100).toFixed(2)+'/person':'')
     } else {
       totalEl.style.display = 'none'
     }
@@ -1989,6 +2057,7 @@ function collectFormData(){
     siblings: getSiblings(),
     session_ids: selectedSessionIds,
     is_bundle: bundleSelected && !!(program.bundle_enabled),
+    package_id: (bundleSelected && activePackage) ? (activePackage.id || null) : null,
     bundle_price_override: (bundleSelected && program.bundle_price) ? program.bundle_price : null,
     promo_code: (_promoResult && _promoResult.valid) ? (_promoResult._code||'') : '',
     payment_type: (document.querySelector('input[name="payment-type"]:checked')||{}).value||'full',

@@ -28091,6 +28091,78 @@ async function unenrollFromProgram(enrollmentId, programId, name, btn){
  renderYouthProgramsPage()
 }
 
+// ── Instructor edit: description and room setup only ──
+// Name, type, dates, status, pay and who teaches it are set by staff (the
+// server ignores anything else an instructor sends).
+function openInstructorProgramEdit(pid){
+ var p = allPrograms.find(function(x){ return x.id === pid }) || {}
+ document.getElementById('ipe-overlay')?.remove()
+ var o = document.createElement('div'); o.id = 'ipe-overlay'
+ o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:10000;display:flex;align-items:center;justify-content:center;padding:20px'
+ var inp = 'width:100%;padding:9px 12px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13.5px;box-sizing:border-box;resize:vertical'
+ o.innerHTML = '<div style="background:var(--surface);border-radius:var(--radius-lg);width:100%;max-width:520px;box-shadow:var(--shadow-lg)">'
+   + '<div style="padding:16px 20px;border-bottom:1px solid var(--border)"><div style="font-size:15px;font-weight:800">Edit '+escHtml(p.name||'class')+'</div></div>'
+   + '<div style="padding:16px 20px">'
+   + '<label style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin-bottom:5px">Description</label>'
+   + '<textarea id="ipe-desc" rows="5" style="'+inp+'">'+escHtml(p.description||'')+'</textarea>'
+   + '<label style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:var(--text-muted);display:block;margin:14px 0 5px">Room setup needs</label>'
+   + '<textarea id="ipe-setup" rows="3" placeholder="e.g. Chairs in a semicircle, piano uncovered, mirrors open" style="'+inp+'">'+escHtml(p.setup_needs||'')+'</textarea>'
+   + '<div style="font-size:12px;color:var(--text-muted);margin-top:10px;line-height:1.5">The class name, dates, times, price and who teaches it are set by staff. Ask an admin if one of those needs to change.</div></div>'
+   + '<div style="padding:12px 20px;border-top:1px solid var(--border);display:flex;gap:8px;justify-content:flex-end"><button class="btn btn-secondary" onclick="document.getElementById(\'ipe-overlay\').remove()">Cancel</button><button class="btn btn-primary" onclick="saveInstructorProgramEdit(\''+pid+'\')">Save</button></div></div>'
+ o.addEventListener('click', function(e){ if(e.target === o) o.remove() })
+ document.body.appendChild(o)
+}
+async function saveInstructorProgramEdit(pid){
+ var r = await api('/api/youth-programs/'+pid, 'PUT', {description: document.getElementById('ipe-desc').value, setup_needs: document.getElementById('ipe-setup').value})
+ if(!r || r.error){ toast((r && r.error) || 'Could not save', 'error'); return }
+ allPrograms = allPrograms.map(function(x){ return x.id === pid ? Object.assign({}, x, r) : x })
+ document.getElementById('ipe-overlay')?.remove(); toast('Saved', 'success'); openProgramDetail(pid)
+}
+
+// ── Class dates (instructor view of a class with set dates) ──
+// Dates are planned by staff in the class setup; instructors see them with
+// who's registered, and can give a date a theme. Only bookable-slot classes
+// (private lessons) let instructors add their own open times.
+async function openClassDatesView(pid){
+ var prog = (typeof allPrograms !== 'undefined' && allPrograms.find(function(x){ return x.id === pid })) || {}
+ var list = await api('/api/programs/'+pid+'/sessions'); list = Array.isArray(list) ? list : []
+ list.sort(function(a,b){ return ((a.start_date||'')+(a.start_time||'')).localeCompare((b.start_date||'')+(b.start_time||'')) })
+ var t = function(x){ if(!x) return ''; var h = parseInt(x.slice(0,2)), m = x.slice(3,5); return ((h%12)||12)+(m!=='00'?':'+m:'')+(h>=12?' PM':' AM') }
+ var today = todayLocalISO()
+ var body = ''
+ if(list.length){
+   var last = null
+   list.forEach(function(sx){
+     var d = String(sx.start_date||'').slice(0,10)
+     if(d !== last){ body += '<div style="font-size:12.5px;font-weight:800;color:var(--teal-dark);margin:'+(last===null?'0':'12px')+' 0 6px">'+(d ? new Date(d+'T12:00:00').toLocaleDateString('en-US',{weekday:'long',month:'long',day:'numeric'}) : 'No date')+(d && d < today ? ' <span style="font-weight:600;color:var(--text-muted)">(past)</span>' : '')+'</div>'; last = d }
+     var label = String(sx.name||'').split(' · ').filter(function(x){ return !/^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),/.test(x) && !/\d{1,2}:\d{2}\s?[AP]M/.test(x) }).join(' · ')
+     body += '<div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;background:var(--surface)">'
+       + '<div style="flex:1;min-width:0"><div style="font-size:13px;font-weight:700">'+(label ? escHtml(label)+' · ' : '')+t(String(sx.start_time||'').slice(0,5))+(sx.end_time?' – '+t(String(sx.end_time).slice(0,5)):'')+'</div>'
+       + '<input value="'+escHtml(sx.theme||'')+'" placeholder="Theme (optional)" data-sid="'+sx.id+'" class="cdv-theme" style="margin-top:5px;width:100%;padding:4px 8px;border:1.5px solid var(--border-md);border-radius:6px;font-family:inherit;font-size:12px;box-sizing:border-box"/></div>'
+       + '<div style="font-size:12px;color:var(--text-muted);white-space:nowrap">'+(sx.enrolled_count||0)+(sx.capacity?' / '+sx.capacity:'')+' registered</div></div>'
+   })
+ } else {
+   body = '<div style="font-size:13px;color:var(--text-muted)">'+(prog.start_date ? 'Runs '+formatDate(String(prog.start_date).slice(0,10))+(prog.end_date && prog.end_date !== prog.start_date ? ' – '+formatDate(String(prog.end_date).slice(0,10)) : '')+(prog.meeting_start_time?' · '+t(String(prog.meeting_start_time).slice(0,5))+(prog.meeting_end_time?' – '+t(String(prog.meeting_end_time).slice(0,5)):''):'') : 'No dates set yet.')+'</div>'
+ }
+ document.getElementById('cdv-overlay')?.remove()
+ var o = document.createElement('div'); o.id = 'cdv-overlay'
+ o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:10000;display:flex;align-items:center;justify-content:center;padding:20px'
+ o.innerHTML = '<div style="background:var(--bg);border-radius:var(--radius-lg);width:100%;max-width:520px;max-height:88vh;display:flex;flex-direction:column;box-shadow:var(--shadow-lg)">'
+   + '<div style="padding:16px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;background:var(--surface);border-radius:var(--radius-lg) var(--radius-lg) 0 0"><div style="flex:1"><div style="font-size:15px;font-weight:800">Class dates</div><div style="font-size:12px;color:var(--text-muted)">'+escHtml(prog.name||'')+'</div></div>'
+   + '<button onclick="document.getElementById(\'cdv-overlay\').remove()" style="background:none;border:none;font-size:22px;cursor:pointer;color:var(--text-muted)">×</button></div>'
+   + '<div style="padding:14px 20px;overflow-y:auto">'+body+'</div>'
+   + '<div style="padding:10px 20px;border-top:1px solid var(--border);font-size:11.5px;color:var(--text-muted);background:var(--surface);border-radius:0 0 var(--radius-lg) var(--radius-lg)">Dates and times are set by staff. Ask an admin if one needs to change. Themes save when you click away.</div></div>'
+ o.addEventListener('click', function(e){ if(e.target === o) o.remove() })
+ document.body.appendChild(o)
+ o.querySelectorAll('.cdv-theme').forEach(function(inp){
+   inp.addEventListener('keydown', function(e){ if(e.key === 'Enter'){ e.preventDefault(); inp.blur() } })
+   inp.addEventListener('change', async function(){
+     var r = await api('/api/programs/'+pid+'/sessions/'+inp.dataset.sid+'/theme','PUT',{theme: inp.value})
+     if(r && r.ok){ inp.style.borderColor = '#16a34a'; setTimeout(function(){ inp.style.borderColor = '' }, 1200) } else toast((r&&r.error)||'Could not save','error')
+   })
+ })
+}
+
 // ── Manage Availability (instructor-facing, deliberately simple) ──────
 // A separate, much smaller tool than the admin Sessions panel (Add Single
 // Session / Generate Slots / Import from Calendar) — instructors don't
@@ -28706,12 +28778,13 @@ async function loadInstructorDashboard(){
    + '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px">'
    + programs.map(function(p){
        return '<div style="border:1.5px solid var(--border);border-radius:10px;padding:14px">'
-         + '<div onclick="openProgramDetail(\''+p.id+'\')" style="cursor:pointer;margin-bottom:'+(p.sessions_enabled?'10px':'0')+'">'
+         + '<div onclick="openProgramDetail(\''+p.id+'\')" style="cursor:pointer;margin-bottom:'+(p.booking_mode||p.sessions_enabled||p.start_date?'10px':'0')+'">'
          + '<div style="font-size:13.5px;font-weight:700;margin-bottom:4px">'+escHtml(p.name)+'</div>'
          + '<div style="font-size:11.5px;color:var(--text-muted)">'+(p.registrant_count||0)+' registered'+(p.status?' · '+escHtml(p.status):'')+'</div>'
          + '</div>'
          + (p.booking_mode ? '<button class="btn btn-secondary btn-sm" style="width:100%;font-size:11.5px" onclick="event.stopPropagation();openAvailabilityPlanner(\''+p.id+'\')">+ Add open times</button>'
-            : p.sessions_enabled ? '<button class="btn btn-secondary btn-sm" style="width:100%;font-size:11.5px" onclick="event.stopPropagation();openManageAvailability(\''+p.id+'\',\''+escHtml(p.name).replace(/'/g,"\\'")+'\')"> Manage Availability</button>' : '')
+            // a class with set dates: staff plan the dates; the instructor sees them (and can add themes)
+            : (p.sessions_enabled || p.start_date) ? '<button class="btn btn-secondary btn-sm" style="width:100%;font-size:11.5px" onclick="event.stopPropagation();openClassDatesView(\''+p.id+'\')">Class dates</button>' : '')
          + '</div>'
      }).join('')
    + '</div></div>'
@@ -28966,7 +29039,7 @@ async function openProgramDetail(programId){
  ? {label:'Unarchive', onclick:"unarchiveProgram('"+programId+"')"}
  : {label:'Archive', onclick:"archiveProgram('"+programId+"')", danger:true})
  ].filter(Boolean) : (isInstructor ? [
- {label:'Edit', onclick:"openEditProgramModal('"+programId+"')"}
+ {label:'Edit description', onclick:"openInstructorProgramEdit('"+programId+"')"}
  ] : [])
  })
 

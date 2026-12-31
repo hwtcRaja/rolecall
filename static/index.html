@@ -1996,11 +1996,13 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
  <button onclick="switchBoardTab('meetings')" id="btab-meetings" style="padding:10px 18px;background:none;border:none;border-bottom:2.5px solid transparent;margin-bottom:-2px;font-family:inherit;font-size:13px;font-weight:600;color:var(--text-muted);cursor:pointer">Meetings</button>
  <button onclick="switchBoardTab('schedule')" id="btab-schedule" style="padding:10px 18px;background:none;border:none;border-bottom:2.5px solid transparent;margin-bottom:-2px;font-family:inherit;font-size:13px;font-weight:600;color:var(--text-muted);cursor:pointer">Find Best Time</button>
  <button onclick="switchBoardTab('applications')" id="btab-applications" style="padding:10px 18px;background:none;border:none;border-bottom:2.5px solid transparent;margin-bottom:-2px;font-family:inherit;font-size:13px;font-weight:600;color:var(--text-muted);cursor:pointer">Applications<span id="btab-app-badge" style="display:none;margin-left:6px;background:var(--red);color:#fff;font-size:10px;font-weight:700;border-radius:10px;padding:1px 6px"></span></button>
+ <button onclick="switchBoardTab('onboarding')" id="btab-onboarding" style="padding:10px 18px;background:none;border:none;border-bottom:2.5px solid transparent;margin-bottom:-2px;font-family:inherit;font-size:13px;font-weight:600;color:var(--text-muted);cursor:pointer">Onboarding</button>
  </div>
  <div id="btab-panel-members"></div>
  <div id="btab-panel-officers" style="display:none"></div>
  <div id="btab-panel-meetings" style="display:none"></div>
  <div id="btab-panel-schedule" style="display:none"></div>
+ <div id="btab-panel-onboarding" style="display:none"></div>
  <div id="btab-panel-applications" style="display:none"></div>
  </div>
  </section>
@@ -4905,6 +4907,9 @@ async function loginSuccess(user){
  if(hashPage.indexOf('/') > 0){ hashSub = hashPage.split('/')[1]; hashPage = hashPage.split('/')[0] }
   if(hashPage && document.getElementById('page-'+hashPage)){
   navTo(hashPage)
+  if(hashPage === 'board' && hashSub){
+   setTimeout(function(){ try { switchBoardTab(hashSub) } catch(e){} }, 400)
+  }
   if(hashPage === 'marquee' && hashSub){
    // e.g. #marquee/boxoffice from a Slack alert
    setTimeout(function(){ var b = document.querySelector('.marquee-tab[data-tab="'+hashSub+'"]'); if(b) b.click() }, 150)
@@ -8757,7 +8762,7 @@ async function loadBoardPage(){
 
 function switchBoardTab(tab){
  _boardTab = tab
- ;['members','officers','meetings','schedule','applications'].forEach(function(t){
+ ;['members','officers','meetings','schedule','applications','onboarding'].forEach(function(t){
  var btn=document.getElementById('btab-'+t), panel=document.getElementById('btab-panel-'+t)
  if(btn){ btn.style.borderBottomColor=t===tab?'var(--teal)':'transparent'; btn.style.color=t===tab?'var(--teal)':'var(--text-muted)' }
  if(panel) panel.style.display=t===tab?'':'none'
@@ -8771,6 +8776,7 @@ function renderBoardTab(tab){
  else if(tab==='meetings') renderBoardMeetings()
  else if(tab==='schedule') renderBoardScheduler()
  else if(tab==='applications') renderBoardApplicationsTab()
+ else if(tab==='onboarding') renderBoardOnboarding()
 }
 
 function renderBoardMembers(){
@@ -10857,6 +10863,8 @@ async function saveBoardMember(){
  if(res&&res.error){toast(res.error,'error');return}
  closeModal('modal-board-member'); toast(id?'Member updated!':'Member added!')
  await loadBoardPage()
+ // a new member: offer to start their onboarding right away
+ if(!id && res && res.id && (res.status||'active')==='active') obAskStart(res.id)
 }
 
 function openNominationModal(memberId){
@@ -41751,33 +41759,6 @@ function auditLine(created_at, created_by_name, updated_at, updated_by_name){
 <script src="https://cdn.quilljs.com/1.3.7/quill.min.js"></script>
 <script src="https://unpkg.com/lucide@0.427.0/dist/umd/lucide.min.js" onerror="window._lucideFailed=true" onload="if(window._currentNavIcons)applyNavIcons(window._currentNavIcons)"></script>
 <!-- ═══════════════ TICKETING UI (Phase 1) — modals + logic ═══════════════ -->
-<div class="modal-overlay" id="modal-tk-copy">
-  <div class="modal">
-    <div class="modal-header">
-      <div class="modal-title">Copy Performance</div>
-      <button class="modal-close" onclick="closeModal('modal-tk-copy')">×</button>
-    </div>
-    <div class="modal-body">
-      <input type="hidden" id="tk-copy-pid"/>
-      <input type="hidden" id="tk-copy-fid"/>
-      <div id="tk-copy-src" style="font-size:13px;color:var(--text-muted);margin-bottom:12px"></div>
-      <div style="font-size:13px;margin-bottom:8px">Copies get the same venue, seating, notes, rush setting and ticket types. Each one starts as a <b>Draft</b>. Doors and sales close move with the new time; sales open stays the same.</div>
-      <div id="tk-copy-rows"></div>
-      <button class="btn btn-secondary btn-sm" onclick="tkCopyAddRow()" style="margin:4px 0 12px">+ Add another date</button>
-      <div class="form-group" id="tk-copy-holds-wrap">
-        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
-          <input type="checkbox" id="tk-copy-holds" style="width:auto"/>
-          Also copy held seats (house seats, staff holds)
-        </label>
-      </div>
-    </div>
-    <div class="modal-footer">
-      <button class="btn btn-secondary" onclick="closeModal('modal-tk-copy')">Cancel</button>
-      <button class="btn btn-primary" id="tk-copy-save" onclick="tkSaveCopy()">Copy</button>
-    </div>
-  </div>
-</div>
-
 <div class="modal-overlay" id="modal-tk-perf">
   <div class="modal">
     <div class="modal-header">
@@ -42005,7 +41986,6 @@ async function loadTicketsTab(pid){
       +     '<div style="display:flex;flex-direction:column;gap:6px;align-items:stretch;min-width:130px">'
       +       '<button class="btn btn-secondary btn-sm" onclick="openPerfTicketTypesToggle(\''+p.id+'\',\''+escHtml((p.name||tkFmtDate(p.performance_date))).replace(/'/g,"\\'")+'\')">Ticket Types</button>'
       +       '<button class="btn btn-secondary btn-sm" onclick="ticketPerfModal(\''+pid+'\',\''+p.id+'\')">Edit</button>'
-      +       '<button class="btn btn-secondary btn-sm" onclick="tkCopyPerfModal(\''+pid+'\',\''+p.id+'\')">Copy</button>'
       +       (p.reserved_seating && p.seat_map_id ? '<button class="btn btn-secondary btn-sm" onclick="openLiveSeatMap(\''+p.id+'\')">Live Seat Map</button>'
                + '<button class="btn btn-secondary btn-sm" onclick="openStaffSeatHolds(\''+p.id+'\')">Hold / Book Seats</button>' : '')
       +       (p.status==='on_sale'
@@ -43533,63 +43513,6 @@ async function tkSetStatus(perfId, status, pid){
   if(res && res.error){ toast(res.error,'error'); return; }
   toast('Status updated','success');
   loadTicketsTab(pid);
-}
-
-var _tkCopySrc = null
-async function tkCopyPerfModal(pid, perfId){
-  var perfs = await api('/api/productions/'+pid+'/performances')
-  var p = (perfs||[]).find(function(x){ return x.id===perfId })
-  if(!p){ toast('Performance not found','error'); return }
-  _tkCopySrc = p
-  document.getElementById('tk-copy-pid').value = pid
-  document.getElementById('tk-copy-fid').value = perfId
-  document.getElementById('tk-copy-src').innerHTML = 'Copying <b>'+escHtml(p.name||'Performance')+'</b> · '+escHtml(tkFmtDate(p.performance_date))+(p.performance_time?' · '+escHtml(p.performance_time):'')+' · '+escHtml(p.venue_name||'No venue')
-  document.getElementById('tk-copy-holds').checked = false
-  document.getElementById('tk-copy-holds-wrap').style.display = (p.reserved_seating && p.seat_map_id) ? '' : 'none'
-  document.getElementById('tk-copy-rows').innerHTML = ''
-  // Start with the next day at the same time
-  var next = ''
-  try { var dt = new Date(String(p.performance_date).slice(0,10)+'T12:00:00'); dt.setDate(dt.getDate()+1); next = dt.toISOString().slice(0,10) } catch(e){}
-  tkCopyAddRow(next, p.performance_time||'')
-  openModal('modal-tk-copy')
-}
-function tkCopyAddRow(date, time){
-  var rows = document.getElementById('tk-copy-rows')
-  if(rows.children.length >= 30){ toast('Up to 30 dates at a time','info'); return }
-  var last = rows.lastElementChild
-  if(date === undefined && last){
-    // default the new row to a day after the last one, same time
-    var ld = last.querySelector('.tk-copy-date').value, lt = last.querySelector('.tk-copy-time').value
-    try { var dt = new Date(ld+'T12:00:00'); dt.setDate(dt.getDate()+1); date = ld ? dt.toISOString().slice(0,10) : '' } catch(e){ date = '' }
-    time = lt
-  }
-  var div = document.createElement('div')
-  div.className = 'form-row'
-  div.style.alignItems = 'flex-end'
-  div.innerHTML = '<div class="form-group"><label>Date *</label><input type="date" class="tk-copy-date" value="'+(date||'')+'"/></div>'
-    + '<div class="form-group"><label>Curtain Time</label><input type="time" class="tk-copy-time" value="'+((time||'').slice(0,5))+'"/></div>'
-    + '<div class="form-group"><label>Label (optional)</label><input type="text" class="tk-copy-name" placeholder="e.g. Matinee"/></div>'
-    + '<div class="form-group" style="flex:0 0 auto"><button class="btn btn-secondary btn-sm" title="Remove" onclick="this.closest(\'.form-row\').remove()">×</button></div>'
-  rows.appendChild(div)
-}
-async function tkSaveCopy(){
-  var pid = document.getElementById('tk-copy-pid').value, fid = document.getElementById('tk-copy-fid').value
-  var dates = Array.prototype.map.call(document.querySelectorAll('#tk-copy-rows .form-row'), function(r){
-    return { performance_date: r.querySelector('.tk-copy-date').value,
-             performance_time: r.querySelector('.tk-copy-time').value,
-             name: r.querySelector('.tk-copy-name').value.trim() }
-  }).filter(function(x){ return x.performance_date })
-  if(!dates.length){ toast('Pick at least one date','error'); return }
-  var src = _tkCopySrc || {}
-  var dup = dates.find(function(x){ return x.performance_date === String(src.performance_date||'').slice(0,10) && (x.performance_time||'').slice(0,5) === String(src.performance_time||'').slice(0,5) })
-  if(dup && !confirm('One copy has the same date and time as the original. Copy anyway?')) return
-  var btn = document.getElementById('tk-copy-save'); btn.disabled = true
-  var res = await api('/api/performances/'+fid+'/copy', 'POST', {dates: dates, copy_seat_blocks: document.getElementById('tk-copy-holds').checked})
-  btn.disabled = false
-  if(!res || res.error){ toast((res && res.error) || 'Could not copy','error'); return }
-  toast('Copied to '+res.created.length+' date'+(res.created.length===1?'':'s')+' (drafts)','success')
-  closeModal('modal-tk-copy')
-  loadTicketsTab(pid)
 }
 
 async function tkDeletePerf(perfId, pid){
@@ -46466,6 +46389,335 @@ async function csSaveReg(){
   return csPutSettings({registration_status: rs, registration_open_date: csVal('cs-open-d') || null, registration_open_time: csVal('cs-open-t') || null,
     registration_close_date: csVal('cs-close-d') || null, slug: csVal('cs-slug').trim().toLowerCase().replace(/[^a-z0-9-]/g,'-') || null, is_private: csChecked('cs-private'),
     show_capacity_public: csChecked('cs-show-cap'), show_almost_sold_out: csChecked('cs-show-almost'), show_sold_out_strikethrough: csChecked('cs-show-strike')})
+}
+
+</script>
+<script>
+// ══ Board onboarding (Board → Onboarding tab) ══════════════════════════════
+// Starting onboarding gives a new board member one personal link with welcome
+// pages, the agreement to sign and their checklist. Staff access tasks
+// (Google, RoleCall, Slack, phone triage) each have an owner who's emailed.
+var _ob = {list: [], users: [], showDone: false}
+
+function obStyle(){
+ if(document.getElementById('ob-style')) return
+ var st = document.createElement('style'); st.id = 'ob-style'
+ st.textContent = '.ob-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);margin-bottom:16px;overflow:hidden}'
+  + '.ob-head{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--border);flex-wrap:wrap}'
+  + '.ob-bar{height:7px;background:var(--bg);border-radius:6px;overflow:hidden;width:160px}.ob-bar i{display:block;height:100%;background:var(--green-600,#2f855a)}'
+  + '.ob-chips{display:flex;gap:6px;flex-wrap:wrap;padding:10px 18px;border-bottom:1px solid var(--border);background:var(--bg)}'
+  + '.ob-chip{font-size:11.5px;font-weight:700;padding:3px 9px;border-radius:10px;background:var(--surface);border:1px solid var(--border);color:var(--text-muted)}'
+  + '.ob-chip.ok{background:#f0fff4;border-color:#9ae6b4;color:#22543d}.ob-chip.warn{background:#fffbeb;border-color:#fcd34d;color:#92400e}'
+  + '.ob-cols{display:grid;grid-template-columns:1fr 1fr;gap:0}.ob-col{padding:12px 18px 14px}.ob-col+.ob-col{border-left:1px solid var(--border)}'
+  + '.ob-col h5{font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted);margin:0 0 6px}'
+  + '.ob-task{display:flex;align-items:flex-start;gap:9px;padding:7px 0;border-bottom:1px dashed var(--border)}.ob-task:last-child{border-bottom:none}'
+  + '.ob-box{width:19px;height:19px;border-radius:5px;border:2px solid var(--border-md);flex-shrink:0;display:flex;align-items:center;justify-content:center;color:#fff;font-size:12px;cursor:pointer;margin-top:1px;background:#fff}'
+  + '.ob-box.on{background:var(--green-600,#2f855a);border-color:var(--green-600,#2f855a)}.ob-box.auto{cursor:default;opacity:.85}'
+  + '.ob-t{font-size:13px;font-weight:600}.ob-task.done .ob-t{color:var(--text-muted);text-decoration:line-through}.ob-sub{font-size:11.5px;color:var(--text-muted);margin-top:1px}'
+  + '.ob-owner{margin-left:auto;font-size:12px;padding:3px 6px;border:1px solid var(--border);border-radius:6px;max-width:130px;font-family:inherit;background:var(--surface)}'
+  + '.ob-add{display:flex;gap:6px;margin-top:8px}.ob-add input{flex:1;padding:6px 9px;border:1px solid var(--border-md);border-radius:6px;font:inherit;font-size:12.5px}'
+  + '@media(max-width:800px){.ob-cols{grid-template-columns:1fr}.ob-col+.ob-col{border-left:none;border-top:1px solid var(--border)}}'
+  + '.obe-ed{border:1.5px solid var(--border-md);border-radius:var(--radius);overflow:hidden}.obe-tb{display:flex;gap:2px;padding:5px;background:var(--bg);border-bottom:1px solid var(--border);flex-wrap:wrap}'
+  + '.obe-tb button{border:none;background:none;padding:5px 9px;border-radius:5px;cursor:pointer;font-size:12.5px;font-weight:700;color:var(--text);font-family:inherit}.obe-tb button:hover{background:var(--surface)}'
+  + '.obe-area{min-height:220px;max-height:52vh;overflow-y:auto;padding:12px 14px;font-size:14px;line-height:1.55;outline:none}.obe-area p{margin:0 0 10px}.obe-area ul,.obe-area ol{margin:0 0 10px 22px}.obe-area h3{font-size:16px;margin:12px 0 6px}'
+  + '.obe-list{display:flex;flex-direction:column;gap:6px}.obe-row{display:flex;align-items:center;gap:8px;padding:9px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface)}'
+  + '.obe-row .grow{flex:1;min-width:0}.obe-mini{border:1px solid var(--border);background:var(--surface);border-radius:6px;padding:3px 8px;cursor:pointer;font-size:12px;font-family:inherit}'
+ document.head.appendChild(st)
+}
+
+async function renderBoardOnboarding(){
+ obStyle()
+ var el = document.getElementById('btab-panel-onboarding'); if(!el) return
+ if(!_ob.list.length) el.innerHTML = '<div style="color:var(--text-muted);font-size:13px">Loading…</div>'
+ var r = await api('/api/board/onboarding')
+ if(!r || r.error){ el.innerHTML = '<div class="empty-state"><p>' + escHtml((r && r.error) || 'Could not load') + '</p></div>'; return }
+ _ob.list = r.onboardings || []; _ob.users = r.users || []
+ var active = _ob.list.filter(function(o){ return o.status === 'active' }), done = _ob.list.filter(function(o){ return o.status !== 'active' })
+ var h = '<div style="display:flex;gap:8px;align-items:center;margin-bottom:14px;flex-wrap:wrap">'
+  + '<div style="font-size:13px;color:var(--text-muted);flex:1;min-width:240px">New board members get one link with the welcome pages, the agreement to sign and their checklist. Staff get their access tasks by email.</div>'
+  + '<button class="btn btn-secondary" onclick="openObContent()">Edit welcome content</button>'
+  + '<button class="btn btn-primary" onclick="obAskStart()">+ Start onboarding</button></div>'
+ if(!active.length) h += '<div class="empty-state" style="padding:30px"><p>No one is being onboarded right now.</p></div>'
+ h += active.map(obCardHTML).join('')
+ if(done.length){
+  h += '<div style="margin-top:18px"><button class="obe-mini" onclick="_ob.showDone=!_ob.showDone;renderBoardOnboarding()">' + (_ob.showDone ? 'Hide' : 'Show') + ' finished (' + done.length + ')</button></div>'
+  if(_ob.showDone) h += '<div style="margin-top:10px">' + done.map(obCardHTML).join('') + '</div>'
+ }
+ el.innerHTML = h
+}
+
+function obCardHTML(o){
+ var all = o.tasks.length, fin = o.tasks.filter(function(t){ return t.done_at }).length
+ var pct = all ? Math.round(fin / all * 100) : 0
+ var staff = o.tasks.filter(function(t){ return t.who === 'staff' }), mine = o.tasks.filter(function(t){ return t.who === 'member' })
+ var chips = []
+ chips.push(o.last_opened_at ? '<span class="ob-chip ok">Opened their link ' + escHtml(fmtObDate(o.last_opened_at)) + '</span>' : '<span class="ob-chip warn">Hasn\'t opened their link yet</span>')
+ chips.push('<span class="ob-chip' + (o.pages_seen_count >= o.pages_total && o.pages_total ? ' ok' : '') + '">Read ' + o.pages_seen_count + ' of ' + o.pages_total + ' pages</span>')
+ if(o.signatures.length) o.signatures.forEach(function(s){ chips.push('<a class="ob-chip ok" style="text-decoration:none" target="_blank" href="/board/onboarding/signed/' + s.id + '">✓ Signed ' + escHtml(fmtObDate(s.signed_at)) + ' · view</a>') })
+ else chips.push('<span class="ob-chip warn">Agreement not signed</span>')
+ function taskRow(t){
+  var box = '<div class="ob-box' + (t.done_at ? ' on' : '') + (t.auto_key ? ' auto' : '') + '"' + (t.auto_key ? ' title="Checks off automatically"' : ' onclick="obTick(\'' + o.id + '\',\'' + t.id + '\',' + !t.done_at + ')"') + '>' + (t.done_at ? '✓' : '') + '</div>'
+  var sub = t.done_at ? 'Done ' + fmtObDate(t.done_at) + (t.done_by && t.done_by !== 'automatic' ? ' by ' + t.done_by : '') : (t.details || '')
+  var owner = ''
+  if(t.who === 'staff'){
+   owner = '<select class="ob-owner" onchange="obOwner(\'' + o.id + '\',\'' + t.id + '\',this.value)"><option value="">' + (t.owner_label && !t.owner_user_id ? escHtml(t.owner_label) + ' (no login)' : 'Who?') + '</option>'
+    + _ob.users.map(function(u){ return '<option value="' + u.id + '"' + (u.id === t.owner_user_id ? ' selected' : '') + '>' + escHtml(u.name) + '</option>' }).join('') + '</select>'
+  }
+  var link = t.link && !t.done_at ? ' <a href="' + escHtml(t.link) + '" target="_blank" style="font-size:11.5px;color:var(--teal);font-weight:700">Open →</a>' : ''
+  return '<div class="ob-task' + (t.done_at ? ' done' : '') + '">' + box + '<div style="flex:1;min-width:0"><div class="ob-t">' + escHtml(t.title) + link + '</div>' + (sub ? '<div class="ob-sub">' + escHtml(sub) + '</div>' : '') + '</div>' + owner
+   + (t.auto_key ? '' : '<button class="obe-mini" style="border:none;color:var(--text-hint)" title="Remove" onclick="obDelTask(\'' + o.id + '\',\'' + t.id + '\')">✕</button>') + '</div>'
+ }
+ function add(who){ return '<div class="ob-add"><input id="obadd-' + who + '-' + o.id + '" placeholder="Add a ' + (who === 'staff' ? 'setup task' : 'step for them') + '…" onkeydown="if(event.key===\'Enter\')obAddTask(\'' + o.id + '\',\'' + who + '\')"><button class="obe-mini" onclick="obAddTask(\'' + o.id + '\',\'' + who + '\')">Add</button></div>' }
+ return '<div class="ob-card"><div class="ob-head">' + avatarHTML(o.member_name, 36)
+  + '<div style="flex:1;min-width:180px"><div style="font-weight:800;font-size:15px">' + escHtml(o.member_name || '') + (o.status === 'complete' ? ' <span class="ob-chip ok">All set</span>' : '') + '</div>'
+  + '<div style="font-size:12px;color:var(--text-muted)">' + escHtml(o.member_role || 'Board member') + ' · ' + escHtml(o.member_email || '') + ' · started ' + escHtml(fmtObDate(o.started_at)) + '</div></div>'
+  + '<div style="text-align:right"><div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:4px">' + fin + ' of ' + all + ' done</div><div class="ob-bar"><i style="width:' + pct + '%"></i></div></div>'
+  + '<div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn btn-secondary btn-sm" onclick="copyToClipboard(\'' + o.link + '\');toast(\'Link copied\')">Copy their link</button>'
+  + '<a class="btn btn-secondary btn-sm" href="' + o.link + '" target="_blank">Preview</a>'
+  + '<button class="btn btn-secondary btn-sm" onclick="obResend(\'' + o.id + '\')">Resend welcome</button>'
+  + '<button class="btn btn-secondary btn-sm" style="color:var(--red-600)" onclick="obRemove(\'' + o.id + '\',\'' + escHtml((o.member_name || '').replace(/'/g, '')) + '\')">Remove</button></div></div>'
+  + '<div class="ob-chips">' + chips.join('') + '</div>'
+  + '<div class="ob-cols"><div class="ob-col"><h5>Access we set up</h5>' + staff.map(taskRow).join('') + add('staff') + '</div>'
+  + '<div class="ob-col"><h5>Their checklist</h5>' + mine.map(taskRow).join('') + add('member') + '</div></div></div>'
+}
+
+function fmtObDate(v){
+ if(!v) return ''
+ var d = new Date(String(v).replace(' ', 'T').slice(0, 19))
+ if(isNaN(d)) return String(v).slice(0, 10)
+ return d.toLocaleDateString('en-US', {month: 'short', day: 'numeric'})
+}
+
+async function obTick(oid, tid, done){
+ var r = await api('/api/board/onboarding/' + oid + '/tasks/' + tid, 'PUT', {done: done})
+ if(r && r.error){ toast(r.error, 'error'); return }
+ renderBoardOnboarding()
+}
+async function obOwner(oid, tid, uid){
+ var r = await api('/api/board/onboarding/' + oid + '/tasks/' + tid, 'PUT', {owner_user_id: uid})
+ if(r && r.error){ toast(r.error, 'error'); return }
+ toast('Owner updated')
+}
+async function obDelTask(oid, tid){
+ var r = await api('/api/board/onboarding/' + oid + '/tasks/' + tid, 'DELETE')
+ if(r && r.error){ toast(r.error, 'error'); return }
+ renderBoardOnboarding()
+}
+async function obAddTask(oid, who){
+ var inp = document.getElementById('obadd-' + who + '-' + oid), title = (inp.value || '').trim()
+ if(!title) return
+ var r = await api('/api/board/onboarding/' + oid + '/tasks', 'POST', {title: title, who: who})
+ if(r && r.error){ toast(r.error, 'error'); return }
+ renderBoardOnboarding()
+}
+async function obResend(oid){
+ var r = await api('/api/board/onboarding/' + oid + '/resend', 'POST')
+ if(r && r.error){ toast(r.error, 'error'); return }
+ toast('Welcome email sent', 'success')
+}
+function obRemove(oid, name){
+ obDialog('Remove ' + name + '\'s onboarding?', 'Their link stops working and the checklist is deleted, including any signed agreement record.', 'Remove', async function(){
+  var r = await api('/api/board/onboarding/' + oid, 'DELETE')
+  if(r && r.error){ toast(r.error, 'error'); return }
+  renderBoardOnboarding()
+ }, true)
+}
+
+function obDialog(title, text, okLabel, onOk, danger, extraHTML){
+ document.getElementById('ob-dlg')?.remove()
+ var o = document.createElement('div'); o.id = 'ob-dlg'
+ o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:10001;display:flex;align-items:center;justify-content:center;padding:20px'
+ o.innerHTML = '<div style="background:var(--surface);border-radius:var(--radius-lg);max-width:460px;width:100%;box-shadow:var(--shadow-lg)"><div style="padding:18px 20px"><div style="font-size:16px;font-weight:800;margin-bottom:6px">' + escHtml(title) + '</div>'
+  + '<div style="font-size:13.5px;color:var(--text-muted);line-height:1.5">' + text + '</div>' + (extraHTML || '') + '</div>'
+  + '<div style="padding:12px 20px;border-top:1px solid var(--border);display:flex;gap:8px;justify-content:flex-end"><button class="btn btn-secondary" id="ob-dlg-no">Not now</button><button class="btn ' + (danger ? 'btn-danger' : 'btn-primary') + '" id="ob-dlg-ok">' + escHtml(okLabel) + '</button></div></div>'
+ document.body.appendChild(o)
+ o.querySelector('#ob-dlg-no').onclick = function(){ o.remove() }
+ o.querySelector('#ob-dlg-ok').onclick = async function(){ this.disabled = true; await onOk(o); o.remove() }
+}
+
+// Pick a member and start. Called from the tab, and after adding a new member.
+function obAskStart(memberId){
+ var have = {}; _ob.list.forEach(function(o){ have[o.member_id] = 1 })
+ var cands = (_boardMembers || []).filter(function(m){ return m.status === 'active' && !have[m.id] })
+ if(!cands.length && !memberId){ toast('Every active board member already has an onboarding', 'error'); return }
+ var sel = '<div style="margin-top:14px"><label style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:var(--text-muted)">Board member</label>'
+  + '<select id="ob-start-mid" style="width:100%;margin-top:5px;padding:9px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit">'
+  + cands.map(function(m){ return '<option value="' + m.id + '"' + (m.id === memberId ? ' selected' : '') + '>' + escHtml(m.name) + ' · ' + escHtml(m.email) + '</option>' }).join('') + '</select>'
+  + '<label style="display:flex;gap:8px;align-items:center;margin-top:12px;font-size:13px"><input type="checkbox" id="ob-start-send" checked> Email them their welcome link, and email staff their setup tasks</label></div>'
+ obDialog(memberId ? 'Start onboarding?' : 'Start onboarding', 'They\'ll get one link with the welcome pages, the Board Expectations agreement to sign, and their checklist. Raja and Jenny get their access tasks (you can change who in the checklist).', 'Start onboarding', async function(dlg){
+  var mid = dlg.querySelector('#ob-start-mid').value, send = dlg.querySelector('#ob-start-send').checked
+  var r = await api('/api/board/onboarding', 'POST', {member_id: mid, send: send})
+  if(r && r.error){ toast(r.error, 'error'); return }
+  toast(send ? 'Started. Welcome email sent' + (r.emailed_owners ? ' and ' + r.emailed_owners + ' staff emailed' : '') : 'Started', 'success')
+  if(_boardTab !== 'onboarding') switchBoardTab('onboarding'); else renderBoardOnboarding()
+ }, false, sel)
+}
+
+// ── Content editor: pages, agreement, checklist ──
+var _obc = {tab: 'pages', data: null}
+async function openObContent(tab){
+ obStyle()
+ if(!_ob.users.length){ var u = await api('/api/board/onboarding'); if(u && !u.error){ _ob.users = u.users || []; _ob.list = u.onboardings || [] } }
+ _obc.tab = tab || _obc.tab
+ var r = await api('/api/board/onboarding/content')
+ if(!r || r.error){ toast((r && r.error) || 'Could not load', 'error'); return }
+ _obc.data = r
+ document.getElementById('obc-overlay')?.remove()
+ var o = document.createElement('div'); o.id = 'obc-overlay'
+ o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:10000;display:flex;align-items:center;justify-content:center;padding:20px'
+ o.innerHTML = '<div style="background:var(--surface);border-radius:var(--radius-lg);width:100%;max-width:820px;max-height:92vh;display:flex;flex-direction:column;box-shadow:var(--shadow-lg)">'
+  + '<div style="padding:16px 20px 0;border-bottom:1px solid var(--border)"><div style="display:flex;align-items:center"><div style="font-size:16px;font-weight:800;flex:1">Welcome content</div><button class="obe-mini" onclick="document.getElementById(\'obc-overlay\').remove();if(_boardTab===\'onboarding\')renderBoardOnboarding()">Close</button></div>'
+  + '<div style="display:flex;gap:0;margin-top:10px" id="obc-tabs"></div></div><div id="obc-body" style="padding:16px 20px;overflow-y:auto;flex:1"></div></div>'
+ document.body.appendChild(o)
+ obcRender()
+}
+function obcRender(){
+ var tabs = [['pages', 'Welcome pages'], ['docs', 'Agreement'], ['templates', 'Checklist']]
+ document.getElementById('obc-tabs').innerHTML = tabs.map(function(t){
+  var on = t[0] === _obc.tab
+  return '<button onclick="_obc.tab=\'' + t[0] + '\';obcRender()" style="padding:9px 16px;background:none;border:none;border-bottom:2.5px solid ' + (on ? 'var(--teal)' : 'transparent') + ';font-family:inherit;font-size:13px;font-weight:700;color:' + (on ? 'var(--teal)' : 'var(--text-muted)') + ';cursor:pointer">' + t[1] + '</button>'
+ }).join('')
+ var b = document.getElementById('obc-body'), d = _obc.data
+ if(_obc.tab === 'pages'){
+  b.innerHTML = '<div style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px">New members read these in order. "Who\'s who" adds the org chart automatically. Hidden pages (like the bylaws until they\'re updated) don\'t show until you turn them on, and any checklist step to read them is added once they\'re on.</div><div class="obe-list">'
+   + d.pages.map(function(p, i){
+    return '<div class="obe-row"' + (p.active === false ? ' style="opacity:.6"' : '') + '><div class="grow"><b>' + escHtml(p.title) + '</b>' + (p.kind === 'orgchart' ? ' <span class="ob-chip">+ org chart</span>' : '')
+     + (p.file_url ? ' <span class="ob-chip ok">📎 ' + escHtml(p.file_name || 'attached') + '</span>' : '') + (p.active === false ? ' <span class="ob-chip warn">Hidden from new members</span>' : '') + '</div>'
+     + '<button class="obe-mini" ' + (i ? '' : 'disabled') + ' onclick="obcMove(\'pages\',' + i + ',-1)">↑</button><button class="obe-mini" ' + (i < d.pages.length - 1 ? '' : 'disabled') + ' onclick="obcMove(\'pages\',' + i + ',1)">↓</button>'
+     + '<button class="obe-mini" onclick="obcEditPage(\'' + p.id + '\')">Edit</button><button class="obe-mini" onclick="obcDel(\'pages\',\'' + p.id + '\')">Delete</button></div>'
+   }).join('') + '</div><button class="btn btn-secondary btn-sm" style="margin-top:12px" onclick="obcEditPage()">+ Add a page</button>'
+ } else if(_obc.tab === 'docs'){
+  b.innerHTML = '<div style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px">New members sign these on screen. Changing one makes a new version; anyone who already signed keeps the copy they signed.</div><div class="obe-list">'
+   + d.docs.map(function(x){
+    return '<div class="obe-row"><div class="grow"><b>' + escHtml(x.title) + '</b> <span class="ob-chip">version ' + (x.version || 1) + '</span>' + (x.active ? '' : ' <span class="ob-chip warn">Off</span>') + '</div>'
+     + '<button class="obe-mini" onclick="obcEditDoc(\'' + x.id + '\')">Edit</button><button class="obe-mini" onclick="obcDel(\'docs\',\'' + x.id + '\')">Delete</button></div>'
+   }).join('') + '</div><button class="btn btn-secondary btn-sm" style="margin-top:12px" onclick="obcEditDoc()">+ Add a document to sign</button>'
+ } else {
+  var userOpts = function(sel){ return '<option value="">Who?</option>' + (_ob.users || []).map(function(u){ return '<option value="' + u.id + '"' + (u.id === sel ? ' selected' : '') + '>' + escHtml(u.name) + '</option>' }).join('') }
+  function rows(who){
+   var list = d.templates.filter(function(t){ return t.who === who })
+   return list.map(function(t){
+    var i = d.templates.indexOf(t)
+    return '<div class="obe-row" style="flex-wrap:wrap" data-id="' + t.id + '"><input class="tpl-title" value="' + escHtml(t.title) + '" style="flex:2;min-width:200px;padding:6px 9px;border:1px solid var(--border-md);border-radius:6px;font:inherit;font-size:13px"' + (t.auto_key ? ' title="Checks off automatically"' : '') + '>'
+     + (who === 'staff' ? '<select class="tpl-owner ob-owner" style="margin:0;max-width:150px">' + userOpts(t.owner_user_id) + '</select>' : '')
+     + '<input class="tpl-link" value="' + escHtml(t.link || '') + '" placeholder="Link (optional)" style="flex:1;min-width:140px;padding:6px 9px;border:1px solid var(--border-md);border-radius:6px;font:inherit;font-size:12.5px">'
+     + '<input class="tpl-details" value="' + escHtml(t.details || '') + '" placeholder="Note (optional)" style="flex-basis:100%;padding:6px 9px;border:1px solid var(--border-md);border-radius:6px;font:inherit;font-size:12.5px">'
+     + '<label style="font-size:12px;display:flex;gap:4px;align-items:center"><input type="checkbox" class="tpl-active"' + (t.active ? ' checked' : '') + '> On</label>'
+     + '<button class="obe-mini" onclick="obcMove(\'templates\',' + i + ',-1)">↑</button><button class="obe-mini" onclick="obcMove(\'templates\',' + i + ',1)">↓</button>'
+     + '<button class="obe-mini" style="background:var(--teal);color:#fff;border-color:var(--teal)" onclick="obcSaveTpl(\'' + t.id + '\',\'' + who + '\',this)">Save</button>'
+     + (t.auto_key ? '<span style="font-size:11px;color:var(--text-muted)">automatic</span>' : '<button class="obe-mini" onclick="obcDel(\'templates\',\'' + t.id + '\')">Delete</button>') + '</div>'
+   }).join('')
+  }
+  b.innerHTML = '<div style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px">Every new onboarding starts with these. Changes here apply to onboardings you start from now on.</div>'
+   + '<div style="font-size:11.5px;font-weight:800;text-transform:uppercase;color:var(--text-muted);margin:6px 0">Access staff set up</div><div class="obe-list">' + rows('staff') + '</div>'
+   + '<button class="btn btn-secondary btn-sm" style="margin-top:8px" onclick="obcAddTpl(\'staff\')">+ Add a setup task</button>'
+   + '<div style="font-size:11.5px;font-weight:800;text-transform:uppercase;color:var(--text-muted);margin:18px 0 6px">The new member\'s checklist</div><div class="obe-list">' + rows('member') + '</div>'
+   + '<button class="btn btn-secondary btn-sm" style="margin-top:8px" onclick="obcAddTpl(\'member\')">+ Add a step</button>'
+ }
+}
+async function obcReload(){ var r = await api('/api/board/onboarding/content'); if(r && !r.error){ _obc.data = r; obcRender() } }
+async function obcMove(kind, i, dir){
+ var list = kind === 'pages' ? _obc.data.pages.slice() : _obc.data.templates.slice()
+ var j = i + dir; if(j < 0 || j >= list.length) return
+ var t = list[i]; list[i] = list[j]; list[j] = t
+ await api('/api/board/onboarding/content/order/' + kind, 'PUT', {ids: list.map(function(x){ return x.id })})
+ obcReload()
+}
+function obcDel(kind, id){
+ obDialog('Delete this?', 'This can\'t be undone. Onboardings already started keep what they had.', 'Delete', async function(){
+  var r = await api('/api/board/onboarding/content/' + kind + '/' + id, 'DELETE')
+  if(r && r.error){ toast(r.error, 'error'); return }
+  obcReload()
+ }, true)
+}
+async function obcSaveTpl(id, who, btn){
+ var row = btn.closest('.obe-row')
+ var body = {title: row.querySelector('.tpl-title').value, who: who, link: row.querySelector('.tpl-link').value,
+  details: row.querySelector('.tpl-details').value, active: row.querySelector('.tpl-active').checked,
+  owner_user_id: row.querySelector('.tpl-owner') ? row.querySelector('.tpl-owner').value : null}
+ var r = await api('/api/board/onboarding/content/templates/' + id, 'PUT', body)
+ if(r && r.error){ toast(r.error, 'error'); return }
+ toast('Saved', 'success'); obcReload()
+}
+async function obcAddTpl(who){
+ var r = await api('/api/board/onboarding/content/templates', 'POST', {title: who === 'staff' ? 'New setup task' : 'New step', who: who})
+ if(r && r.error){ toast(r.error, 'error'); return }
+ obcReload()
+}
+
+// A small rich-text editor (bold, italic, heading, lists, link) for pages and the agreement.
+function obEditorHTML(id, html){
+ var b = function(cmd, label, arg){ return '<button type="button" onmousedown="event.preventDefault();obExec(\'' + cmd + '\'' + (arg ? ',\'' + arg + '\'' : '') + ')">' + label + '</button>' }
+ return '<div class="obe-ed"><div class="obe-tb">' + b('bold', '<b>B</b>') + b('italic', '<i>I</i>') + b('formatBlock', 'Heading', 'h3') + b('formatBlock', 'Text', 'p')
+  + b('insertUnorderedList', '• List') + b('insertOrderedList', '1. List') + '<button type="button" onmousedown="event.preventDefault();obLink()">Link</button>' + b('removeFormat', 'Clear')
+  + '</div><div class="obe-area" id="' + id + '" contenteditable="true">' + (html || '<p></p>') + '</div></div>'
+}
+function obExec(cmd, arg){ document.execCommand(cmd, false, arg ? '<' + arg + '>' : null) }
+function obLink(){
+ var sel = window.getSelection(); if(!sel || !sel.toString()){ toast('Select some text first', 'error'); return }
+ var range = sel.getRangeAt(0)
+ obDialog('Add a link', '', 'Add link', function(dlg){
+  var url = dlg.querySelector('#ob-link-url').value.trim(); if(!url) return
+  if(!/^(https?:|mailto:|tel:|\/)/i.test(url)) url = 'https://' + url
+  sel.removeAllRanges(); sel.addRange(range); document.execCommand('createLink', false, url)
+ }, false, '<input id="ob-link-url" placeholder="https://…" style="width:100%;margin-top:8px;padding:9px 10px;border:1.5px solid var(--border-md);border-radius:var(--radius);font:inherit">')
+}
+function obcEditor(title, kicker, fields, onSave){
+ document.getElementById('obc-ed')?.remove()
+ var o = document.createElement('div'); o.id = 'obc-ed'
+ o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:10001;display:flex;align-items:center;justify-content:center;padding:20px'
+ o.innerHTML = '<div style="background:var(--surface);border-radius:var(--radius-lg);width:100%;max-width:760px;max-height:94vh;display:flex;flex-direction:column;box-shadow:var(--shadow-lg)">'
+  + '<div style="padding:14px 20px;border-bottom:1px solid var(--border);font-size:15px;font-weight:800">' + escHtml(title) + '</div>'
+  + '<div style="padding:16px 20px;overflow-y:auto">' + (kicker ? '<div style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px">' + kicker + '</div>' : '') + fields + '</div>'
+  + '<div style="padding:12px 20px;border-top:1px solid var(--border);display:flex;gap:8px;justify-content:flex-end"><button class="btn btn-secondary" onclick="document.getElementById(\'obc-ed\').remove()">Cancel</button><button class="btn btn-primary" id="obc-ed-save">Save</button></div></div>'
+ document.body.appendChild(o)
+ o.querySelector('#obc-ed-save').onclick = async function(){ this.disabled = true; var ok = await onSave(o); if(ok) o.remove(); else this.disabled = false }
+}
+var _obTitleInput = function(v){ return '<label style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:var(--text-muted)">Title</label><input id="obe-title" value="' + escHtml(v || '') + '" style="width:100%;margin:5px 0 14px;padding:9px 12px;border:1.5px solid var(--border-md);border-radius:var(--radius);font:inherit;font-size:14px">' }
+function obAttachHTML(p){
+ if(!p.id) return '<div style="font-size:12px;color:var(--text-muted);margin-top:12px">Save the page first to attach a document.</div>'
+ var h = '<div style="margin-top:14px;padding:12px 14px;border:1px dashed var(--border-md);border-radius:var(--radius)"><div style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin-bottom:6px">Document</div>'
+ if(p.file_url){
+  h += '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span>📎 <b>' + escHtml(p.file_name || 'Document') + '</b></span><a class="obe-mini" style="text-decoration:none" href="' + escHtml(p.file_url) + '" target="_blank">Open</a><button type="button" class="obe-mini" onclick="obcRemoveFile(\'' + p.id + '\')">Remove</button></div>'
+ } else {
+  h += '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input type="file" id="obe-file" accept=".pdf,.doc,.docx,.ppt,.pptx,.key,.png,.jpg,.jpeg" style="font-size:12.5px"><button type="button" class="obe-mini" onclick="obcUploadFile(\'' + p.id + '\')">Upload</button></div>'
+   + '<div style="font-size:12px;color:var(--text-muted);margin:8px 0 4px">or paste a link (Google Drive, Slides…)</div><div style="display:flex;gap:6px;flex-wrap:wrap"><input id="obe-link" placeholder="https://…" style="flex:2;min-width:200px;padding:7px 9px;border:1px solid var(--border-md);border-radius:6px;font:inherit;font-size:12.5px"><input id="obe-link-name" placeholder="Button label (e.g. HWTC Bylaws)" style="flex:1;min-width:150px;padding:7px 9px;border:1px solid var(--border-md);border-radius:6px;font:inherit;font-size:12.5px"></div>'
+ }
+ return h + '</div>'
+}
+async function obcUploadFile(pid){
+ var f = document.getElementById('obe-file').files[0]; if(!f){ toast('Choose a file first', 'error'); return }
+ var fd = new FormData(); fd.append('file', f)
+ var r = await fetch('/api/board/onboarding/content/pages/' + pid + '/file', {method: 'POST', body: fd, credentials: 'include'}).then(function(x){ return x.json() }).catch(function(){ return {error: 'Upload failed'} })
+ if(r.error){ toast(r.error, 'error'); return }
+ toast('Uploaded', 'success'); await obcReload(); obcEditPage(pid, true)
+}
+async function obcRemoveFile(pid){
+ await api('/api/board/onboarding/content/pages/' + pid + '/file', 'DELETE'); await obcReload(); obcEditPage(pid, true)
+}
+function obcEditPage(id, keepDraft){
+ var p = id ? _obc.data.pages.find(function(x){ return x.id === id }) : {title: '', body_html: '', active: true}
+ var draft = keepDraft && document.getElementById('obe-body') ? {title: document.getElementById('obe-title').value, body: document.getElementById('obe-body').innerHTML, active: document.getElementById('obe-active').checked} : null
+ obcEditor(id ? 'Edit page' : 'New page', p.kind === 'orgchart' ? 'The org chart is added below this text automatically.' : '',
+  _obTitleInput(draft ? draft.title : p.title) + obEditorHTML('obe-body', draft ? draft.body : p.body_html) + obAttachHTML(p)
+  + '<label style="display:flex;gap:8px;align-items:center;margin-top:12px;font-size:13px"><input type="checkbox" id="obe-active"' + ((draft ? draft.active : p.active !== false) ? ' checked' : '') + '> Show this page to new members</label>', async function(o){
+  var body = {title: o.querySelector('#obe-title').value, body_html: o.querySelector('#obe-body').innerHTML, active: o.querySelector('#obe-active').checked}
+  var li = o.querySelector('#obe-link'); if(li && li.value.trim()){ body.link_url = li.value.trim(); body.link_name = o.querySelector('#obe-link-name').value.trim() }
+  var r = await api('/api/board/onboarding/content/pages' + (id ? '/' + id : ''), id ? 'PUT' : 'POST', body)
+  if(r && r.error){ toast(r.error, 'error'); return false }
+  toast('Saved', 'success'); obcReload(); return true
+ })
+}
+function obcEditDoc(id){
+ var x = id ? _obc.data.docs.find(function(d){ return d.id === id }) : {title: '', body_html: '', active: true}
+ obcEditor(id ? 'Edit agreement' : 'New document to sign', 'Saving a change makes a new version. People who already signed keep the version they signed.',
+  _obTitleInput(x.title) + obEditorHTML('obe-body', x.body_html) + '<label style="display:flex;gap:8px;align-items:center;margin-top:12px;font-size:13px"><input type="checkbox" id="obe-active"' + (x.active !== false ? ' checked' : '') + '> New members must sign this</label>',
+  async function(o){
+   var body = {title: o.querySelector('#obe-title').value, body_html: o.querySelector('#obe-body').innerHTML, active: o.querySelector('#obe-active').checked}
+   var r = await api('/api/board/onboarding/content/docs' + (id ? '/' + id : ''), id ? 'PUT' : 'POST', body)
+   if(r && r.error){ toast(r.error, 'error'); return false }
+   toast('Saved', 'success'); obcReload(); return true
+  })
 }
 
 </script>

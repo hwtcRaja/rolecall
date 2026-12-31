@@ -37467,6 +37467,930 @@ def public_programs_list():
 
 
 # ─────────────────────────────────────────────
+#  BOARD ONBOARDING
+#
+# Starting onboarding for a board member gives them one personal link
+# (/board-welcome/<token>, no login) with:
+#   • welcome pages staff can edit (About HWTC, the role, who's who with an
+#     org chart built from RoleCall, the studio, tools we use, first 90 days)
+#   • the Board Expectations agreement to sign on screen (a copy of exactly
+#     what they signed is kept)
+#   • their own checklist (sign in to Google, join Slack, log in to RoleCall…)
+# Staff get the access tasks (Google account, RoleCall login, Slack channels,
+# phone triage schedule), each with an owner who's emailed and reminded
+# until it's ticked off. Board > Onboarding tracks it all.
+# ─────────────────────────────────────────────
+BOARD_OB_TABLES = [
+    """CREATE TABLE IF NOT EXISTS board_ob_pages (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', body_html TEXT DEFAULT '',
+        kind TEXT DEFAULT '', sort_order INTEGER DEFAULT 0, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""",
+    """CREATE TABLE IF NOT EXISTS board_ob_docs (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', body_html TEXT DEFAULT '',
+        version INTEGER DEFAULT 1, active BOOLEAN DEFAULT TRUE, sort_order INTEGER DEFAULT 0,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""",
+    """CREATE TABLE IF NOT EXISTS board_ob_templates (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', details TEXT DEFAULT '',
+        who TEXT DEFAULT 'staff', owner_user_id TEXT, owner_label TEXT DEFAULT '', link TEXT DEFAULT '',
+        auto_key TEXT DEFAULT '', sort_order INTEGER DEFAULT 0, active BOOLEAN DEFAULT TRUE)""",
+    """CREATE TABLE IF NOT EXISTS board_onboardings (
+        id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES board_members(id) ON DELETE CASCADE,
+        token TEXT UNIQUE NOT NULL, status TEXT DEFAULT 'active', started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        started_by TEXT, completed_at TIMESTAMP, pages_seen TEXT DEFAULT '[]', last_opened_at TIMESTAMP,
+        welcome_sent_at TIMESTAMP, member_reminded_at TIMESTAMP, member_reminders INTEGER DEFAULT 0)""",
+    """CREATE TABLE IF NOT EXISTS board_ob_tasks (
+        id TEXT PRIMARY KEY, onboarding_id TEXT NOT NULL REFERENCES board_onboardings(id) ON DELETE CASCADE,
+        template_id TEXT, title TEXT NOT NULL DEFAULT '', details TEXT DEFAULT '', who TEXT DEFAULT 'staff',
+        owner_user_id TEXT, owner_label TEXT DEFAULT '', link TEXT DEFAULT '', auto_key TEXT DEFAULT '',
+        sort_order INTEGER DEFAULT 0, done_at TIMESTAMP, done_by TEXT DEFAULT '', reminded_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""",
+    """CREATE TABLE IF NOT EXISTS board_ob_signatures (
+        id TEXT PRIMARY KEY, onboarding_id TEXT NOT NULL REFERENCES board_onboardings(id) ON DELETE CASCADE,
+        doc_id TEXT, doc_title TEXT DEFAULT '', doc_version INTEGER DEFAULT 1, body_html TEXT DEFAULT '',
+        signed_name TEXT DEFAULT '', signed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, ip TEXT DEFAULT '',
+        user_agent TEXT DEFAULT '')""",
+]
+
+
+def _ensure_board_ob_tables(conn):
+    for sql in BOARD_OB_TABLES + [
+        "ALTER TABLE board_ob_pages ADD COLUMN IF NOT EXISTS active BOOLEAN DEFAULT TRUE",
+        "ALTER TABLE board_ob_pages ADD COLUMN IF NOT EXISTS seed_key TEXT DEFAULT ''",
+        "ALTER TABLE board_ob_pages ADD COLUMN IF NOT EXISTS file_url TEXT DEFAULT ''",
+        "ALTER TABLE board_ob_pages ADD COLUMN IF NOT EXISTS file_name TEXT DEFAULT ''",
+        "ALTER TABLE board_ob_templates ADD COLUMN IF NOT EXISTS seed_key TEXT DEFAULT ''",
+    ]:
+        execute(conn, sql)
+    conn.commit()
+
+
+# ── HTML from the staff editor is shown on a public page: keep it to simple formatting ──
+_OB_ALLOWED_TAGS = {'p', 'br', 'b', 'strong', 'i', 'em', 'u', 'h2', 'h3', 'h4', 'ul', 'ol', 'li', 'a',
+                    'blockquote', 'hr', 'span', 'div'}
+
+
+def _ob_clean_html(raw):
+    from html.parser import HTMLParser
+    import html as _h
+    out = []
+    skip = [0]
+
+    class P(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag in ('script', 'style', 'iframe', 'object'):
+                skip[0] += 1; return
+            if skip[0] or tag not in _OB_ALLOWED_TAGS:
+                return
+            if tag == 'a':
+                href = dict(attrs).get('href') or ''
+                if not re.match(r'^(https?:|mailto:|tel:|/)', href.strip(), re.I):
+                    href = ''
+                out.append('<a href="%s" target="_blank" rel="noopener">' % _h.escape(href, quote=True))
+            else:
+                out.append('<%s>' % tag)
+
+        def handle_endtag(self, tag):
+            if tag in ('script', 'style', 'iframe', 'object'):
+                skip[0] = max(0, skip[0] - 1); return
+            if not skip[0] and tag in _OB_ALLOWED_TAGS and tag not in ('br', 'hr'):
+                out.append('</%s>' % tag)
+
+        def handle_startendtag(self, tag, attrs):
+            if not skip[0] and tag in ('br', 'hr'):
+                out.append('<%s>' % tag)
+
+        def handle_data(self, data):
+            if not skip[0]:
+                out.append(_h.escape(data, quote=False))
+
+        def handle_entityref(self, name):
+            if not skip[0]:
+                out.append('&%s;' % name)
+
+        def handle_charref(self, name):
+            if not skip[0]:
+                out.append('&#%s;' % name)
+    p = P(convert_charrefs=False)
+    p.feed(raw or '')
+    p.close()
+    return ''.join(out)[:60000]
+
+
+# ── Starting content (staff can change all of it in Board > Onboarding) ──
+_OB_SEED_PAGES = [
+    ('Welcome to HWTC', '', """<p>Welcome to the Horizon West Theater Company Board of Directors. We're glad you're here.</p>
+<p>Horizon West Theater Company (HWTC) is a nonprofit community theater in Winter Garden, Florida. We put on productions, run classes, camps and private lessons for youth and adults at the HWTC Studio, and host community events like Horizon West Fest and our fundraisers.</p>
+<p>This page walks you through what you need to get started: what the board does, who's who, the studio, the tools we use, and what to expect in your first few months. There's one agreement to sign, and a short checklist so you can get into everything.</p>
+<p>Questions along the way? Ask in <b>#hwtc-board</b> on Slack once you're in, or reach out to any officer.</p>"""),
+    ('Your role on the board', '', """<h3>What the board does</h3>
+<p>The board gives HWTC strategic leadership and steady stewardship, with a focus on financial sustainability:</p>
+<ul><li>Strategic and organizational planning</li><li>Fiduciary oversight and financial management</li><li>Fundraising and resource development</li><li>Approving and monitoring our programs and services</li><li>Building the company's public image</li><li>Following our bylaws, policies and board resolutions</li><li>Keeping internal matters confidential</li></ul>
+<h3>What's expected of you</h3>
+<ul><li><b>Monthly board meetings.</b> Prepare, attend and take part. Missing more than 5 meetings in a year, or 3 in a row, puts your seat under review.</li>
+<li><b>Join a committee.</b> You have your first 2 general board meetings to choose one.</li>
+<li><b>Volunteer.</b> Help with at least one production (production committee, performing, house managing, pit, auditions) and help at or prepare for company events.</li>
+<li><b>Be an ambassador.</b> Share what HWTC offers with your network and help connect us with people and partners who can support the company.</li>
+<li><b>Contribute.</b> Donate, volunteer regularly, or host a fundraiser (a spirit night, a birthday fundraiser, a grant through your employer).</li></ul>
+<p>The full agreement is on the next step. You'll sign it there.</p>"""),
+    ("Who's who", 'orgchart', """<p>Here's how HWTC is organized right now. Officers and members below come straight from RoleCall, so this stays up to date.</p>"""),
+    ('The studio', '', """<p><b>HWTC Studio</b><br>1220 Winter Garden Vineland Rd, Suite 108<br>Winter Garden, FL 34787</p>
+<p><b>Phone:</b> <a href="tel:4075549152">407.554.9152</a> (call or text)</p>
+<p>The studio has two rooms, <b>Studio A</b> and <b>Studio B</b>, and holds up to 50 people. It's home to our classes, camps, rehearsals, auditions and private lessons, and we rent it to outside groups.</p>
+<p>You can see what's happening there any time on the public calendar: <a href="/calendar">What's Happening at HWTC Studio</a>.</p>"""),
+    ('Tools we use', '', """<h3>Slack</h3>
+<p>Where the team talks day to day. You'll be added to:</p>
+<ul><li><b>#hwtc-board</b>: board discussion</li><li><b>#on-call</b>: the phone triage line (calls and texts to our number)</li><li><b>#ticket-tracking</b>: ticket sales and box office alerts</li></ul>
+<h3>RoleCall</h3>
+<p>Our own system for running the theater: productions, classes and registrations, volunteers and hours, tickets, the studio calendar, and the board (members, meetings, availability). You'll get a board login at <a href="https://rolecall.hwtco.org">rolecall.hwtco.org</a>.</p>
+<h3>Google Workspace and Drive</h3>
+<p>You'll get an HWTC Google account. Board documents, minutes and shared files live in Google Drive.</p>
+<h3>Phone triage</h3>
+<p>Calls and texts to 407.554.9152 are answered by whoever is on call that week. Board members take turns; you'll sign up for weeks in RoleCall.</p>"""),
+    ('Your first 90 days', '', """<ul><li><b>This week:</b> sign the agreement, get into Google, Slack and RoleCall, and say hello in #hwtc-board.</li>
+<li><b>Your first 2 board meetings:</b> sit in, ask questions, and choose a committee.</li>
+<li><b>Next few months:</b> sign up for a phone triage week, pick a production or event to help with, and share an HWTC show or class with your network.</li></ul>
+<p>Welcome aboard!</p>"""),
+]
+
+_OB_SEED_AGREEMENT = ('Board of Directors Expectations & Responsibilities', """<p>I understand the overall purpose of a community theater board is to contribute both strategic leadership and steady stewardship, with a focus on financial sustainability.</p>
+<p>I understand the responsibilities of Horizon West Theater Company (HWTC) Board are to provide:</p>
+<ul><li>Strategic and organizational planning</li><li>Ensuring strong fiduciary oversight and financial management</li><li>Fundraising and resource development</li><li>Approving and monitoring the organization's programs and services</li><li>Enhancing the organization's public image</li><li>Following organization's bylaws, policies, and board resolutions</li><li>Maintain confidentiality about all internal matters of the organization</li></ul>
+<p>I understand that I am responsible for the following individual expectations by being a member of the HWTC Board of Directors:</p>
+<ul><li>Know the organization's mission, policies, programs, and needs.</li>
+<li>Serve as active advocates and ambassadors for the organization and fully engage in identifying and securing the financial resources and partnerships necessary for the organization to advance its mission.</li>
+<li>Leverage connections, networks, and resources to develop collective action to fully achieve the organization's mission.</li>
+<li>In addition to monthly board meetings, members must be an active volunteer in the company. This will be measured by the following:<ul><li>Volunteer for at least 1 production (Part of the Production Committee, Performing, House Managing, Pit, auditions)</li><li>Assist at or in preparation for company events (Horizon West Fest, Fundraisers, etc)</li><li>Personal time spent on outside or meetings (Research, meeting/document prep, storage unit organization)</li></ul></li>
+<li>Help identify personal connections that can benefit the organization's fundraising and reputational standing, and can influence public policy.</li>
+<li>Openly share any ideas, concerns, views with my fellow board members to ensure communication is kept open.</li>
+<li>Prepare for, attend, and conscientiously participate in board meetings.<ul><li>Should I miss more than 5 meetings in a year or 3 in a row I understand my board position will be under review and potentially forfeited.</li></ul></li>
+<li>Participate fully in one or more committees.<ul><li>New board members will have 2 general board meetings to determine which committee they wish to join</li></ul></li></ul>
+<p>I understand that my involvement is measured through the following ways:</p>
+<ul><li>I actively share offerings of Horizon West Theater Company with my network (ex. posting on social media, verbally sharing with community contacts).</li>
+<li>Participate fully in one or more committees.</li>
+<li>I contribute agenda items, share ideas, and ask questions to be discussed at Board Meetings.</li>
+<li>I support fellow committees and HWTC projects by attending shows and events.<ul><li>If I'm unable to attend I communicate my conflicting obligation prior.</li></ul></li>
+<li>I make meaningful contributions to the theater, which can be measured by at least one of the following examples:<ul><li>Donating finances or resources to the theater</li><li>Volunteering my time to the theater on a regular basis</li><li>Hosting a fundraiser for the theater (ex. Leading a Spirit Night, donating your birthday on Facebook, applying for a grant from your company, etc.)</li></ul></li></ul>
+<p>I recognize what is expected of me as a member of the Horizon West Theater Company Board of Directors and understand that I may be asked to step down if I do not meet the minimum requirements outlined in this document. Removal from the board does not mean I cannot be an active member of the Horizon West Theater Company, and I understand that I can still participate as a committee member, volunteer, and/or performer.</p>""")
+
+# (title, details, who, owner name to look up, link, auto_key)
+_OB_SEED_TEMPLATES = [
+    ('Set up their HWTC Google account', "Create the account in Google Admin and send the sign-in details to their personal email.", 'staff', 'Raja', 'https://admin.google.com', ''),
+    ('Create their RoleCall board admin login', 'Settings → Users. Use their HWTC email.', 'staff', 'Raja', '/#settings', ''),
+    ('Add them to #hwtc-board on Slack', '', 'staff', 'Jenny', '', ''),
+    ('Add them to #on-call and #ticket-tracking on Slack', '', 'staff', 'Jenny', '', ''),
+    ('Add them to the phone triage schedule', '', 'staff', 'Jenny', '/#oncall', ''),
+    ('Read the welcome pages', '', 'member', '', '', 'read_pages'),
+    ('Sign the Board Expectations agreement', '', 'member', '', '', 'sign'),
+    ('Sign in to your HWTC Google account', "Look for the email with your sign-in details. Gmail and Drive are at google.com.", 'member', '', 'https://accounts.google.com', ''),
+    ('Join Slack and say hello in #hwtc-board', "You'll get an invite by email.", 'member', '', '', ''),
+    ('Log in to RoleCall', "You'll get your login by email.", 'member', '', 'https://rolecall.hwtco.org', ''),
+    ('Sign up for a phone triage week', '', 'member', '', '/on-call-signup', ''),
+    ('Choose a committee', 'You have your first 2 board meetings to decide.', 'member', '', '', ''),
+]
+
+
+def _ob_seed(conn):
+    """Fill in starting content the first time onboarding is used."""
+    if not fetchone(conn, 'SELECT id FROM board_ob_pages LIMIT 1'):
+        for i, (t, kind, body) in enumerate(_OB_SEED_PAGES):
+            execute(conn, 'INSERT INTO board_ob_pages (id,title,kind,body_html,sort_order) VALUES (%s,%s,%s,%s,%s)',
+                    (str(uuid.uuid4()), t, kind, body, i * 10))
+    if not fetchone(conn, 'SELECT id FROM board_ob_docs LIMIT 1'):
+        execute(conn, 'INSERT INTO board_ob_docs (id,title,body_html,version,active,sort_order) VALUES (%s,%s,%s,1,TRUE,0)',
+                (str(uuid.uuid4()), _OB_SEED_AGREEMENT[0], _OB_SEED_AGREEMENT[1]))
+    if not fetchone(conn, 'SELECT id FROM board_ob_templates LIMIT 1'):
+        for i, (t, det, who, owner, link, ak) in enumerate(_OB_SEED_TEMPLATES):
+            uid_ = None
+            if owner:
+                u = fetchone(conn, "SELECT id FROM users WHERE name ILIKE %s ORDER BY (role='admin') DESC LIMIT 1", (owner + '%',))
+                uid_ = u['id'] if u else None
+            execute(conn, '''INSERT INTO board_ob_templates (id,title,details,who,owner_user_id,owner_label,link,auto_key,sort_order,active)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,TRUE)''', (str(uuid.uuid4()), t, det, who, uid_, owner, link, ak, i))
+    conn.commit()
+
+
+# (seed_key, title, body, active, insert after the page with this seed key/title)
+_OB_SEED_PAGES_V2 = [
+    ('inbox', 'The shared inbox', """<p>Email to our main address (<b>info@hwtco.org</b>) lands in the <b>Inbox</b> in RoleCall, where the whole team can see it. Nothing lives in one person's personal email.</p>
+<ul><li><b>Assign it.</b> Each conversation can be assigned to the person handling it, so two people don't answer the same email.</li>
+<li><b>Open, pending, closed.</b> Open needs a reply. Replying moves it to pending while we wait on them. Close it when it's done.</li>
+<li><b>Internal notes.</b> Leave a comment on a conversation to loop in someone else. They're for us only and never go to the sender.</li>
+<li><b>Reply from RoleCall</b> so the reply comes from HWTC and the history stays in one place.</li></ul>
+<p>When you're not sure who should handle something, ask in <b>#hwtc-board</b>.</p>""", True, 'Tools we use'),
+    ('phone', 'Phone triage and being on call', """<p>Our number is <b>407.554.9152</b>. Calls and texts to it go to whoever is <b>on call</b> that week, so it's always answered by a real person without anyone giving out their own number.</p>
+<h3>How it works</h3>
+<ul><li><b>Calls</b> during coverage hours ring the on-call person's phone. Outside those hours and on days we're closed, callers hear a message and can leave a voicemail.</li>
+<li><b>Texts</b> are forwarded to the on-call person and posted in <b>#on-call</b> on Slack, so anyone can see them. Use the <b>Reply</b> button there to answer from the HWTC number.</li>
+<li>To start a new text from the HWTC number, use <a href="/sms/new">rolecall.hwtco.org/sms/new</a>.</li></ul>
+<h3>When you're on call</h3>
+<ul><li>Keep your phone on you during coverage hours and answer as HWTC.</li>
+<li>If you can't help, take a name and number and post it in #on-call so the right person can follow up.</li>
+<li>Sign up for weeks at <a href="/on-call-signup">rolecall.hwtco.org/on-call-signup</a>. If you need to swap a week, post in #on-call.</li></ul>""", True, 'inbox'),
+    ('building', 'The building and our lease', """<h3>Getting in</h3>
+<p>You'll get a key card from the building manager. [Add how card access works, hours the building is open, and who to call if a card stops working.]</p>
+<h3>The building</h3>
+<p>[Add the building manager's name and contact, parking, after-hours rules, trash and recycling, and anything we share with other tenants.]</p>
+<h3>Our lease</h3>
+<p>[Add the lease term and renewal date, monthly rent, what's included, what we're responsible for, and any rules about signage, noise or changes to the space.]</p>""", False, 'The studio'),
+    ('bylaws', 'Our bylaws', """<p>The bylaws set out how HWTC is governed: how the board is elected, officers and their duties, meetings and voting, committees, and how the bylaws themselves are changed. Please read them before your first board meeting.</p>""", False, 'Your role on the board'),
+    ('licensing', 'Licensing and rights', """<p>Before we announce a show we secure the rights to it. This presentation covers how licensing works, what our agreements let us do (and don't), and what that means for recordings, photos, marketing and changes to the script or music.</p>""", False, 'phone'),
+]
+# (seed_key, title, details, who, owner name, link, auto_key)
+_OB_SEED_TEMPLATES_V2 = [
+    ('card', 'Get them building card access', 'Request a key card from the building manager.', 'staff', '', '', ''),
+    ('website', 'Add them to the website and marketing', "Add them to the board page on the website and anywhere else we list the board.", 'staff', 'Ryan', '', ''),
+    ('bylaws', 'Read the bylaws', '', 'member', '', '', 'page:bylaws'),
+    ('licensing', 'Review the licensing and rights presentation', '', 'member', '', '', 'page:licensing'),
+]
+
+
+def _ob_seed_v2(conn):
+    if (_setting(conn, 'board_ob_seed_version') or '') >= '2':
+        return
+    pages = fetchall(conn, 'SELECT id, title, seed_key, sort_order FROM board_ob_pages ORDER BY sort_order') or []
+    for key, title, body, active, after in _OB_SEED_PAGES_V2:
+        if any(p.get('seed_key') == key for p in pages):
+            continue
+        anchor = next((p for p in pages if p.get('seed_key') == after or p['title'] == after), None)
+        pos = (anchor['sort_order'] + 1) if anchor else len(pages) + 1
+        execute(conn, 'UPDATE board_ob_pages SET sort_order=sort_order+1 WHERE sort_order >= %s', (pos,))
+        execute(conn, 'INSERT INTO board_ob_pages (id,title,body_html,sort_order,active,seed_key) VALUES (%s,%s,%s,%s,%s,%s)',
+                (str(uuid.uuid4()), title, body, pos, active, key))
+        pages = fetchall(conn, 'SELECT id, title, seed_key, sort_order FROM board_ob_pages ORDER BY sort_order') or []
+    tpls = fetchall(conn, 'SELECT id, seed_key, who, sort_order FROM board_ob_templates ORDER BY sort_order') or []
+    for key, title, det, who, owner, link, ak in _OB_SEED_TEMPLATES_V2:
+        if any(t.get('seed_key') == key for t in tpls):
+            continue
+        uid_ = None
+        if owner:
+            u = fetchone(conn, "SELECT id FROM users WHERE name ILIKE %s ORDER BY (role='admin') DESC LIMIT 1", (owner + '%',))
+            uid_ = u['id'] if u else None
+        same = [t for t in tpls if t['who'] == who]
+        pos = (max(t['sort_order'] or 0 for t in same) + 1) if same else len(tpls)
+        if who == 'staff':
+            execute(conn, "UPDATE board_ob_templates SET sort_order=sort_order+1 WHERE who='member' AND sort_order >= %s", (pos,))
+        execute(conn, '''INSERT INTO board_ob_templates (id,title,details,who,owner_user_id,owner_label,link,auto_key,sort_order,active,seed_key)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,TRUE,%s)''', (str(uuid.uuid4()), title, det, who, uid_, owner, link, ak, pos, key))
+        tpls = fetchall(conn, 'SELECT id, seed_key, who, sort_order FROM board_ob_templates ORDER BY sort_order') or []
+    _set_setting(conn, 'board_ob_seed_version', '2')
+    conn.commit()
+
+
+def _ob_ready(conn):
+    _ensure_board_ob_tables(conn)
+    _ob_seed(conn)
+    _ob_seed_v2(conn)
+
+
+def _ob_link(token):
+    return APP_BASE_URL.rstrip('/') + '/board-welcome/' + token
+
+
+def _ob_owner_name(conn, t):
+    if t.get('owner_user_id'):
+        u = fetchone(conn, 'SELECT name, email FROM users WHERE id=%s', (t['owner_user_id'],))
+        if u:
+            return u.get('name') or t.get('owner_label') or ''
+    return t.get('owner_label') or ''
+
+
+def _ob_refresh_auto(conn, ob):
+    """Tick the automatic member tasks (read the pages, signed) and mark the
+    onboarding complete once every task is done."""
+    prow = fetchall(conn, 'SELECT id, seed_key FROM board_ob_pages WHERE active=TRUE') or []
+    pages = [r['id'] for r in prow]
+    try:
+        seen = set(json.loads(ob.get('pages_seen') or '[]'))
+    except Exception:
+        seen = set()
+    docs = [r['id'] for r in (fetchall(conn, 'SELECT id FROM board_ob_docs WHERE active=TRUE') or [])]
+    signed = {r['doc_id'] for r in (fetchall(conn, 'SELECT doc_id FROM board_ob_signatures WHERE onboarding_id=%s', (ob['id'],)) or [])}
+    state = {'read_pages': bool(pages) and set(pages) <= seen, 'sign': set(docs) <= signed}
+    for r in prow:
+        if r.get('seed_key'):
+            state['page:' + r['seed_key']] = r['id'] in seen
+    for key, done in state.items():
+        if done:
+            execute(conn, "UPDATE board_ob_tasks SET done_at=CURRENT_TIMESTAMP, done_by='automatic' WHERE onboarding_id=%s AND auto_key=%s AND done_at IS NULL", (ob['id'], key))
+        else:
+            execute(conn, "UPDATE board_ob_tasks SET done_at=NULL, done_by='' WHERE onboarding_id=%s AND auto_key=%s AND done_at IS NOT NULL AND done_by='automatic'", (ob['id'], key))
+    left = fetchone(conn, 'SELECT COUNT(*) AS n FROM board_ob_tasks WHERE onboarding_id=%s AND done_at IS NULL', (ob['id'],))
+    just_done = False
+    if int((left or {}).get('n') or 0) == 0 and ob.get('status') == 'active':
+        execute(conn, "UPDATE board_onboardings SET status='complete', completed_at=CURRENT_TIMESTAMP WHERE id=%s", (ob['id'],))
+        just_done = True
+    elif int((left or {}).get('n') or 0) > 0 and ob.get('status') == 'complete':
+        execute(conn, "UPDATE board_onboardings SET status='active', completed_at=NULL WHERE id=%s", (ob['id'],))
+    conn.commit()
+    if just_done:
+        try:
+            m = fetchone(conn, 'SELECT name FROM board_members WHERE id=%s', (ob['member_id'],)) or {}
+            starter = fetchone(conn, 'SELECT name, email FROM users WHERE id=%s', (ob.get('started_by'),)) if ob.get('started_by') else None
+            if starter and starter.get('email'):
+                subj = f"{m.get('name') or 'A new board member'} is all set up"
+                body = (f"<p>Every onboarding step for <b>{html_escape(m.get('name') or '')}</b> is done: the agreement is signed, "
+                        f"their access is set up and they've finished their checklist.</p>"
+                        f"<p><a href=\"{APP_BASE_URL.rstrip('/')}/#board/onboarding\">See it in RoleCall</a></p>")
+                send_email([starter['email']], subj, build_hwtc_email_html(subj, body), source='board_onboarding')
+        except Exception as e:
+            app.logger.warning(f'Onboarding complete email: {e}')
+
+
+def html_escape(s):
+    import html as _h
+    return _h.escape(str(s or ''), quote=True)
+
+
+def _ob_send_welcome(conn, ob, member):
+    link = _ob_link(ob['token'])
+    first = (member.get('name') or '').split(' ')[0] or 'there'
+    subj = 'Welcome to the HWTC Board of Directors'
+    body = f"""<p>Hi {html_escape(first)},</p>
+<p>Welcome to the Horizon West Theater Company Board of Directors! We've put everything you need to get started in one place:
+a little about HWTC and your role, who's who, the studio, the tools we use, the board agreement to sign, and a short checklist.</p>
+<div style="text-align:center;margin:26px 0"><a href="{link}" style="background:#145466;color:#fff;text-decoration:none;padding:14px 30px;border-radius:8px;font-size:16px;font-weight:700;display:inline-block">Start here</a></div>
+<p>It takes about 15 minutes. This link is just for you, so please don't forward it.</p>"""
+    send_email([member['email']], subj, build_hwtc_email_html(subj, body), source='board_onboarding')
+    execute(conn, 'UPDATE board_onboardings SET welcome_sent_at=CURRENT_TIMESTAMP WHERE id=%s', (ob['id'],))
+    conn.commit()
+
+
+def _ob_email_owners(conn, ob, member, tasks, reminder=False):
+    """Email each staff owner the open tasks they have for this person."""
+    by_owner = {}
+    for t in tasks:
+        if t.get('who') != 'staff' or t.get('done_at') or not t.get('owner_user_id'):
+            continue
+        by_owner.setdefault(t['owner_user_id'], []).append(t)
+    sent = 0
+    for uid_, ts in by_owner.items():
+        u = fetchone(conn, 'SELECT name, email FROM users WHERE id=%s', (uid_,))
+        if not u or not u.get('email'):
+            continue
+        name = member.get('name') or 'A new board member'
+        subj = (f'Reminder: setup for {name}' if reminder else f'New board member: {name} needs access')
+        items = ''.join(f"<li><b>{html_escape(t['title'])}</b>" + (f"<br><span style='color:#6b7280'>{html_escape(t.get('details'))}</span>" if t.get('details') else '') + '</li>' for t in ts)
+        body = (f"<p>Hi {html_escape((u.get('name') or '').split(' ')[0])},</p>"
+                f"<p>{'These are still open' if reminder else 'We are onboarding'} for <b>{html_escape(name)}</b> "
+                f"({html_escape(member.get('email') or '')}){'.' if reminder else '. You have:'}</p><ul>{items}</ul>"
+                f"<p>Tick them off in RoleCall when they're done: <a href=\"{APP_BASE_URL.rstrip('/')}/#board/onboarding\">Board → Onboarding</a></p>")
+        try:
+            send_email([u['email']], subj, build_hwtc_email_html(subj, body), source='board_onboarding')
+            sent += 1
+            execute(conn, 'UPDATE board_ob_tasks SET reminded_at=CURRENT_TIMESTAMP WHERE id = ANY(%s)', ([t['id'] for t in ts],))
+        except Exception as e:
+            app.logger.warning(f'Onboarding owner email: {e}')
+    conn.commit()
+    return sent
+
+
+def _ob_summary(conn, ob):
+    m = fetchone(conn, 'SELECT * FROM board_members WHERE id=%s', (ob['member_id'],)) or {}
+    tasks = fetchall(conn, 'SELECT * FROM board_ob_tasks WHERE onboarding_id=%s ORDER BY who DESC, sort_order, created_at', (ob['id'],)) or []
+    for t in tasks:
+        t['owner_name'] = _ob_owner_name(conn, t)
+    sigs = fetchall(conn, 'SELECT id, doc_id, doc_title, doc_version, signed_name, signed_at FROM board_ob_signatures WHERE onboarding_id=%s ORDER BY signed_at', (ob['id'],)) or []
+    pages = fetchall(conn, 'SELECT id FROM board_ob_pages WHERE active=TRUE') or []
+    try:
+        seen = set(json.loads(ob.get('pages_seen') or '[]'))
+    except Exception:
+        seen = set()
+    out = dict(ob)
+    out.update({'member_name': m.get('name'), 'member_email': m.get('email'), 'member_role': m.get('role'),
+                'link': _ob_link(ob['token']), 'tasks': tasks, 'signatures': sigs,
+                'pages_total': len(pages), 'pages_seen_count': len([p for p in pages if p['id'] in seen])})
+    return out
+
+
+# ── Staff side ──
+@app.route('/api/board/onboarding')
+def api_board_onboarding_list():
+    err = require_permission('board', 'view')
+    if err: return err
+    conn = get_db()
+    try:
+        _ob_ready(conn)
+        obs = fetchall(conn, "SELECT * FROM board_onboardings ORDER BY (status='active') DESC, started_at DESC") or []
+        out = []
+        for ob in obs:
+            _ob_refresh_auto(conn, ob)
+            ob = fetchone(conn, 'SELECT * FROM board_onboardings WHERE id=%s', (ob['id'],))
+            out.append(_ob_summary(conn, ob))
+        users = fetchall(conn, "SELECT id, name, email FROM users WHERE role <> 'instructor' ORDER BY name") or []
+        return jsonify({'onboardings': out, 'users': users})
+    finally:
+        conn.close()
+
+
+@app.route('/api/board/onboarding', methods=['POST'])
+def api_board_onboarding_start():
+    err = require_permission('board')
+    if err: return err
+    d = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        _ob_ready(conn)
+        m = fetchone(conn, 'SELECT * FROM board_members WHERE id=%s', (d.get('member_id'),))
+        if not m:
+            return jsonify({'error': 'Board member not found'}), 404
+        ob = fetchone(conn, "SELECT * FROM board_onboardings WHERE member_id=%s AND status IN ('active','complete')", (m['id'],))
+        if ob:
+            return jsonify({'error': f"{m['name']} already has an onboarding", 'id': ob['id']}), 400
+        oid, token = str(uuid.uuid4()), uuid.uuid4().hex
+        execute(conn, 'INSERT INTO board_onboardings (id, member_id, token, started_by) VALUES (%s,%s,%s,%s)',
+                (oid, m['id'], token, session.get('user_id')))
+        live_keys = {r['seed_key'] for r in (fetchall(conn, "SELECT seed_key FROM board_ob_pages WHERE active=TRUE AND COALESCE(seed_key,'')<>''") or [])}
+        for t in (fetchall(conn, 'SELECT * FROM board_ob_templates WHERE active=TRUE ORDER BY sort_order') or []):
+            if (t.get('auto_key') or '').startswith('page:') and t['auto_key'][5:] not in live_keys:
+                continue
+            execute(conn, '''INSERT INTO board_ob_tasks (id,onboarding_id,template_id,title,details,who,owner_user_id,owner_label,link,auto_key,sort_order)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
+                (str(uuid.uuid4()), oid, t['id'], t['title'], t.get('details') or '', t.get('who') or 'staff',
+                 t.get('owner_user_id'), t.get('owner_label') or '', t.get('link') or '', t.get('auto_key') or '', t.get('sort_order') or 0))
+        conn.commit()
+        ob = fetchone(conn, 'SELECT * FROM board_onboardings WHERE id=%s', (oid,))
+        sent_member = owners = 0
+        if d.get('send', True):
+            if m.get('email'):
+                try:
+                    _ob_send_welcome(conn, ob, m); sent_member = 1
+                except Exception as e:
+                    app.logger.warning(f'Onboarding welcome email: {e}')
+            owners = _ob_email_owners(conn, ob, m, fetchall(conn, 'SELECT * FROM board_ob_tasks WHERE onboarding_id=%s', (oid,)) or [])
+        out = _ob_summary(conn, fetchone(conn, 'SELECT * FROM board_onboardings WHERE id=%s', (oid,)))
+        out['emailed_member'] = bool(sent_member); out['emailed_owners'] = owners
+        return jsonify(out)
+    finally:
+        conn.close()
+
+
+@app.route('/api/board/onboarding/<oid>/resend', methods=['POST'])
+def api_board_onboarding_resend(oid):
+    err = require_permission('board')
+    if err: return err
+    conn = get_db()
+    try:
+        ob = fetchone(conn, 'SELECT * FROM board_onboardings WHERE id=%s', (oid,))
+        m = fetchone(conn, 'SELECT * FROM board_members WHERE id=%s', (ob['member_id'],)) if ob else None
+        if not m or not m.get('email'):
+            return jsonify({'error': 'No email for this member'}), 400
+        _ob_send_welcome(conn, ob, m)
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
+@app.route('/api/board/onboarding/<oid>', methods=['DELETE'])
+def api_board_onboarding_delete(oid):
+    err = require_permission('board')
+    if err: return err
+    conn = get_db()
+    execute(conn, 'DELETE FROM board_onboardings WHERE id=%s', (oid,))
+    conn.commit(); conn.close()
+    return jsonify({'ok': True})
+
+
+@app.route('/api/board/onboarding/<oid>/tasks', methods=['POST'])
+def api_board_onboarding_add_task(oid):
+    err = require_permission('board')
+    if err: return err
+    d = request.get_json(silent=True) or {}
+    if not (d.get('title') or '').strip():
+        return jsonify({'error': 'What needs doing?'}), 400
+    conn = get_db()
+    try:
+        execute(conn, '''INSERT INTO board_ob_tasks (id,onboarding_id,title,details,who,owner_user_id,sort_order)
+            VALUES (%s,%s,%s,%s,%s,%s,999)''', (str(uuid.uuid4()), oid, d['title'].strip()[:200], (d.get('details') or '').strip()[:500],
+                                                 'member' if d.get('who') == 'member' else 'staff', d.get('owner_user_id') or None))
+        conn.commit()
+        ob = fetchone(conn, 'SELECT * FROM board_onboardings WHERE id=%s', (oid,))
+        _ob_refresh_auto(conn, ob)
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
+@app.route('/api/board/onboarding/<oid>/tasks/<tid>', methods=['PUT', 'DELETE'])
+def api_board_onboarding_task(oid, tid):
+    err = require_permission('board')
+    if err: return err
+    conn = get_db()
+    try:
+        t = fetchone(conn, 'SELECT * FROM board_ob_tasks WHERE id=%s AND onboarding_id=%s', (tid, oid))
+        if not t:
+            return jsonify({'error': 'Not found'}), 404
+        if request.method == 'DELETE':
+            execute(conn, 'DELETE FROM board_ob_tasks WHERE id=%s', (tid,))
+        else:
+            d = request.get_json(silent=True) or {}
+            if 'done' in d and not t.get('auto_key'):
+                who = (fetchone(conn, 'SELECT name FROM users WHERE id=%s', (session.get('user_id'),)) or {}).get('name') or 'staff'
+                execute(conn, 'UPDATE board_ob_tasks SET done_at=%s, done_by=%s WHERE id=%s',
+                        (now_eastern() if d['done'] else None, who if d['done'] else '', tid))
+            if 'owner_user_id' in d:
+                execute(conn, 'UPDATE board_ob_tasks SET owner_user_id=%s, reminded_at=NULL WHERE id=%s', (d['owner_user_id'] or None, tid))
+                conn.commit()
+                # let the new owner know it's theirs
+                if d['owner_user_id'] and d['owner_user_id'] != t.get('owner_user_id') and not t.get('done_at') and t.get('who') == 'staff':
+                    ob_ = fetchone(conn, 'SELECT * FROM board_onboardings WHERE id=%s', (oid,))
+                    m_ = fetchone(conn, 'SELECT * FROM board_members WHERE id=%s', (ob_['member_id'],)) if ob_ else None
+                    if m_:
+                        _ob_email_owners(conn, ob_, m_, [fetchone(conn, 'SELECT * FROM board_ob_tasks WHERE id=%s', (tid,))])
+        conn.commit()
+        ob = fetchone(conn, 'SELECT * FROM board_onboardings WHERE id=%s', (oid,))
+        _ob_refresh_auto(conn, ob)
+        return jsonify(_ob_summary(conn, fetchone(conn, 'SELECT * FROM board_onboardings WHERE id=%s', (oid,))))
+    finally:
+        conn.close()
+
+
+def _ob_signed_page(sig, member_name):
+    dt = parse_db_datetime(sig.get('signed_at'))
+    when = dt.strftime('%B %-d, %Y at %-I:%M %p') if dt else str(sig.get('signed_at'))
+    return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>{html_escape(sig['doc_title'])} — {html_escape(member_name)}</title>
+<style>body{{font-family:Georgia,serif;max-width:760px;margin:40px auto;padding:0 24px;color:#1a2332;line-height:1.5;font-size:14.5px}}
+h1{{font-family:-apple-system,sans-serif;font-size:21px;color:#0d3d4d;margin-bottom:4px}} .m{{font-family:-apple-system,sans-serif;color:#6b7280;font-size:13px;margin-bottom:22px}}
+li{{margin:3px 0}} .sig{{margin-top:30px;border-top:2px solid #0d3d4d;padding-top:14px;font-family:-apple-system,sans-serif}}
+.sig .n{{font-family:'Brush Script MT','Segoe Script',cursive;font-size:30px;color:#0d3d4d}} .p{{font-family:-apple-system,sans-serif;margin-top:20px}}
+@media print{{.p{{display:none}}}}</style></head><body>
+<h1>{html_escape(sig['doc_title'])}</h1><div class="m">Horizon West Theater Company · version {sig.get('doc_version') or 1}</div>
+{sig.get('body_html') or ''}
+<div class="sig"><div class="n">{html_escape(sig['signed_name'])}</div>
+<div>Signed electronically by <b>{html_escape(sig['signed_name'])}</b> ({html_escape(member_name)}) on {when}.</div></div>
+<div class="p"><button onclick="print()" style="padding:9px 18px;border-radius:8px;border:none;background:#145466;color:#fff;font-weight:700;cursor:pointer">Print or save as PDF</button></div>
+</body></html>"""
+
+
+@app.route('/board/onboarding/signed/<sid>')
+def board_onboarding_signed_staff(sid):
+    err = require_permission('board', 'view')
+    if err: return err
+    conn = get_db()
+    try:
+        sig = fetchone(conn, '''SELECT s.*, bm.name AS member_name FROM board_ob_signatures s
+            JOIN board_onboardings o ON o.id=s.onboarding_id JOIN board_members bm ON bm.id=o.member_id WHERE s.id=%s''', (sid,))
+        if not sig:
+            return 'Not found', 404
+        return _ob_signed_page(sig, sig['member_name'])
+    finally:
+        conn.close()
+
+
+# Content editing (pages, agreement, checklist templates)
+@app.route('/api/board/onboarding/content')
+def api_board_onboarding_content():
+    err = require_permission('board', 'view')
+    if err: return err
+    conn = get_db()
+    try:
+        _ob_ready(conn)
+        return jsonify({
+            'pages': fetchall(conn, 'SELECT * FROM board_ob_pages ORDER BY sort_order, title') or [],
+            'docs': fetchall(conn, 'SELECT * FROM board_ob_docs ORDER BY sort_order, title') or [],
+            'templates': fetchall(conn, 'SELECT * FROM board_ob_templates ORDER BY who DESC, sort_order') or [],
+        })
+    finally:
+        conn.close()
+
+
+@app.route('/api/board/onboarding/content/<kind>', methods=['POST'])
+@app.route('/api/board/onboarding/content/<kind>/<cid>', methods=['PUT', 'DELETE'])
+def api_board_onboarding_content_edit(kind, cid=None):
+    err = require_permission('board')
+    if err: return err
+    if kind not in ('pages', 'docs', 'templates', 'order'):
+        return jsonify({'error': 'Unknown'}), 404
+    d = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        _ob_ready(conn)
+        if kind == 'order':
+            table = {'pages': 'board_ob_pages', 'templates': 'board_ob_templates'}.get(cid)
+            if not table:
+                return jsonify({'error': 'Unknown'}), 404
+            for i, x in enumerate(d.get('ids') or []):
+                execute(conn, f'UPDATE {table} SET sort_order=%s WHERE id=%s', (i, x))
+            conn.commit()
+            return jsonify({'ok': True})
+        table = {'pages': 'board_ob_pages', 'docs': 'board_ob_docs', 'templates': 'board_ob_templates'}[kind]
+        if request.method == 'DELETE':
+            row = fetchone(conn, f'SELECT * FROM {table} WHERE id=%s', (cid,)) or {}
+            if kind == 'templates' and row.get('auto_key'):
+                return jsonify({'error': 'This step is checked off automatically and can\'t be removed. You can turn it off instead.'}), 400
+            if kind == 'pages' and row.get('kind') == 'orgchart':
+                pass
+            execute(conn, f'DELETE FROM {table} WHERE id=%s', (cid,))
+            conn.commit()
+            return jsonify({'ok': True})
+        title = (d.get('title') or '').strip()[:200]
+        if not title:
+            return jsonify({'error': 'Give it a title'}), 400
+        if kind == 'pages':
+            body = _ob_clean_html(d.get('body_html'))
+            active = bool(d.get('active', True))
+            if cid:
+                execute(conn, 'UPDATE board_ob_pages SET title=%s, body_html=%s, active=%s, updated_at=CURRENT_TIMESTAMP WHERE id=%s', (title, body, active, cid))
+                # turning on a page with its own "read this" step (the bylaws):
+                # people part-way through onboarding get that step too
+                pk = (fetchone(conn, 'SELECT seed_key FROM board_ob_pages WHERE id=%s', (cid,)) or {}).get('seed_key') or ''
+                tpl = fetchone(conn, 'SELECT * FROM board_ob_templates WHERE auto_key=%s AND active=TRUE', ('page:' + pk,)) if (pk and active) else None
+                if tpl:
+                    for ob_ in (fetchall(conn, "SELECT id FROM board_onboardings WHERE status='active'") or []):
+                        if not fetchone(conn, 'SELECT id FROM board_ob_tasks WHERE onboarding_id=%s AND auto_key=%s', (ob_['id'], tpl['auto_key'])):
+                            execute(conn, '''INSERT INTO board_ob_tasks (id,onboarding_id,template_id,title,details,who,link,auto_key,sort_order)
+                                VALUES (%s,%s,%s,%s,%s,'member',%s,%s,%s)''', (str(uuid.uuid4()), ob_['id'], tpl['id'], tpl['title'],
+                                tpl.get('details') or '', tpl.get('link') or '', tpl['auto_key'], tpl.get('sort_order') or 0))
+                if 'link_url' in d:
+                    lu = (d.get('link_url') or '').strip()[:500]
+                    if lu and not re.match(r'^(https?:|/)', lu, re.I):
+                        lu = 'https://' + lu
+                    if lu:
+                        execute(conn, 'UPDATE board_ob_pages SET file_url=%s, file_name=%s WHERE id=%s',
+                                (lu, (d.get('link_name') or '').strip()[:120] or 'Open the document', cid))
+            else:
+                mx = (fetchone(conn, 'SELECT COALESCE(MAX(sort_order),0)+1 AS n FROM board_ob_pages') or {}).get('n') or 0
+                execute(conn, 'INSERT INTO board_ob_pages (id,title,body_html,sort_order,active) VALUES (%s,%s,%s,%s,%s)', (str(uuid.uuid4()), title, body, mx, active))
+        elif kind == 'docs':
+            body = _ob_clean_html(d.get('body_html'))
+            if cid:
+                old = fetchone(conn, 'SELECT * FROM board_ob_docs WHERE id=%s', (cid,)) or {}
+                ver = int(old.get('version') or 1) + (1 if (old.get('body_html') or '') != body or old.get('title') != title else 0)
+                execute(conn, 'UPDATE board_ob_docs SET title=%s, body_html=%s, version=%s, active=%s, updated_at=CURRENT_TIMESTAMP WHERE id=%s',
+                        (title, body, ver, bool(d.get('active', True)), cid))
+            else:
+                execute(conn, 'INSERT INTO board_ob_docs (id,title,body_html,version,active) VALUES (%s,%s,%s,1,TRUE)', (str(uuid.uuid4()), title, body))
+        else:
+            vals = (title, (d.get('details') or '').strip()[:500], 'member' if d.get('who') == 'member' else 'staff',
+                    d.get('owner_user_id') or None, (d.get('link') or '').strip()[:300], bool(d.get('active', True)))
+            if cid:
+                execute(conn, 'UPDATE board_ob_templates SET title=%s, details=%s, who=%s, owner_user_id=%s, link=%s, active=%s WHERE id=%s', vals + (cid,))
+            else:
+                mx = (fetchone(conn, 'SELECT COALESCE(MAX(sort_order),0)+1 AS n FROM board_ob_templates') or {}).get('n') or 0
+                execute(conn, '''INSERT INTO board_ob_templates (title,details,who,owner_user_id,link,active,id,sort_order)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s)''', vals + (str(uuid.uuid4()), mx))
+        conn.commit()
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
+@app.route('/api/board/onboarding/content/pages/<cid>/file', methods=['POST', 'DELETE'])
+def api_board_onboarding_page_file(cid):
+    """Attach a document (the bylaws, a presentation) to a welcome page."""
+    err = require_permission('board')
+    if err: return err
+    conn = get_db()
+    try:
+        if not fetchone(conn, 'SELECT id FROM board_ob_pages WHERE id=%s', (cid,)):
+            return jsonify({'error': 'Not found'}), 404
+        if request.method == 'DELETE':
+            execute(conn, "UPDATE board_ob_pages SET file_url='', file_name='' WHERE id=%s", (cid,))
+            conn.commit()
+            return jsonify({'ok': True})
+        f = request.files.get('file')
+        if not f:
+            return jsonify({'error': 'No file'}), 400
+        filename = secure_filename(f.filename or 'document')
+        ext = os.path.splitext(filename)[1].lower().lstrip('.')
+        if ext not in ('pdf', 'docx', 'doc', 'pptx', 'ppt', 'key', 'png', 'jpg', 'jpeg'):
+            return jsonify({'error': 'Use a PDF, Word, PowerPoint or image file'}), 400
+        data = f.read()
+        if len(data) > 25 * 1024 * 1024:
+            return jsonify({'error': 'Keep it under 25MB (export a PDF if it is bigger)'}), 400
+        unique = f'board-onboarding-{uuid.uuid4().hex[:8]}.{ext}'
+        url, _gh_err = upload_image_to_github(unique, data)
+        if not url:
+            try:
+                with open(os.path.join(app.static_folder, 'images', unique), 'wb') as fp:
+                    fp.write(data)
+                url = f'/static/images/{unique}'
+            except Exception as e:
+                return jsonify({'error': f'Upload failed: {e}'}), 500
+        execute(conn, 'UPDATE board_ob_pages SET file_url=%s, file_name=%s WHERE id=%s', (url, f.filename or filename, cid))
+        conn.commit()
+        return jsonify({'ok': True, 'file_url': url, 'file_name': f.filename or filename})
+    finally:
+        conn.close()
+
+
+# ── New member side (their personal link) ──
+@app.route('/board-welcome/<token>')
+def board_welcome_page(token):
+    return send_from_directory('static', 'board-welcome.html')
+
+
+def _ob_by_token(conn, token):
+    _ensure_board_ob_tables(conn)
+    return fetchone(conn, "SELECT * FROM board_onboardings WHERE token=%s AND status IN ('active','complete')", (token,))
+
+
+def _ob_orgchart(conn):
+    today = today_eastern().isoformat()
+    tree = []
+    try:
+        roles = fetchall(conn, 'SELECT id, name, color, officer_role_key, reports_to_id, sort_order FROM rc_roles ORDER BY sort_order, name') or []
+        for r in roles:
+            tree.append({'id': r['id'], 'name': r['name'], 'color': r.get('color') or '', 'parent': r.get('reports_to_id') or '',
+                         'holder': _rc_current_officer_name(conn, r.get('officer_role_key')) or ''})
+    except Exception:
+        conn.rollback()
+    terms = fetchall(conn, '''SELECT bot.role_key, bot.election_date, bot.term_end_date, bm.name, bm.email
+        FROM board_officer_terms bot JOIN board_members bm ON bm.id=bot.member_id
+        WHERE COALESCE(bot.term_end_date,'') = '' OR bot.term_end_date >= %s
+        ORDER BY bot.election_date DESC''', (today,)) or []
+    officers, seen = [], set()
+    for key, meta in BOARD_OFFICER_ROLES.items():
+        for t in terms:
+            if t['role_key'] == key and key not in seen:
+                officers.append({'role': meta['label'], 'category': meta['category'], 'name': t['name'], 'email': t['email']})
+                seen.add(key)
+        if key not in seen:
+            officers.append({'role': meta['label'], 'category': meta['category'], 'name': '', 'email': ''})
+    names_with_roles = {o['name'] for o in officers if o['name']}
+    members = [{'name': m['name'], 'role': m.get('role') or '', 'email': m.get('email') or ''}
+               for m in (fetchall(conn, "SELECT name, role, email FROM board_members WHERE status='active' ORDER BY name") or [])
+               if m['name'] not in names_with_roles]
+    return {'officers': officers, 'members': members, 'roles': tree}
+
+
+@app.route('/api/public/board-welcome/<token>')
+def api_board_welcome(token):
+    conn = get_db()
+    try:
+        ob = _ob_by_token(conn, token)
+        if not ob:
+            return jsonify({'error': 'This link is no longer active. Ask a board officer for a new one.'}), 404
+        execute(conn, 'UPDATE board_onboardings SET last_opened_at=CURRENT_TIMESTAMP WHERE id=%s', (ob['id'],)); conn.commit()
+        _ob_refresh_auto(conn, ob)
+        ob = fetchone(conn, 'SELECT * FROM board_onboardings WHERE id=%s', (ob['id'],))
+        m = fetchone(conn, 'SELECT name, email, role, join_date FROM board_members WHERE id=%s', (ob['member_id'],)) or {}
+        try:
+            seen = json.loads(ob.get('pages_seen') or '[]')
+        except Exception:
+            seen = []
+        pages = fetchall(conn, 'SELECT id, title, body_html, kind, file_url, file_name FROM board_ob_pages WHERE active=TRUE ORDER BY sort_order, title') or []
+        if any(p.get('kind') == 'orgchart' for p in pages):
+            chart = _ob_orgchart(conn)
+            for p in pages:
+                if p.get('kind') == 'orgchart':
+                    p['orgchart'] = chart
+        sigs = {s['doc_id']: s for s in (fetchall(conn, 'SELECT id, doc_id, signed_name, signed_at FROM board_ob_signatures WHERE onboarding_id=%s', (ob['id'],)) or [])}
+        docs = []
+        for d_ in (fetchall(conn, 'SELECT id, title, body_html, version FROM board_ob_docs WHERE active=TRUE ORDER BY sort_order') or []):
+            s = sigs.get(d_['id'])
+            d_['signed'] = ({'id': s['id'], 'name': s['signed_name'], 'at': str(s['signed_at'])[:16]} if s else None)
+            docs.append(d_)
+        tasks = fetchall(conn, 'SELECT * FROM board_ob_tasks WHERE onboarding_id=%s ORDER BY sort_order, created_at', (ob['id'],)) or []
+        mine = [{'id': t['id'], 'title': t['title'], 'details': t.get('details') or '', 'link': t.get('link') or '',
+                 'auto': bool(t.get('auto_key')), 'auto_key': t.get('auto_key') or '', 'done': bool(t.get('done_at'))}
+                for t in tasks if t.get('who') == 'member']
+        ours = [{'title': t['title'], 'who': (_ob_owner_name(conn, t) or 'HWTC').split(' ')[0], 'done': bool(t.get('done_at'))}
+                for t in tasks if t.get('who') == 'staff']
+        return jsonify({'member': {'name': m.get('name'), 'first': (m.get('name') or '').split(' ')[0], 'role': m.get('role') or '',
+                                   'email': m.get('email')},
+                        'status': ob['status'], 'pages': pages, 'seen': seen, 'docs': docs, 'tasks': mine, 'ours': ours})
+    finally:
+        conn.close()
+
+
+@app.route('/api/public/board-welcome/<token>/seen', methods=['POST'])
+def api_board_welcome_seen(token):
+    d = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        ob = _ob_by_token(conn, token)
+        if not ob:
+            return jsonify({'error': 'Not found'}), 404
+        try:
+            seen = json.loads(ob.get('pages_seen') or '[]')
+        except Exception:
+            seen = []
+        pid = str(d.get('page_id') or '')[:64]
+        if pid and pid not in seen and fetchone(conn, 'SELECT id FROM board_ob_pages WHERE id=%s AND active=TRUE', (pid,)):
+            seen.append(pid)
+            execute(conn, 'UPDATE board_onboardings SET pages_seen=%s WHERE id=%s', (json.dumps(seen), ob['id']))
+            conn.commit()
+            ob['pages_seen'] = json.dumps(seen)
+            _ob_refresh_auto(conn, ob)
+        return jsonify({'ok': True, 'seen': seen})
+    finally:
+        conn.close()
+
+
+@app.route('/api/public/board-welcome/<token>/sign', methods=['POST'])
+def api_board_welcome_sign(token):
+    d = request.get_json(silent=True) or {}
+    name = ' '.join((d.get('name') or '').split())[:120]
+    if not d.get('agree') or len(name) < 3:
+        return jsonify({'error': 'Type your full name and check the box to sign'}), 400
+    conn = get_db()
+    try:
+        ob = _ob_by_token(conn, token)
+        if not ob:
+            return jsonify({'error': 'Not found'}), 404
+        doc = fetchone(conn, 'SELECT * FROM board_ob_docs WHERE id=%s AND active=TRUE', (d.get('doc_id'),))
+        if not doc:
+            return jsonify({'error': 'Agreement not found'}), 404
+        if fetchone(conn, 'SELECT id FROM board_ob_signatures WHERE onboarding_id=%s AND doc_id=%s', (ob['id'], doc['id'])):
+            return jsonify({'error': 'Already signed'}), 400
+        sid = str(uuid.uuid4())
+        execute(conn, '''INSERT INTO board_ob_signatures (id,onboarding_id,doc_id,doc_title,doc_version,body_html,signed_name,ip,user_agent,signed_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
+            (sid, ob['id'], doc['id'], doc['title'], doc.get('version') or 1, doc.get('body_html') or '', name,
+             (request.headers.get('X-Forwarded-For') or request.remote_addr or '').split(',')[0].strip()[:60],
+             (request.headers.get('User-Agent') or '')[:300], now_eastern()))
+        conn.commit()
+        _ob_refresh_auto(conn, ob)
+        m = fetchone(conn, 'SELECT name, email FROM board_members WHERE id=%s', (ob['member_id'],)) or {}
+        copy_link = APP_BASE_URL.rstrip('/') + f'/board-welcome/{token}/signed/{sid}'
+        try:
+            if m.get('email'):
+                subj = f"Your signed copy: {doc['title']}"
+                body = (f"<p>Thanks, {html_escape((m.get('name') or '').split(' ')[0])}. You signed the <b>{html_escape(doc['title'])}</b>.</p>"
+                        f"<p><a href=\"{copy_link}\">View or print your signed copy</a></p>")
+                send_email([m['email']], subj, build_hwtc_email_html(subj, body), source='board_onboarding')
+            starter = fetchone(conn, 'SELECT email FROM users WHERE id=%s', (ob.get('started_by'),)) if ob.get('started_by') else None
+            if starter and starter.get('email'):
+                subj = f"{m.get('name')} signed the {doc['title']}"
+                body = (f"<p><b>{html_escape(m.get('name'))}</b> signed the {html_escape(doc['title'])}.</p>"
+                        f"<p><a href=\"{APP_BASE_URL.rstrip('/')}/board/onboarding/signed/{sid}\">View the signed copy</a></p>")
+                send_email([starter['email']], subj, build_hwtc_email_html(subj, body), source='board_onboarding')
+        except Exception as e:
+            app.logger.warning(f'Onboarding signed email: {e}')
+        return jsonify({'ok': True, 'id': sid})
+    finally:
+        conn.close()
+
+
+@app.route('/board-welcome/<token>/signed/<sid>')
+def board_welcome_signed_copy(token, sid):
+    conn = get_db()
+    try:
+        ob = _ob_by_token(conn, token)
+        sig = fetchone(conn, 'SELECT * FROM board_ob_signatures WHERE id=%s AND onboarding_id=%s', (sid, ob['id'])) if ob else None
+        if not sig:
+            return 'Not found', 404
+        m = fetchone(conn, 'SELECT name FROM board_members WHERE id=%s', (ob['member_id'],)) or {}
+        return _ob_signed_page(sig, m.get('name') or '')
+    finally:
+        conn.close()
+
+
+@app.route('/api/public/board-welcome/<token>/task/<tid>', methods=['POST'])
+def api_board_welcome_task(token, tid):
+    d = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        ob = _ob_by_token(conn, token)
+        if not ob:
+            return jsonify({'error': 'Not found'}), 404
+        t = fetchone(conn, "SELECT * FROM board_ob_tasks WHERE id=%s AND onboarding_id=%s AND who='member'", (tid, ob['id']))
+        if not t or t.get('auto_key'):
+            return jsonify({'error': 'Not found'}), 404
+        execute(conn, 'UPDATE board_ob_tasks SET done_at=%s, done_by=%s WHERE id=%s',
+                (now_eastern() if d.get('done') else None, 'member' if d.get('done') else '', tid))
+        conn.commit()
+        _ob_refresh_auto(conn, ob)
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
+def _board_onboarding_reminders():
+    """Daily: remind staff owners of access tasks open 2+ days (every 3 days),
+    and the new member if they haven't signed or finished (up to 3 times)."""
+    conn = get_db()
+    try:
+        _ensure_board_ob_tables(conn)
+        for ob in (fetchall(conn, "SELECT * FROM board_onboardings WHERE status='active'") or []):
+            m = fetchone(conn, 'SELECT * FROM board_members WHERE id=%s', (ob['member_id'],))
+            if not m:
+                continue
+            due = fetchall(conn, """SELECT * FROM board_ob_tasks WHERE onboarding_id=%s AND who='staff' AND done_at IS NULL
+                AND created_at < NOW() - INTERVAL '2 days'
+                AND (reminded_at IS NULL OR reminded_at < NOW() - INTERVAL '3 days')""", (ob['id'],)) or []
+            if due:
+                _ob_email_owners(conn, ob, m, due, reminder=True)
+            mine_open = fetchone(conn, "SELECT COUNT(*) AS n FROM board_ob_tasks WHERE onboarding_id=%s AND who='member' AND done_at IS NULL", (ob['id'],))
+            started = parse_db_datetime(ob.get('started_at'))
+            last = parse_db_datetime(ob.get('member_reminded_at'))
+            if (int((mine_open or {}).get('n') or 0) and m.get('email') and int(ob.get('member_reminders') or 0) < 3
+                    and started and (now_eastern() - started).days >= 3 and (not last or (now_eastern() - last).days >= 4)):
+                try:
+                    subj = 'A few steps left to join the HWTC board'
+                    body = (f"<p>Hi {html_escape((m.get('name') or '').split(' ')[0])},</p><p>You still have a few onboarding steps to finish, "
+                            f"including signing the board agreement if you haven't yet.</p>"
+                            f"<p><a href=\"{_ob_link(ob['token'])}\">Pick up where you left off</a></p>")
+                    send_email([m['email']], subj, build_hwtc_email_html(subj, body), source='board_onboarding')
+                    execute(conn, 'UPDATE board_onboardings SET member_reminded_at=%s, member_reminders=COALESCE(member_reminders,0)+1 WHERE id=%s',
+                            (now_eastern(), ob['id']))
+                    conn.commit()
+                except Exception as e:
+                    app.logger.warning(f'Onboarding member reminder: {e}')
+    finally:
+        conn.close()
+
+
+# ─────────────────────────────────────────────
 # Class and production dates → back-end calendar events
 #
 # Every scheduled date of an open class, camp, event or production
@@ -41828,6 +42752,8 @@ def _build_and_start_scheduler():
             finally:
                 c.close()
         scheduler.add_job(_schedule_events_tick, CronTrigger(minute='7,37'), id='schedule_events_sync',
+                          max_instances=1, coalesce=True)
+        scheduler.add_job(_board_onboarding_reminders, CronTrigger(hour=9, minute=20), id='board_onboarding_reminders',
                           max_instances=1, coalesce=True)
         def _daily_ticket_report_tick():
             try:
@@ -53898,68 +54824,6 @@ def _bloombooks_key_ok():
     return bool(stored) and hmac.compare_digest(hashlib.sha256(key.encode()).hexdigest(), stored)
 
 
-# ── Show-night sales (concessions) totals for BloomBooks ───────────────────
-# Adds up concession_report() for every performance that has happened. That
-# means one Square search per performance, which is too slow to do inside the
-# BloomBooks request (it waits ~6s), so totals are worked out in a background
-# thread and kept for 10 minutes. The first request after a cold start returns
-# "pending"; BloomBooks shows the line on its next refresh.
-_CONC_TOTALS = {}       # production id -> {'at': datetime, 'data': {...}}
-_CONC_TOTALS_BUSY = set()
-
-
-def _compute_production_concessions(pid):
-    import datetime as _dtk
-    conn = get_db()
-    try:
-        perfs = fetchall(conn, '''SELECT * FROM performances WHERE production_id=%s AND status <> 'cancelled' AND performance_date <= %s
-                ORDER BY performance_date, performance_time''', (pid, today_eastern().isoformat())) or []
-        net = items = orders = cash = card = unrung = fees = fees_pending = 0
-        per, failed = [], 0
-        for pf in perfs:
-            try:
-                rep = concession_report(conn, pf, lookup_fees=True)
-            except Exception as e:
-                failed += 1
-                per.append({'id': pf['id'], 'date': str(pf['performance_date'])[:10], 'error': str(e)[:160]})
-                continue
-            un = int((rep.get('cash_box') or {}).get('unrung_cash_cents') or 0)
-            qty = sum(float(c.get('qty') or 0) for c in rep.get('categories') or [])
-            net += int(rep['net_cents']); orders += int(rep['transactions']); items += qty
-            cash += int(rep['cash_cents']); card += int(rep['card_cents']); unrung += un
-            fees += int(rep.get('card_fees_cents') or 0); fees_pending += int(rep.get('card_fees_pending') or 0)
-            per.append({'id': pf['id'], 'date': str(pf['performance_date'])[:10], 'time': pf.get('performance_time') or '',
-                        'concessions_cents': int(rep['net_cents']) + un, 'transactions': int(rep['transactions'])})
-        data = {'concessions_cents': net + unrung, 'square_net_cents': net, 'unrung_cash_cents': unrung,
-                'cash_cents': cash, 'card_cents': card, 'items': int(items), 'orders': orders,
-                'card_fees_cents': fees, 'card_fees_pending': fees_pending,
-                'performances_counted': len(perfs) - failed, 'performances_failed': failed, 'by_performance': per,
-                'categories_filter': sorted(json.loads(_setting(conn, 'sales_categories') or '[]') or [])}
-        _CONC_TOTALS[pid] = {'at': _dtk.datetime.now(), 'data': data}
-    except Exception as e:
-        print(f'[CONCESSIONS] totals for production {pid} failed: {e}')
-    finally:
-        _CONC_TOTALS_BUSY.discard(pid)
-        try: conn.close()
-        except Exception: pass
-
-
-def production_concession_totals(pid):
-    """Cached totals (possibly up to 10 minutes old), or None while the first
-    calculation is still running. Starts a refresh in the background when the
-    cached copy is missing or stale."""
-    import datetime as _dtk
-    import threading
-    if not SQUARE_ACCESS_TOKEN:
-        return None
-    entry = _CONC_TOTALS.get(pid)
-    stale = not entry or (_dtk.datetime.now() - entry['at']).total_seconds() > 600
-    if stale and pid not in _CONC_TOTALS_BUSY:
-        _CONC_TOTALS_BUSY.add(pid)
-        threading.Thread(target=_compute_production_concessions, args=(pid,), daemon=True).start()
-    return entry['data'] if entry else None
-
-
 def production_financials(conn, pid):
     prod = fetchone(conn, '''SELECT id, name, slug, stage, status, start_date, end_date FROM productions WHERE id=%s''', (pid,))
     if not prod:
@@ -53995,11 +54859,7 @@ def production_financials(conn, pid):
     ticket_cents = int(tix.get('ticket_cents') or 0)
     svc = int(om.get('service_fee_cents') or 0)
     sq = int(om.get('square_fee_cents') or 0)
-    conc = production_concession_totals(prod['id'])
-    conc_cents = int(conc['concessions_cents']) if conc else 0
-    conc_fees = int(conc.get('card_fees_cents') or 0) if conc else 0
-    conc_by_perf = {p['id']: p for p in (conc or {}).get('by_performance') or []}
-    out = {
+    return {
         'production': {'id': prod['id'], 'name': prod['name'], 'slug': prod.get('slug'), 'stage': prod.get('stage'),
                        'status': prod.get('status'), 'start_date': prod.get('start_date'), 'end_date': prod.get('end_date')},
         'as_of': now_eastern().strftime('%Y-%m-%dT%H:%M:%S') + ' America/New_York',
@@ -54009,33 +54869,22 @@ def production_financials(conn, pid):
             'presale_ticket_sales_cents': int(tix.get('presale_cents') or 0),
             'service_fees_cents': svc,
             'program_ads_cents': int(ads.get('c') or 0),
-            **({'concessions_cents': conc_cents} if conc else {}),
             'discounts_given_cents': int(om.get('discount_cents') or 0),
             'refunds_cents': int(refunds.get('c') or 0)},
         'contributed_revenue': {'checkout_donations_cents': donations},
-        'expenses': {'square_processing_fees_cents': sq, 'square_fees_still_pending_orders': int(om.get('fees_pending') or 0),
-                     **({'concession_square_fees_cents': conc_fees,
-                         'concession_fees_still_pending': int(conc.get('card_fees_pending') or 0)} if conc else {})},
-        'net_cents': ticket_cents + svc + donations + int(ads.get('c') or 0) + conc_cents - sq - conc_fees,
+        'expenses': {'square_processing_fees_cents': sq, 'square_fees_still_pending_orders': int(om.get('fees_pending') or 0)},
+        'net_cents': ticket_cents + svc + donations + int(ads.get('c') or 0) - sq,
         'counts': {'tickets_sold': int(tix.get('tickets') or 0), 'orders': int(om.get('orders') or 0),
                    'comps': int(tix.get('comps') or 0), 'comp_face_value_cents': int(tix.get('comp_face_cents') or 0),
-                   'program_ad_items': int(ads.get('n') or 0),
-                   **({'concession_items': conc['items'], 'concession_orders': conc['orders']} if conc else {})},
-        'concessions': (dict(conc, status='ready') if conc
-                        else {'status': 'pending' if SQUARE_ACCESS_TOKEN else 'square_not_connected'}),
+                   'program_ad_items': int(ads.get('n') or 0)},
         'performances': [{'id': r['id'], 'date': str(r['performance_date'])[:10], 'time': r.get('performance_time') or '',
                           'status': r.get('status'), 'tickets_sold': int(r['tickets'] or 0), 'ticket_sales_cents': int(r['ticket_cents'] or 0),
                           'service_fees_cents': int((perf_fees.get(r['id']) or {}).get('service_fee_cents') or 0),
-                          'square_processing_fees_cents': int((perf_fees.get(r['id']) or {}).get('square_fee_cents') or 0),
-                          **({'concessions_cents': conc_by_perf[r['id']].get('concessions_cents', 0)} if r['id'] in conc_by_perf else {})}
+                          'square_processing_fees_cents': int((perf_fees.get(r['id']) or {}).get('square_fee_cents') or 0)}
                          for r in perfs],
-        'notes': ('net_cents = ticket sales + service fees + checkout donations + program ads + concessions '
-                  '- Square processing fees on tickets and on concession card sales '
-                  '(Square fees on program ads are not yet tracked, so net is slightly high when ads exist). '
-                  'Concessions = in-person Square sales in each performance\'s sales window, in the show-night sales categories, '
-                  'net of refunds, plus unrung cash from the cash box count. Test orders excluded. '
+        'notes': ('net_cents = ticket sales + service fees + checkout donations + program ads - Square processing fees '
+                  '(Program ad Square fees are not yet tracked, so net is slightly high when ads exist). Test orders excluded. '
                   'Checkout donations are contributed revenue, not show earned revenue.')}
-    return out
 
 
 @app.route('/api/integrations/bloombooks/productions', methods=['GET'])
@@ -57089,97 +57938,6 @@ def update_performance(fid):
     row = fetchone(conn, 'SELECT * FROM performances WHERE id=%s', (fid,))
     conn.close()
     return jsonify(row or {'ok': True})
-
-
-@app.route('/api/performances/<fid>/copy', methods=['POST'])
-def copy_performance(fid):
-    """Copy a performance to one or more new dates — venue, seat map, GA
-    capacity, notes, rush on/off, which ticket types are enabled, and
-    (optionally) held/blocked seats all come along. Each copy starts as a
-    draft with no orders. Body: {"dates": [{"performance_date": "YYYY-MM-DD",
-    "performance_time": "19:30", "name": ""}, ...], "copy_seat_blocks": bool}.
-    Sales open stays the same (it's usually one date for the whole run);
-    sales close, doors time and seat-hold dates move with the performance."""
-    import datetime as _dt
-    err = _require_ticketing()
-    if err: return err
-    d = request.json or {}
-    targets = [t for t in (d.get('dates') or []) if (t.get('performance_date') or '').strip()]
-    if not targets:
-        return jsonify({'error': 'Pick at least one date to copy to'}), 400
-    if len(targets) > 30:
-        return jsonify({'error': 'Copy to 30 dates or fewer at a time'}), 400
-    conn = get_db()
-    try:
-        src = fetchone(conn, 'SELECT * FROM performances WHERE id=%s', (fid,))
-        if not src:
-            return jsonify({'error': 'Performance not found'}), 404
-        skip = {'id', 'performance_date', 'performance_time', 'doors_time', 'name', 'status',
-                'sales_open_at', 'sales_close_at', 'created_at', 'updated_at', 'auto_sold_out'}
-        cols = [r['column_name'] for r in fetchall(conn, """SELECT column_name FROM information_schema.columns
-                WHERE table_name='performances' AND table_schema=current_schema() ORDER BY ordinal_position""")
-                if r['column_name'] not in skip]
-        col_sql = ', '.join('"%s"' % c for c in cols)
-
-        def _parse_dt(day, tm):
-            try:
-                return _dt.datetime.fromisoformat(str(day)[:10] + 'T' + ((tm or '00:00').strip()[:5] or '00:00'))
-            except ValueError:
-                return None
-
-        def _shift(val, delta, day_delta):
-            """Move a 'YYYY-MM-DDTHH:MM' value by delta, or a 'YYYY-MM-DD' value
-            by day_delta (calendar days); leave anything else alone."""
-            v = (val or '').strip()
-            if not v:
-                return v
-            try:
-                if len(v) == 10:
-                    return (_dt.date.fromisoformat(v) + _dt.timedelta(days=day_delta)).isoformat() if day_delta is not None else v
-                return (_dt.datetime.fromisoformat(v[:16]) + delta).strftime('%Y-%m-%dT%H:%M') if delta is not None else v
-            except ValueError:
-                return v
-
-        src_start = _parse_dt(src.get('performance_date'), src.get('performance_time'))
-        src_doors = _parse_dt(src.get('performance_date'), src.get('doors_time')) if src.get('doors_time') else None
-        enabled = [r['ticket_type_id'] for r in fetchall(conn,
-                   'SELECT ticket_type_id FROM performance_ticket_types WHERE performance_id=%s', (fid,))]
-        blocks = fetchall(conn, 'SELECT seat_id, holder_name, note, hold_until FROM performance_seat_blocks WHERE performance_id=%s',
-                          (fid,)) if d.get('copy_seat_blocks') else []
-        created = []
-        for t in targets:
-            day = t['performance_date'].strip()[:10]
-            tm = (t.get('performance_time') if t.get('performance_time') is not None else src.get('performance_time')) or ''
-            tm = tm.strip()
-            new_start = _parse_dt(day, tm)
-            delta = (new_start - src_start) if (new_start and src_start) else None
-            day_delta = (new_start.date() - src_start.date()).days if (new_start and src_start) else None
-            doors = ''
-            if src_doors and src_start and new_start:
-                doors = (new_start - (src_start - src_doors)).strftime('%H:%M')
-            new_id = str(uuid.uuid4())
-            execute(conn, f'''INSERT INTO performances (id, performance_date, performance_time, doors_time, name, status,
-                    sales_open_at, sales_close_at{", " + col_sql if cols else ""})
-                SELECT %s, %s, %s, %s, %s, 'draft', %s, %s{", " + col_sql if cols else ""} FROM performances WHERE id=%s''',
-                (new_id, day, tm, doors, (t.get('name') or '').strip(),
-                 (src.get('sales_open_at') or ''), _shift(src.get('sales_close_at'), delta, day_delta), fid))
-            for tid in enabled:
-                execute(conn, 'INSERT INTO performance_ticket_types (performance_id, ticket_type_id) VALUES (%s,%s) ON CONFLICT DO NOTHING',
-                        (new_id, tid))
-            for b in blocks:
-                execute(conn, '''INSERT INTO performance_seat_blocks (id, performance_id, seat_id, holder_name, note, hold_until, created_by)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (performance_id, seat_id) DO NOTHING''',
-                    (uuid.uuid4().hex, new_id, b['seat_id'], b['holder_name'], b.get('note') or '',
-                     _shift(b.get('hold_until'), delta, day_delta) or None, session.get('name') or session.get('email') or ''))
-            created.append({'id': new_id, 'performance_date': day, 'performance_time': tm})
-        conn.commit()
-        return jsonify({'ok': True, 'created': created, 'ticket_types': len(enabled), 'seat_blocks': len(blocks)})
-    except Exception as e:
-        conn.rollback()
-        app.logger.warning(f'copy performance {fid} failed: {e}')
-        return jsonify({'error': 'Could not copy the performance'}), 500
-    finally:
-        conn.close()
 
 
 @app.route('/api/performances/<fid>/status', methods=['POST'])
@@ -62808,41 +63566,7 @@ def _sales_window(perf):
     return opens, start + _dtw.timedelta(hours=4)
 
 
-_POS_FEE_CACHE = {}   # Square payment id -> settled processing fee (cents); final fees never change
-
-
-def _pos_tender_fee(t, lookup):
-    """Square's processing fee on one in-person tender, in cents. Cash and
-    other non-card tenders have none. Returns None while Square hasn't
-    reported the fee yet (it can take a few minutes after a sale)."""
-    if t.get('type') not in ('CARD', 'WALLET'):
-        return 0
-    pf = (t.get('processing_fee_money') or {}).get('amount')
-    if pf is not None:
-        return int(pf)
-    pid = t.get('payment_id') or t.get('id')
-    if not pid:
-        return None
-    if pid in _POS_FEE_CACHE:
-        return _POS_FEE_CACHE[pid]
-    if not lookup:
-        return None
-    try:
-        r = requests.get(f'{SQUARE_API_BASE}/v2/payments/{pid}', headers=square_headers(), timeout=6)
-        fees = ((r.json() or {}).get('payment') or {}).get('processing_fee') or []
-    except Exception:
-        return None
-    if not fees:
-        return None
-    fee = sum(int((f.get('amount_money') or {}).get('amount') or 0) for f in fees)
-    _POS_FEE_CACHE[pid] = fee
-    return fee
-
-
-def concession_report(conn, perf, start_local=None, end_local=None, lookup_fees=False):
-    """lookup_fees=True also asks Square for any card fee the order doesn't
-    carry yet (one call per such payment) — used by the background totals for
-    BloomBooks, not by the live Concessions screen."""
+def concession_report(conn, perf, start_local=None, end_local=None):
     from zoneinfo import ZoneInfo
     import datetime as _dtc
     w_start, w_end = _sales_window(perf)
@@ -62886,7 +63610,6 @@ def concession_report(conn, perf, start_local=None, end_local=None, lookup_fees=
         nm, cat = cat_map.get(li.get('catalog_object_id'), ('', ''))
         return nm, cat or ('Custom amounts' if not li.get('catalog_object_id') else 'Uncategorized')
     total = cash = card = other = refunds = 0
-    fees = fees_pending = 0
     counted = 0
     cats = {}
     for o in pos:
@@ -62902,9 +63625,6 @@ def concession_report(conn, perf, start_local=None, end_local=None, lookup_fees=
         total += amt; refunds += ref
         for t in o.get('tenders') or []:
             a = int(round(int(((t.get('amount_money') or {}).get('amount')) or 0) * share))
-            fee = _pos_tender_fee(t, lookup_fees)
-            if fee is None: fees_pending += 1
-            else: fees += int(round(fee * share))
             if t.get('type') == 'CASH': cash += a
             elif t.get('type') == 'CARD': card += a
             else: other += a
@@ -62931,7 +63651,6 @@ def concession_report(conn, perf, start_local=None, end_local=None, lookup_fees=
             'categories_filter': sorted(allowed), 'catalog_error': _CATALOG_INDEX.get('error') or '',
             'transactions': counted, 'total_cents': total, 'refunds_cents': refunds, 'net_cents': total - refunds,
             'avg_cents': int(total / counted) if counted else 0, 'cash_cents': cash, 'card_cents': card, 'other_cents': other,
-            'card_fees_cents': fees, 'card_fees_pending': fees_pending,
             'categories': cat_list,
             'cash_box': {'starting_cash_cents': box.get('starting_cash_cents'), 'ending_cash_cents': box.get('ending_cash_cents'),
                          'unrung_cash_cents': box.get('unrung_cash_cents') or 0, 'notes': box.get('notes') or '',

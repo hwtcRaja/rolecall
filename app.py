@@ -19240,6 +19240,7 @@ def get_nav_icons():
     icons = {r['key']: r['lucide_name'] for r in rows}
     # Newer sidebar items get a sensible icon until an admin picks another
     icons.setdefault('season-planner', 'calendar-range')
+    icons.setdefault('grants', 'hand-coins')
     return jsonify(icons)
 
 @app.route('/api/nav-icons', methods=['PUT'])
@@ -37511,6 +37512,7 @@ def _grants_ready(conn):
     for sql in GRANTS_TABLES:
         execute(conn, sql)
     conn.commit()
+    _grant_sources_ready(conn)
 
 
 def _grants_settings(conn):
@@ -37704,6 +37706,178 @@ def _grants_block(g):
     return {'type': 'section', 'text': {'type': 'mrkdwn', 'text': t[:2900]}}
 
 
+
+# ── Grant sources: grants.gov plus funders' own grant pages ──
+# Most state and local funders have no API, so a "page" source is a funder's
+# grants page. Each scan fetches it; if its text changed since last time,
+# Claude reads it and pulls out the open or upcoming opportunities, scored
+# for fit the same way as grants.gov ones.
+GRANT_SOURCE_DEFAULTS = [
+    ('grants_gov', 'grants.gov (federal)', 'https://www.grants.gov'),
+    ('page', 'United Arts of Central Florida (incl. Orange County grants)', 'https://unitedartscfl.org/eligibility/nonprofits/'),
+    ('page', 'Florida Division of Arts and Culture', 'https://dos.fl.gov/cultural/grants/grant-programs/'),
+    ('page', 'Orange County Arts & Cultural Affairs', 'https://ocfl.net/CultureParks/Funding.aspx'),
+]
+
+
+def _grant_sources_ready(conn):
+    execute(conn, """CREATE TABLE IF NOT EXISTS grant_sources (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'page', name TEXT NOT NULL DEFAULT '', url TEXT DEFAULT '',
+        active BOOLEAN DEFAULT TRUE, last_checked TIMESTAMP, last_hash TEXT DEFAULT '', last_status TEXT DEFAULT '',
+        last_error TEXT DEFAULT '', last_found INTEGER DEFAULT 0, sort_order INTEGER DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+    execute(conn, "ALTER TABLE grant_opportunities ADD COLUMN IF NOT EXISTS source_id TEXT DEFAULT ''")
+    execute(conn, "ALTER TABLE grant_opportunities ADD COLUMN IF NOT EXISTS source_name TEXT DEFAULT ''")
+    conn.commit()
+    if (_setting(conn, 'grants_sources_seeded', '') or '') != '1':
+        for i, (kind, name, url) in enumerate(GRANT_SOURCE_DEFAULTS):
+            if kind == 'grants_gov' and fetchone(conn, "SELECT id FROM grant_sources WHERE kind='grants_gov'"):
+                continue
+            execute(conn, 'INSERT INTO grant_sources (id, kind, name, url, sort_order) VALUES (%s,%s,%s,%s,%s)',
+                    (str(uuid.uuid4()), kind, name, url, i))
+        _set_setting(conn, 'grants_sources_seeded', '1')
+        conn.commit()
+
+
+def _grants_page_text(url):
+    """Fetch a page and turn it into readable text, keeping link targets so
+    each opportunity can point at its own page."""
+    import requests as _rq
+    import html as _h
+    from urllib.parse import urljoin
+    r = _rq.get(url, timeout=30, headers={'User-Agent': 'Mozilla/5.0 (compatible; HWTC-RoleCall grant finder; +https://rolecall.hwtco.org)'})
+    if r.status_code >= 400:
+        raise RuntimeError(f'the page returned HTTP {r.status_code}')
+    raw = r.text[:2_000_000]
+    raw = re.sub(r'(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1>', ' ', raw)
+    raw = re.sub(r'(?is)<(nav|footer)[^>]*>.*?</\1>', ' ', raw)
+
+    def link(m):
+        href = (m.group(1) or '').strip()
+        text = re.sub(r'<[^>]+>', ' ', m.group(2) or '')
+        text = re.sub(r'\s+', ' ', text).strip()
+        if not text or href.startswith(('#', 'javascript:', 'mailto:', 'tel:')):
+            return ' ' + text + ' '
+        return f' {text} [{urljoin(url, href)}] '
+    raw = re.sub(r'(?is)<a\s[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', link, raw)
+    raw = re.sub(r'(?i)<(br|/p|/div|/li|/h\d|/tr)[^>]*>', '\n', raw)
+    txt = _h.unescape(re.sub(r'<[^>]+>', ' ', raw))
+    txt = re.sub(r'[ \t\r\f\v]+', ' ', txt)
+    txt = re.sub(r'\n\s*\n+', '\n', txt).strip()
+    return txt
+
+
+def _grants_extract_page(src, text, profile):
+    """Claude reads a funder's page and returns the opportunities on it, each scored."""
+    api_key = os.environ.get('ANTHROPIC_API_KEY', '').strip()
+    if not api_key:
+        return None
+    import requests as _rq
+    system = ('You read a grant funder\'s web page and list the grant opportunities on it that an ORGANIZATION could apply for, '
+              'then judge each one\'s fit for the organization described. Include opportunities that are open now or open in the future; '
+              'leave out ones whose deadline has clearly passed with no upcoming cycle, calls for individual artists only, and volunteer or panelist calls. '
+              'Fit scale: 5 strong fit, 4 good fit, 3 possible, 2 weak, 1 not eligible or irrelevant. Be strict about eligibility (county, organization type, years of history, match).\n'
+              'Respond with ONLY a JSON object, no markdown: {"opportunities": [{"title": "", "deadline": "YYYY-MM-DD or empty", '
+              '"application_period": "short text, e.g. Aug 2026 – Oct 2026", "award_min": number or null, "award_max": number or null, '
+              '"match_required": true/false/null, "eligibility": "short", "summary": "one or two sentences", "url": "the opportunity\'s own link from the page, or empty", '
+              '"fit_score": 1-5, "reason": "one or two plain sentences", "action": "one short next step"}]}. '
+              'Use an empty list if the page has none.')
+    content = (f'TODAY: {today_eastern().isoformat()}\n\nORGANIZATION\n{profile}\n\nFUNDER: {src["name"]}\nPAGE: {src["url"]}\n\n'
+               f'PAGE TEXT (links in [brackets])\n{text[:24000]}')
+    resp = _rq.post('https://api.anthropic.com/v1/messages',
+                    headers={'x-api-key': api_key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json'},
+                    json={'model': 'claude-sonnet-5', 'max_tokens': 4000, 'thinking': {'type': 'disabled'},
+                          'system': system, 'messages': [{'role': 'user', 'content': content}]}, timeout=90)
+    if resp.status_code != 200:
+        raise RuntimeError(f'Claude API error {resp.status_code}')
+    raw = ''.join(b.get('text', '') for b in (resp.json().get('content') or []) if b.get('type') == 'text').strip()
+    raw = re.sub(r'^```(json)?|```$', '', raw, flags=re.M).strip()
+    return (json.loads(raw) or {}).get('opportunities') or []
+
+
+def _grants_check_page(conn, src, cfg, force=False):
+    """Check one page source. Returns (new_matches, note)."""
+    import hashlib as _hl
+    from urllib.parse import urljoin
+    try:
+        text = _grants_page_text(src['url'])
+    except Exception as e:
+        execute(conn, "UPDATE grant_sources SET last_checked=CURRENT_TIMESTAMP, last_status='error', last_error=%s WHERE id=%s",
+                (f"Couldn't load the page: {e}"[:400], src['id']))
+        conn.commit()
+        return [], f"{src['name']}: couldn't load the page"
+    h = _hl.sha256(text.encode('utf-8', 'ignore')).hexdigest()
+    if h == (src.get('last_hash') or '') and not force:
+        execute(conn, "UPDATE grant_sources SET last_checked=CURRENT_TIMESTAMP, last_status='unchanged', last_error='' WHERE id=%s", (src['id'],))
+        conn.commit()
+        return [], ''
+    if len(text) < 200:
+        execute(conn, "UPDATE grant_sources SET last_checked=CURRENT_TIMESTAMP, last_status='error', last_error=%s WHERE id=%s",
+                ('The page loaded but had almost no text (it may need JavaScript to show its grants). Try a more specific page on the same site.', src['id']))
+        conn.commit()
+        return [], f"{src['name']}: page had no readable text"
+    try:
+        opps = _grants_extract_page(src, text, cfg['profile'])
+    except Exception as e:
+        execute(conn, "UPDATE grant_sources SET last_checked=CURRENT_TIMESTAMP, last_status='error', last_error=%s WHERE id=%s",
+                (f"Couldn't read the grants on the page: {e}"[:400], src['id']))
+        conn.commit()
+        return [], f"{src['name']}: couldn't read the page"
+    if opps is None:
+        # No Claude key: just say when the page changes (not on the first look)
+        changed = bool(src.get('last_hash'))
+        execute(conn, "UPDATE grant_sources SET last_checked=CURRENT_TIMESTAMP, last_hash=%s, last_status=%s, last_error=%s WHERE id=%s",
+                (h, 'changed' if changed else 'ok', 'Set ANTHROPIC_API_KEY so RoleCall can read the grants on this page.', src['id']))
+        conn.commit()
+        return ([{'_page_changed': True, 'title': f"{src['name']}: grants page changed", 'url': src['url'], 'agency': src['name'],
+                  'fit_score': 3, 'reason': 'The page changed since the last check. Have a look for new opportunities.', 'action': ''}] if changed else []), ''
+    new = []
+    for o in opps:
+        title = (o.get('title') or '').strip()[:300]
+        if not title:
+            continue
+        oid = _hl.sha1(f"{src['id']}|{title.lower()}".encode()).hexdigest()[:24]
+        try:
+            sc = max(1, min(5, int(o.get('fit_score') or 1)))
+        except (TypeError, ValueError):
+            sc = 1
+        deadline = _grants_date(o.get('deadline') or '')
+        url = (o.get('url') or '').strip()
+        url = urljoin(src['url'], url) if url else src['url']
+
+        def num(v):
+            try:
+                return int(float(v)) if v not in (None, '') else None
+            except (TypeError, ValueError):
+                return None
+        summ = (o.get('summary') or '').strip()
+        if o.get('application_period'):
+            summ = (summ + f" Application period: {o['application_period']}.").strip()
+        existing = fetchone(conn, "SELECT id FROM grant_opportunities WHERE source='page' AND opp_id=%s", (oid,))
+        if existing:
+            execute(conn, '''UPDATE grant_opportunities SET close_date=COALESCE(NULLIF(%s,''), close_date), summary=%s, url=%s,
+                updated_at=CURRENT_TIMESTAMP WHERE id=%s''', (deadline, summ[:3000], url, existing['id']))
+            continue
+        gid = str(uuid.uuid4())
+        g = {'id': gid, 'title': title, 'agency': src['name'], 'close_date': deadline, 'opp_status': '', 'url': url,
+             'award_floor': num(o.get('award_min')), 'award_ceiling': num(o.get('award_max')),
+             'cost_sharing': o.get('match_required') if isinstance(o.get('match_required'), bool) else None,
+             'fit_score': sc, 'reason': (o.get('reason') or '').strip()[:600], 'action': (o.get('action') or '').strip()[:300]}
+        execute(conn, '''INSERT INTO grant_opportunities (id, source, opp_id, source_id, source_name, title, agency, close_date, url, summary,
+                award_floor, award_ceiling, eligibility, cost_sharing, fit_score, reason, action, scored_by, status)
+            VALUES (%s,'page',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'claude',%s) ON CONFLICT (source, opp_id) DO NOTHING''',
+            (gid, oid, src['id'], src['name'], title, src['name'], deadline, url, summ[:3000], g['award_floor'], g['award_ceiling'],
+             (o.get('eligibility') or '').strip()[:1500], g['cost_sharing'], sc, g['reason'], g['action'],
+             'new' if sc >= cfg['min_score'] else 'passed'))
+        if sc >= cfg['min_score']:
+            new.append(g)
+    execute(conn, "UPDATE grant_sources SET last_checked=CURRENT_TIMESTAMP, last_hash=%s, last_status='ok', last_error='', last_found=%s WHERE id=%s",
+            (h, len(opps), src['id']))
+    conn.commit()
+    return new, ''
+
+
+
 def run_grants_scan(triggered_by='schedule'):
     """Search, fetch details for new ones, score, store, alert. Returns a summary dict."""
     if not _grants_scan_lock.acquire(blocking=False):
@@ -37713,7 +37887,8 @@ def run_grants_scan(triggered_by='schedule'):
     try:
         _grants_ready(conn)
         cfg = _grants_settings(conn)
-        searches = [s.strip() for s in (cfg['searches'] or '').splitlines() if s.strip()][:12]
+        gov_on = bool(fetchone(conn, "SELECT id FROM grant_sources WHERE kind='grants_gov' AND active=TRUE"))
+        searches = [s.strip() for s in (cfg['searches'] or '').splitlines() if s.strip()][:12] if gov_on else []
         seen = {}
         for kw in searches:
             try:
@@ -37760,11 +37935,23 @@ def run_grants_scan(triggered_by='schedule'):
                 g['id'] = gid
                 new_matches.append(g)
             _gr_time.sleep(0.25)
+        # Funders' own grant pages
+        summary['pages'] = 0
+        page_notes = []
+        for src in (fetchall(conn, "SELECT * FROM grant_sources WHERE kind='page' AND active=TRUE ORDER BY sort_order, name") or []):
+            got, note = _grants_check_page(conn, src, cfg)
+            summary['pages'] += 1
+            summary['new'] += len([g for g in got if not g.get('_page_changed')])
+            new_matches.extend(got)
+            if note:
+                page_notes.append(note)
+        if page_notes:
+            summary['error'] = (summary['error'] + ' ' if summary['error'] else '') + '; '.join(page_notes)
         summary['matches'] = len(new_matches)
         if new_matches and cfg['slack_channel']:
             new_matches.sort(key=lambda x: (-x['fit_score'], x.get('close_date') or '9999'))
             shown = new_matches[:10]
-            blocks = [{'type': 'header', 'text': {'type': 'plain_text', 'text': f"🎭 {len(new_matches)} new grant{'s' if len(new_matches) != 1 else ''} that could fit HWTC"}}]
+            blocks = [{'type': 'header', 'text': {'type': 'plain_text', 'text': f"🎭 {len(new_matches)} new grant{'s' if len(new_matches) != 1 else ''} that could fit HWTC"[:150]}}]
             for g in shown:
                 blocks.append(_grants_block(g))
             more = f'{len(new_matches) - len(shown)} more in RoleCall. ' if len(new_matches) > len(shown) else ''
@@ -37772,7 +37959,7 @@ def run_grants_scan(triggered_by='schedule'):
             ok, err = _grants_slack(conn, f'{len(new_matches)} new grants that could fit HWTC', blocks)
             summary['alerted'] = ok
             if ok:
-                execute(conn, 'UPDATE grant_opportunities SET alerted_at=CURRENT_TIMESTAMP WHERE id = ANY(%s)', ([g['id'] for g in new_matches],))
+                execute(conn, 'UPDATE grant_opportunities SET alerted_at=CURRENT_TIMESTAMP WHERE id = ANY(%s)', ([g['id'] for g in new_matches if g.get('id')],))
             else:
                 summary['error'] = (summary['error'] + ' ' if summary['error'] else '') + f'Slack: {err}'
         stamp = now_eastern().strftime('%Y-%m-%d %H:%M')
@@ -37839,6 +38026,7 @@ def api_grants_list():
         _grants_ready(conn)
         rows = fetchall(conn, 'SELECT * FROM grant_opportunities ORDER BY first_seen DESC LIMIT 1000') or []
         cfg = _grants_settings(conn)
+        cfg['sources'] = fetchall(conn, 'SELECT id, kind, name, url, active, last_checked, last_status, last_error, last_found FROM grant_sources ORDER BY sort_order, created_at') or []
         try:
             cfg['last_result'] = json.loads(cfg['last_result']) if cfg['last_result'] else None
         except Exception:
@@ -37885,6 +38073,68 @@ def api_grants_settings():
         return jsonify({'ok': True})
     finally:
         conn.close()
+
+
+@app.route('/api/grants/sources', methods=['POST'])
+@app.route('/api/grants/sources/<sid>', methods=['PUT', 'DELETE'])
+def api_grant_sources(sid=None):
+    err = require_permission('donors')
+    if err: return err
+    d = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        _grants_ready(conn)
+        if request.method == 'DELETE':
+            execute(conn, "DELETE FROM grant_sources WHERE id=%s AND kind='page'", (sid,))
+            conn.commit()
+            return jsonify({'ok': True})
+        name = (d.get('name') or '').strip()[:120]
+        url = (d.get('url') or '').strip()[:500]
+        if url and not re.match(r'^https?://', url, re.I):
+            url = 'https://' + url
+        if request.method == 'POST':
+            if not url or not re.match(r'^https?://[^\s/]+\.[^\s]+', url):
+                return jsonify({'error': "Paste the full address of the funder's grants page"}), 400
+            if not name:
+                from urllib.parse import urlparse
+                name = urlparse(url).netloc.replace('www.', '')
+            mx = (fetchone(conn, 'SELECT COALESCE(MAX(sort_order),0)+1 AS n FROM grant_sources') or {}).get('n') or 0
+            nid = str(uuid.uuid4())
+            execute(conn, "INSERT INTO grant_sources (id, kind, name, url, sort_order) VALUES (%s,'page',%s,%s,%s)", (nid, name, url, mx))
+            conn.commit()
+            return jsonify({'ok': True, 'id': nid})
+        sets, vals = [], []
+        if 'active' in d: sets.append('active=%s'); vals.append(bool(d['active']))
+        if name: sets.append('name=%s'); vals.append(name)
+        if url: sets.append("url=%s, last_hash=''"); vals.append(url)
+        if sets:
+            execute(conn, f"UPDATE grant_sources SET {', '.join(sets)} WHERE id=%s", tuple(vals) + (sid,))
+            conn.commit()
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
+@app.route('/api/grants/sources/<sid>/check', methods=['POST'])
+def api_grant_source_check(sid):
+    """Check one funder page right now (adds anything new; no Slack post)."""
+    err = require_permission('donors')
+    if err: return err
+    if not _grants_scan_lock.acquire(blocking=False):
+        return jsonify({'error': 'A scan is running. Try again in a minute.'}), 409
+    conn = get_db()
+    try:
+        _grants_ready(conn)
+        src = fetchone(conn, "SELECT * FROM grant_sources WHERE id=%s AND kind='page'", (sid,))
+        if not src:
+            return jsonify({'error': 'Not found'}), 404
+        got, note = _grants_check_page(conn, src, _grants_settings(conn), force=True)
+        src = fetchone(conn, 'SELECT * FROM grant_sources WHERE id=%s', (sid,))
+        return jsonify({'ok': not note, 'found': src.get('last_found') or 0, 'new_matches': len([g for g in got if not g.get('_page_changed')]),
+                        'status': src.get('last_status'), 'error': src.get('last_error') or ''})
+    finally:
+        conn.close()
+        _grants_scan_lock.release()
 
 
 @app.route('/api/grants/scan', methods=['POST'])

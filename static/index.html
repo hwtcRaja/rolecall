@@ -756,6 +756,7 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
         <div class="nav-section">Donors &amp; Sponsors</div>
         <div class="nav-item" onclick="navTo('donors',this)"><span class="nav-icon" id="ni-donors"></span>All Donors</div>
         <div class="nav-item" onclick="navTo('donor-campaigns',this)"><span class="nav-icon" id="ni-donor-campaigns"></span>Campaigns</div>
+        <div class="nav-item" onclick="navTo('grants',this)"><span class="nav-icon" id="ni-grants"></span>Grants</div>
         <div class="nav-item" onclick="navTo('donor-tiers',this)"><span class="nav-icon" id="ni-donor-tiers"></span>Tiers &amp; Benefits</div>
         <div class="nav-item" onclick="navTo('donor-benefits',this)"><span class="nav-icon" id="ni-donor-benefits"></span>Donor Benefits</div>
         <div class="nav-item" onclick="navTo('donor-templates',this)"><span class="nav-icon" id="ni-donor-templates"></span>Donor Email Templates</div>
@@ -1722,6 +1723,16 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
  </section>
 
  <!-- DONOR EMAIL TEMPLATES PAGE -->
+ <section class="page" id="page-grants">
+ <div class="page-header">
+ <div>
+ <div class="page-title">Grants</div>
+ <div class="page-subtitle">Grant opportunities that could fit HWTC, found every week on grants.gov and scored for fit</div>
+ </div>
+ <div class="page-actions"><button class="btn btn-secondary" onclick="grOpenSettings()">Settings</button><button class="btn btn-primary" onclick="grScanNow()">Scan now</button></div>
+ </div>
+ <div id="grants-body"><div style="color:var(--text-muted);font-size:13px">Loading…</div></div>
+ </section>
  <section class="page" id="page-donor-templates">
  <div class="page-header">
  <div>
@@ -5038,6 +5049,7 @@ const NAV_PERM_MAP = {
  'donor-tiers': 'donor_tiers',
  'donor-benefits': 'donor_benefits',
  'donor-templates': 'donor_templates',
+ 'grants': 'donors',
  'oncall': 'oncall',
  'hours-store': 'hours_store',
  'responsibility': 'responsibility_grid',
@@ -5281,6 +5293,7 @@ function navTo(page,el){
  if(page==='donor-tiers') loadTiersPage()
  if(page==='donor-benefits') loadDonorBenefitsPage()
  if(page==='donor-templates') loadTemplatesPage()
+ if(page==='grants') loadGrantsPage()
  if(page==='marquee') loadMarqueePage()
  if(page==='refund-requests') loadRefundRequestsPage()
   if(page==='my-time') loadMyTimePage()
@@ -11868,7 +11881,7 @@ const NAV_ICON_DEFAULTS = {
  events:'', marquee:'', 'refund-requests':'', productions:'', youth:'', 'youth-programs-page':'',
  'rising-stars-page':'', 'portal-admin':'', 'youth-signin':'', carpools:'',
  'event-logs':'', notifications:'', settings:'', reports:'',
- donors:'', 'donor-campaigns':'', 'donor-tiers':'', 'donor-benefits':'', 'donor-templates':'',
+ donors:'', 'donor-campaigns':'', 'donor-tiers':'', 'donor-benefits':'', 'donor-templates':'', grants:'',
   board:'', directors:'', 'my-time':'', 'space-requests':'', surveys:'', rentals:'', 'email-templates-page':'', 'show-contracts':'',
  'step-up-holds':'',
   oncall:'', 'hours-store':'', responsibility:'', licensing:'', talent:'', inbox:'', patrons:'', proposals:'',
@@ -46718,6 +46731,166 @@ function obcEditDoc(id){
    if(r && r.error){ toast(r.error, 'error'); return false }
    toast('Saved', 'success'); obcReload(); return true
   })
+}
+
+</script>
+<script>
+// ══ Grants finder (Donors & Sponsors → Grants) ═════════════════════════════
+var _gr = {rows: [], settings: {}, today: '', tab: 'new', q: '', hideClosed: true, open: {}, poll: null}
+var GR_STATUSES = [['new', 'To review'], ['interested', 'Interested'], ['applying', 'Applying'], ['submitted', 'Submitted'], ['awarded', 'Awarded'], ['declined', 'Declined'], ['passed', 'Passed']]
+
+function grStyle(){
+ if(document.getElementById('gr-style')) return
+ var st = document.createElement('style'); st.id = 'gr-style'
+ st.textContent = '.gr-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 14px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);margin-bottom:14px;font-size:13px}'
+  + '.gr-tabs{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:12px;align-items:center}'
+  + '.gr-tab{padding:7px 13px;border-radius:999px;border:1px solid var(--border);background:var(--surface);font-size:12.5px;font-weight:700;color:var(--text-muted);cursor:pointer;font-family:inherit}'
+  + '.gr-tab.on{background:var(--teal);border-color:var(--teal);color:#fff}.gr-tab .n{opacity:.7;margin-left:4px;font-weight:600}'
+  + '.gr-card{display:flex;gap:14px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:14px 16px;margin-bottom:10px}'
+  + '.gr-score{width:46px;flex-shrink:0;text-align:center}.gr-score b{display:flex;align-items:center;justify-content:center;width:42px;height:42px;border-radius:12px;font-size:20px;font-weight:900;color:#fff;margin:0 auto}'
+  + '.gr-score span{display:block;font-size:10px;font-weight:700;color:var(--text-muted);margin-top:3px;text-transform:uppercase}'
+  + '.gr-title{font-size:15px;font-weight:800;color:var(--text);text-decoration:none;line-height:1.3}.gr-title:hover{color:var(--teal);text-decoration:underline}'
+  + '.gr-meta{display:flex;gap:6px 14px;flex-wrap:wrap;font-size:12.5px;color:var(--text-muted);margin-top:4px;font-weight:600}'
+  + '.gr-due.soon{color:#c05621}.gr-due.late{color:var(--red-600)}'
+  + '.gr-why{font-size:13px;line-height:1.5;margin-top:8px;color:var(--text)}.gr-next{font-size:12.5px;color:var(--teal);font-weight:700;margin-top:4px}'
+  + '.gr-side{display:flex;flex-direction:column;gap:6px;align-items:flex-end;flex-shrink:0}'
+  + '.gr-side select{padding:6px 8px;border:1.5px solid var(--border-md);border-radius:8px;font-family:inherit;font-size:12.5px;font-weight:700;background:var(--surface)}'
+  + '.gr-more{margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);font-size:12.5px;line-height:1.55;color:var(--text-muted)}.gr-more b{color:var(--text)}'
+  + '.gr-link{background:none;border:none;color:var(--teal);font-size:12px;font-weight:700;cursor:pointer;padding:0;font-family:inherit}'
+  + '@media(max-width:760px){.gr-card{flex-wrap:wrap}.gr-side{flex-direction:row;width:100%;justify-content:flex-start}}'
+ document.head.appendChild(st)
+}
+
+async function loadGrantsPage(){
+ grStyle()
+ var r = await api('/api/grants')
+ var el = document.getElementById('grants-body')
+ if(!r || r.error){ el.innerHTML = '<div class="empty-state"><p>' + escHtml((r && r.error) || 'Could not load grants') + '</p></div>'; return }
+ _gr.rows = r.grants || []; _gr.settings = r.settings || {}; _gr.today = r.today
+ renderGrants()
+ clearTimeout(_gr.poll)
+ if(_gr.settings.running) _gr.poll = setTimeout(function(){ if(document.getElementById('page-grants').classList.contains('active')) loadGrantsPage() }, 5000)
+}
+
+function grDays(iso){ if(!iso) return null; return Math.round((new Date(iso + 'T12:00:00') - new Date(_gr.today + 'T12:00:00')) / 86400000) }
+function grMoney(v){ return v ? '$' + Number(v).toLocaleString() : '' }
+function grAward(g){ var lo = g.award_floor, hi = g.award_ceiling; if(lo && hi && lo !== hi) return grMoney(lo) + '–' + grMoney(hi); return grMoney(hi || lo) }
+function grClosed(g){ var n = grDays(g.close_date); return n !== null && n < 0 }
+
+function renderGrants(){
+ var s = _gr.settings, el = document.getElementById('grants-body')
+ var lr = s.last_result || {}
+ var bar = '<div class="gr-bar">'
+ if(s.running) bar += '<span class="spinner" style="width:14px;height:14px"></span><b>Scanning grants.gov…</b><span style="color:var(--text-muted)">this takes a minute or two</span>'
+ else if(s.last_run) bar += '<span>Last scan <b>' + escHtml(s.last_run) + '</b>' + (lr.new !== undefined ? ' · ' + lr.new + ' new, ' + lr.matches + ' good fit' + (lr.matches === 1 ? '' : 's') : '') + '</span>'
+ else bar += '<span>No scans yet. The first one runs Monday morning, or click <b>Scan now</b>.</span>'
+ if(lr.error && !s.running) bar += '<span style="color:var(--red-600);font-weight:600">⚠ ' + escHtml(lr.error) + '</span>'
+ bar += '<span style="margin-left:auto;color:var(--text-muted)">' + (s.slack_channel ? 'Alerts → Slack <b>' + escHtml(s.slack_channel) + '</b>' : '<span style="color:#c05621;font-weight:700">No Slack channel set</span>') + (s.enabled ? ' · weekly scan on' : ' · weekly scan <b>off</b>') + (s.has_claude ? '' : ' · <span title="Set ANTHROPIC_API_KEY for Claude to judge fit; until then it scores by keywords">keyword scoring</span>') + '</span></div>'
+ var counts = {}; _gr.rows.forEach(function(g){ if(_gr.hideClosed && grClosed(g) && ['new','interested','passed'].indexOf(g.status) >= 0) return; counts[g.status] = (counts[g.status] || 0) + 1 })
+ var tabs = '<div class="gr-tabs">' + GR_STATUSES.filter(function(t){ return t[0] === 'new' || t[0] === 'passed' || counts[t[0]] || ['interested','applying'].indexOf(t[0]) >= 0 }).map(function(t){
+  return '<button class="gr-tab' + (_gr.tab === t[0] ? ' on' : '') + '" onclick="_gr.tab=\'' + t[0] + '\';renderGrants()">' + t[1] + '<span class="n">' + (counts[t[0]] || 0) + '</span></button>'
+ }).join('') + '<button class="gr-tab' + (_gr.tab === 'all' ? ' on' : '') + '" onclick="_gr.tab=\'all\';renderGrants()">All<span class="n">' + _gr.rows.length + '</span></button>'
+  + '<input type="search" placeholder="Search…" value="' + escHtml(_gr.q) + '" oninput="_gr.q=this.value;grRenderList()" style="margin-left:auto;padding:7px 11px;border:1.5px solid var(--border-md);border-radius:999px;font-family:inherit;font-size:12.5px;width:200px">'
+  + '<label style="font-size:12.5px;display:flex;gap:5px;align-items:center;color:var(--text-muted);font-weight:600"><input type="checkbox"' + (_gr.hideClosed ? ' checked' : '') + ' onchange="_gr.hideClosed=this.checked;renderGrants()"> Hide closed</label></div>'
+ el.innerHTML = bar + tabs + '<div id="grants-list"></div>'
+ grRenderList()
+}
+
+function grRenderList(){
+ var q = (_gr.q || '').toLowerCase()
+ var list = _gr.rows.filter(function(g){
+  if(_gr.tab !== 'all' && g.status !== _gr.tab) return false
+  if(_gr.hideClosed && grClosed(g) && ['new','interested','passed'].indexOf(g.status) >= 0) return false
+  return !q || (g.title + ' ' + g.agency + ' ' + g.reason + ' ' + g.number).toLowerCase().indexOf(q) >= 0
+ })
+ list.sort(function(a, b){
+  if(_gr.tab === 'new' || _gr.tab === 'passed') return (b.fit_score - a.fit_score) || ((a.close_date || '9999') < (b.close_date || '9999') ? -1 : 1)
+  return (a.close_date || '9999') < (b.close_date || '9999') ? -1 : 1
+ })
+ var box = document.getElementById('grants-list'); if(!box) return
+ if(!list.length){
+  box.innerHTML = '<div class="empty-state" style="padding:36px"><p>' + (_gr.tab === 'new' ? 'Nothing new to review. Good fits from the weekly scan land here.' : 'Nothing here.') + '</p></div>'
+  return
+ }
+ box.innerHTML = list.map(grCardHTML).join('')
+}
+
+function grCardHTML(g){
+ var colors = {5: '#2f855a', 4: '#38a169', 3: '#b7791f', 2: '#a0aec0', 1: '#cbd5e0'}
+ var n = grDays(g.close_date), due = ''
+ if(g.close_date){
+  var d = new Date(g.close_date + 'T12:00:00').toLocaleDateString('en-US', {month: 'short', day: 'numeric', year: 'numeric'})
+  due = '<span class="gr-due' + (n < 0 ? ' late' : n <= 14 ? ' soon' : '') + '">' + (n < 0 ? 'Closed ' + d : 'Due ' + d + ' (' + (n === 0 ? 'today' : n + ' day' + (n === 1 ? '' : 's')) + ')') + '</span>'
+ } else if(g.opp_status === 'forecasted') due = '<span>Forecasted, not open yet</span>'
+ else due = '<span>No deadline listed</span>'
+ var meta = [escHtml(g.agency || ''), due, grAward(g) ? '<span>' + grAward(g) + '</span>' : '', g.cost_sharing ? '<span style="color:#c05621">Match required</span>' : ''].filter(Boolean).join('')
+ var opts = GR_STATUSES.map(function(t){ return '<option value="' + t[0] + '"' + (t[0] === g.status ? ' selected' : '') + '>' + t[1] + '</option>' }).join('')
+ var open = _gr.open[g.id]
+ var more = open ? '<div class="gr-more">'
+  + (g.eligibility ? '<div><b>Who can apply:</b> ' + escHtml(g.eligibility) + '</div>' : '')
+  + (g.summary ? '<div style="margin-top:6px"><b>Description:</b> ' + escHtml(g.summary.length > 1500 ? g.summary.slice(0, 1500) + '…' : g.summary) + '</div>' : '')
+  + '<div style="margin-top:6px">' + escHtml(g.number || '') + (g.matched_search ? ' · found searching "' + escHtml(g.matched_search) + '"' : '') + ' · scored by ' + escHtml(g.scored_by === 'claude' ? 'Claude' : 'keywords') + '</div>'
+  + '<div style="margin-top:8px"><b>Notes</b><textarea rows="3" style="width:100%;margin-top:4px;padding:8px 10px;border:1.5px solid var(--border-md);border-radius:8px;font-family:inherit;font-size:13px;box-sizing:border-box" placeholder="Who\'s on it, questions for the program officer, what we\'d ask for…" onchange="grSave(\'' + g.id + '\',{notes:this.value})">' + escHtml(g.notes || '') + '</textarea></div></div>' : ''
+ return '<div class="gr-card"><div class="gr-score"><b style="background:' + (colors[g.fit_score] || '#cbd5e0') + '">' + (g.fit_score || '–') + '</b><span>fit</span></div>'
+  + '<div style="flex:1;min-width:0"><a class="gr-title" href="' + escHtml(g.url) + '" target="_blank" rel="noopener">' + escHtml(g.title) + '</a>'
+  + '<div class="gr-meta">' + meta + '</div>'
+  + (g.reason ? '<div class="gr-why">' + escHtml(g.reason) + '</div>' : '') + (g.action ? '<div class="gr-next">Next: ' + escHtml(g.action) + '</div>' : '')
+  + more + '</div>'
+  + '<div class="gr-side"><select onchange="grSave(\'' + g.id + '\',{status:this.value})">' + opts + '</select>'
+  + '<button class="gr-link" onclick="_gr.open[\'' + g.id + '\']=!_gr.open[\'' + g.id + '\'];grRenderList()">' + (open ? 'Less' : 'Details & notes' + (g.notes ? ' •' : '')) + '</button></div></div>'
+}
+
+async function grSave(id, body){
+ var r = await api('/api/grants/' + id, 'PUT', body)
+ if(!r || r.error){ toast((r && r.error) || 'Could not save', 'error'); return }
+ _gr.rows = _gr.rows.map(function(g){ return g.id === id ? r : g })
+ if(body.status) toast('Moved to ' + (GR_STATUSES.find(function(t){ return t[0] === body.status }) || [0, body.status])[1], 'success')
+ if(body.status) renderGrants(); else toast('Notes saved')
+}
+
+async function grScanNow(){
+ var r = await api('/api/grants/scan', 'POST')
+ if(r && r.error){ toast(r.error, 'error'); return }
+ toast('Scanning grants.gov. Results show up here in a minute or two.')
+ _gr.settings.running = true; renderGrants()
+ clearTimeout(_gr.poll); _gr.poll = setTimeout(loadGrantsPage, 5000)
+}
+
+function grOpenSettings(){
+ grStyle()
+ var s = _gr.settings
+ document.getElementById('gr-set')?.remove()
+ var o = document.createElement('div'); o.id = 'gr-set'
+ o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:10000;display:flex;align-items:center;justify-content:center;padding:20px'
+ var lab = function(t, h){ return '<label style="display:block;font-size:11.5px;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin:14px 0 5px">' + t + '</label>' + (h ? '<div style="font-size:12px;color:var(--text-muted);margin:-2px 0 6px">' + h + '</div>' : '') }
+ var inp = 'width:100%;padding:9px 11px;border:1.5px solid var(--border-md);border-radius:var(--radius);font-family:inherit;font-size:13px;box-sizing:border-box'
+ o.innerHTML = '<div style="background:var(--surface);border-radius:var(--radius-lg);width:100%;max-width:600px;max-height:92vh;display:flex;flex-direction:column;box-shadow:var(--shadow-lg)">'
+  + '<div style="padding:16px 20px;border-bottom:1px solid var(--border);font-size:16px;font-weight:800">Grant finder settings</div><div style="padding:4px 20px 16px;overflow-y:auto">'
+  + '<label style="display:flex;gap:8px;align-items:center;margin-top:14px;font-size:13.5px;font-weight:600"><input type="checkbox" id="grs-on"' + (s.enabled ? ' checked' : '') + '> Scan grants.gov every Monday morning</label>'
+  + lab('Slack channel for alerts', 'Make a channel (e.g. #grants), invite the RoleCall bot to it with /invite, then paste the channel ID here (channel details → About, at the bottom).')
+  + '<div style="display:flex;gap:6px"><input id="grs-ch" style="' + inp + '" placeholder="C0123ABCDEF" value="' + escHtml(s.slack_channel || '') + '"><button class="btn btn-secondary btn-sm" onclick="grTestSlack()">Test</button></div>'
+  + lab('Alert me for grants scored at least', 'Claude scores each grant 1–5 for fit. Lower scores are kept under Passed.')
+  + '<select id="grs-min" style="' + inp + '">' + [[5, '5 – strong fit'], [4, '4 – good fit'], [3, '3 – possible fit (recommended)'], [2, '2 – weak fit']].map(function(x){ return '<option value="' + x[0] + '"' + (x[0] === s.min_score ? ' selected' : '') + '>' + x[1] + '</option>' }).join('') + '</select>'
+  + lab('Searches', 'One per line. Each is a separate grants.gov keyword search.')
+  + '<textarea id="grs-q" rows="5" style="' + inp + '">' + escHtml(s.searches || '') + '</textarea>'
+  + lab('About HWTC (what Claude judges fit against)', 'Update this when our budget, programs or priorities change.')
+  + '<textarea id="grs-p" rows="7" style="' + inp + '">' + escHtml(s.profile || '') + '</textarea>'
+  + (s.has_claude ? '' : '<div style="margin-top:12px;font-size:12.5px;background:#fffbeb;color:#92400e;padding:9px 11px;border-radius:8px">ANTHROPIC_API_KEY isn\'t set, so grants are scored by keywords only. Add the key in Railway → Variables for Claude to judge eligibility and fit.</div>')
+  + '</div><div style="padding:12px 20px;border-top:1px solid var(--border);display:flex;gap:8px;justify-content:flex-end"><button class="btn btn-secondary" onclick="document.getElementById(\'gr-set\').remove()">Cancel</button><button class="btn btn-primary" onclick="grSaveSettings()">Save</button></div></div>'
+ o.addEventListener('click', function(e){ if(e.target === o) o.remove() })
+ document.body.appendChild(o)
+}
+async function grSaveSettings(){
+ var body = {enabled: document.getElementById('grs-on').checked, slack_channel: document.getElementById('grs-ch').value,
+  min_score: +document.getElementById('grs-min').value, searches: document.getElementById('grs-q').value, profile: document.getElementById('grs-p').value}
+ var r = await api('/api/grants/settings', 'PUT', body)
+ if(!r || r.error){ toast((r && r.error) || 'Could not save', 'error'); return }
+ document.getElementById('gr-set').remove(); toast('Saved', 'success'); loadGrantsPage()
+}
+async function grTestSlack(){
+ await api('/api/grants/settings', 'PUT', {slack_channel: document.getElementById('grs-ch').value})
+ var r = await api('/api/grants/test-slack', 'POST')
+ if(r && r.ok) toast('Test message sent to Slack', 'success'); else toast((r && r.error) || 'Slack test failed', 'error')
 }
 
 </script>

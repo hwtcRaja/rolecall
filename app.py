@@ -37467,6 +37467,450 @@ def public_programs_list():
 
 
 # ─────────────────────────────────────────────
+#  GRANTS FINDER  (Donors & Sponsors → Grants)
+#
+# Weekly scan of grants.gov for opportunities that fit HWTC. Each new
+# opportunity's details (description, award range, who can apply, match
+# required) are pulled from fetchOpportunity, then Claude scores the fit
+# 1–5 against the HWTC profile (keyword fallback when there's no API key).
+# Good fits are posted to a Slack channel and tracked here with a status
+# (new → interested → applying → submitted, or passed). Grants marked
+# interested/applying get deadline reminders in the same channel.
+# Built from the scraper Raja wrote (search2 + fingerprint dedupe + scoring).
+# ─────────────────────────────────────────────
+import threading as _gr_threading, time as _gr_time, datetime as _gr_dt
+
+GRANTS_TABLES = [
+    """CREATE TABLE IF NOT EXISTS grant_opportunities (
+        id TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT 'grants.gov', opp_id TEXT NOT NULL,
+        number TEXT DEFAULT '', title TEXT DEFAULT '', agency TEXT DEFAULT '',
+        open_date TEXT DEFAULT '', close_date TEXT DEFAULT '', opp_status TEXT DEFAULT '',
+        url TEXT DEFAULT '', summary TEXT DEFAULT '', award_floor BIGINT, award_ceiling BIGINT,
+        eligibility TEXT DEFAULT '', cost_sharing BOOLEAN,
+        fit_score INTEGER DEFAULT 0, reason TEXT DEFAULT '', action TEXT DEFAULT '', scored_by TEXT DEFAULT '',
+        status TEXT DEFAULT 'new', notes TEXT DEFAULT '', matched_search TEXT DEFAULT '',
+        first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP, alerted_at TIMESTAMP,
+        reminded_14 BOOLEAN DEFAULT FALSE, reminded_3 BOOLEAN DEFAULT FALSE,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_by TEXT DEFAULT '',
+        UNIQUE (source, opp_id))""",
+]
+
+GRANTS_DEFAULT_PROFILE = """Organization: Horizon West Theater Company (HWTC)
+Tax status: 501(c)(3) nonprofit
+Location: Winter Garden / Horizon West, Orange County, Florida
+Annual revenue: about $114,000
+Focus: community theater; performing arts education and workshops for youth and adults; studio/rehearsal space rental and production access; local arts outreach
+Poor fits: for-profit only, universities only, state or local government agencies only, tribal-only, large match requirements (over $1M), research grants, international programs"""
+
+GRANTS_DEFAULT_SEARCHES = "arts\ntheater\nperforming arts\ncommunity arts\narts education\nhumanities"
+
+_grants_scan_lock = _gr_threading.Lock()
+
+
+def _grants_ready(conn):
+    for sql in GRANTS_TABLES:
+        execute(conn, sql)
+    conn.commit()
+
+
+def _grants_settings(conn):
+    return {
+        'enabled': (_setting(conn, 'grants_enabled', '1') or '1') == '1',
+        'slack_channel': _setting(conn, 'grants_slack_channel', '') or '',
+        'min_score': int(_setting(conn, 'grants_min_score', '3') or 3),
+        'searches': _setting(conn, 'grants_searches', GRANTS_DEFAULT_SEARCHES) or GRANTS_DEFAULT_SEARCHES,
+        'profile': _setting(conn, 'grants_profile', GRANTS_DEFAULT_PROFILE) or GRANTS_DEFAULT_PROFILE,
+        'last_run': _setting(conn, 'grants_last_run', '') or '',
+        'last_result': _setting(conn, 'grants_last_result', '') or '',
+        'running': _grants_scan_lock.locked(),
+        'has_claude': bool(os.environ.get('ANTHROPIC_API_KEY', '').strip()),
+    }
+
+
+def _grants_date(v):
+    """grants.gov dates come as MM/DD/YYYY (sometimes YYYY-MM-DD). → ISO."""
+    v = (v or '').strip()
+    if not v:
+        return ''
+    for fmt in ('%m/%d/%Y', '%Y-%m-%d', '%b %d, %Y'):
+        try:
+            return _gr_dt.datetime.strptime(v[:12].strip(), fmt).date().isoformat()
+        except ValueError:
+            continue
+    return ''
+
+
+def _grants_search(keyword, rows=50):
+    import requests as _rq
+    r = _rq.post('https://api.grants.gov/v1/api/search2',
+                 json={'keyword': keyword, 'oppStatuses': 'forecasted|posted', 'rows': rows},
+                 timeout=30)
+    r.raise_for_status()
+    hits = ((r.json() or {}).get('data') or {}).get('oppHits') or []
+    out = []
+    for h in hits:
+        oid = str(h.get('id') or '').strip()
+        if not oid:
+            continue
+        out.append({'opp_id': oid, 'number': h.get('number') or '', 'title': (h.get('title') or '').strip(),
+                    'agency': h.get('agencyName') or h.get('agency') or h.get('agencyCode') or '',
+                    'open_date': _grants_date(h.get('openDate')), 'close_date': _grants_date(h.get('closeDate')),
+                    'opp_status': h.get('oppStatus') or '',
+                    'url': f'https://www.grants.gov/search-results-detail/{oid}'})
+    return out
+
+
+def _grants_detail(opp_id):
+    """Description, award range, who can apply, and match required."""
+    import requests as _rq
+    try:
+        r = _rq.post('https://api.grants.gov/v1/api/fetchOpportunity', json={'opportunityId': int(opp_id)}, timeout=30)
+        r.raise_for_status()
+        d = (r.json() or {}).get('data') or {}
+    except Exception as e:
+        app.logger.warning(f'Grants detail {opp_id}: {e}')
+        return {}
+    s = d.get('synopsis') or d.get('forecast') or {}
+
+    def num(v):
+        try:
+            return int(float(str(v).replace(',', '').replace('$', ''))) if v not in (None, '', 'none', 'None') else None
+        except ValueError:
+            return None
+    desc = re.sub(r'<[^>]+>', ' ', s.get('synopsisDesc') or s.get('forecastDesc') or '')
+    import html as _h
+    desc = re.sub(r'\s+', ' ', _h.unescape(desc)).strip()
+    elig = '; '.join((t.get('description') or '').strip() for t in (s.get('applicantTypes') or []) if t.get('description'))
+    if s.get('applicantEligibilityDesc'):
+        extra = re.sub(r'\s+', ' ', _h.unescape(re.sub(r'<[^>]+>', ' ', s['applicantEligibilityDesc']))).strip()
+        elig = (elig + ' — ' + extra) if elig else extra
+    cs = s.get('costSharing')
+    return {'summary': desc[:3000], 'award_floor': num(s.get('awardFloor')), 'award_ceiling': num(s.get('awardCeiling')),
+            'eligibility': elig[:1500], 'cost_sharing': (cs if isinstance(cs, bool) else None),
+            'close_date': _grants_date(s.get('responseDate') or s.get('responseDateStr') or '')}
+
+
+_GRANTS_FIT_WORDS = ('arts', 'art ', 'theater', 'theatre', 'performing', 'humanities', 'music', 'dance', 'creative', 'cultural', 'community')
+
+
+def _grants_score_fallback(g):
+    text = f"{g.get('title','')} {g.get('summary','')}".lower()
+    elig = (g.get('eligibility') or '').lower()
+    if elig and not any(w in elig for w in ('nonprofit', 'non-profit', '501(c)(3)', 'unrestricted', 'others', 'other ')):
+        return {'fit_score': 1, 'reason': "Nonprofits don't appear to be eligible.", 'action': 'Skip unless the eligibility notes say otherwise', 'scored_by': 'keywords'}
+    hits = sum(1 for w in _GRANTS_FIT_WORDS if w in text)
+    score = 4 if hits >= 3 else 3 if hits >= 1 else 1
+    return {'fit_score': score, 'reason': 'Matched arts/community keywords (set ANTHROPIC_API_KEY for a real fit check).' if score > 1 else 'No arts or community keywords.',
+            'action': 'Check eligibility and the match requirement', 'scored_by': 'keywords'}
+
+
+def _grants_score(g, profile):
+    api_key = os.environ.get('ANTHROPIC_API_KEY', '').strip()
+    if not api_key:
+        return _grants_score_fallback(g)
+    import requests as _rq
+    system = ('You screen federal grant opportunities for a small community theater nonprofit. '
+              'Judge whether this organization is eligible and whether the grant fits what it does and its size. '
+              'Be strict: a grant the organization cannot apply for, or that needs far more capacity or match than it has, scores 1 or 2.\n'
+              'Scale: 5 = strong fit, apply; 4 = good fit worth a close look; 3 = possible, needs checking; 2 = weak; 1 = not eligible or irrelevant.\n'
+              'Respond with ONLY a JSON object, no markdown: {"fit_score": 1-5, "reason": "one or two plain sentences on why", '
+              '"action": "one short next step, e.g. who to call or what to check"}')
+    award = ''
+    if g.get('award_floor') or g.get('award_ceiling'):
+        award = f"Award: {g.get('award_floor') or '?'} to {g.get('award_ceiling') or '?'} USD\n"
+    content = (f"ORGANIZATION\n{profile}\n\nGRANT\nTitle: {g.get('title')}\nAgency: {g.get('agency')}\n"
+               f"Status: {g.get('opp_status')}  Closes: {g.get('close_date') or 'not listed'}\n{award}"
+               f"Cost sharing / match required: {g.get('cost_sharing')}\nEligible applicants: {g.get('eligibility') or 'not listed'}\n"
+               f"Description: {(g.get('summary') or '')[:2500]}")
+    try:
+        resp = _rq.post('https://api.anthropic.com/v1/messages',
+                        headers={'x-api-key': api_key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json'},
+                        json={'model': 'claude-sonnet-5', 'max_tokens': 300, 'thinking': {'type': 'disabled'},
+                              'system': system, 'messages': [{'role': 'user', 'content': content}]}, timeout=45)
+        if resp.status_code != 200:
+            app.logger.warning(f'Grants scoring API {resp.status_code}: {resp.text[:200]}')
+            return _grants_score_fallback(g)
+        raw = ''.join(b.get('text', '') for b in (resp.json().get('content') or []) if b.get('type') == 'text').strip()
+        raw = re.sub(r'^```(json)?|```$', '', raw, flags=re.M).strip()
+        p = json.loads(raw)
+        sc = max(1, min(5, int(p.get('fit_score') or 1)))
+        return {'fit_score': sc, 'reason': (p.get('reason') or '').strip()[:600], 'action': (p.get('action') or '').strip()[:300], 'scored_by': 'claude'}
+    except Exception as e:
+        app.logger.warning(f'Grants scoring failed: {e}')
+        return _grants_score_fallback(g)
+
+
+def _grants_money(v):
+    return '${:,.0f}'.format(v) if v else ''
+
+
+def _grants_award_text(g):
+    lo, hi = g.get('award_floor'), g.get('award_ceiling')
+    if lo and hi and lo != hi:
+        return f'{_grants_money(lo)} – {_grants_money(hi)}'
+    return _grants_money(hi or lo)
+
+
+def _grants_slack(conn, text, blocks):
+    """Post to the grants channel with the workspace's Slack bot."""
+    ch = (_setting(conn, 'grants_slack_channel', '') or '').strip()
+    if not ch:
+        return False, 'No Slack channel set for grants'
+    try:
+        es = get_email_settings()
+        token = (es.get('slack_bot_token') or SLACK_BOT_TOKEN or '').strip()
+    except Exception:
+        token = SLACK_BOT_TOKEN
+    if not token:
+        return False, 'No Slack bot token (Settings → Twilio → Slack Bot Token)'
+    import requests as _rq
+    try:
+        r = _rq.post('https://slack.com/api/chat.postMessage', headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+                     json={'channel': ch, 'text': text, 'blocks': blocks, 'unfurl_links': False}, timeout=15)
+        d = r.json()
+        if d.get('ok'):
+            return True, None
+        err = d.get('error') or 'unknown error'
+        if err == 'not_in_channel':
+            err = 'The RoleCall bot isn\'t in that channel yet. In Slack, open the channel and type /invite @RoleCall (or your bot\'s name).'
+        elif err == 'channel_not_found':
+            err = 'Slack can\'t find that channel. Use the channel ID (channel details → bottom of the About tab), and invite the bot.'
+        return False, err
+    except Exception as e:
+        return False, str(e)
+
+
+def _grants_days_left(iso):
+    try:
+        return (_gr_dt.date.fromisoformat(iso) - today_eastern()).days
+    except (ValueError, TypeError):
+        return None
+
+
+def _grants_block(g):
+    stars = '★' * int(g.get('fit_score') or 0) + '☆' * (5 - int(g.get('fit_score') or 0))
+    dl = ''
+    if g.get('close_date'):
+        n = _grants_days_left(g['close_date'])
+        dl = f"Due {_gr_dt.date.fromisoformat(g['close_date']).strftime('%b %-d, %Y')}" + (f' ({n} days)' if n is not None and n >= 0 else '')
+    elif (g.get('opp_status') or '') == 'forecasted':
+        dl = 'Forecasted (not open yet)'
+    meta = ' · '.join(x for x in [g.get('agency'), dl, _grants_award_text(g), 'match required' if g.get('cost_sharing') else ''] if x)
+    t = f"*<{g['url']}|{g['title'][:150]}>*  {stars}\n{meta}"
+    if g.get('reason'):
+        t += f"\n_{g['reason'][:400]}_"
+    if g.get('action'):
+        t += f"\nNext: {g['action'][:200]}"
+    return {'type': 'section', 'text': {'type': 'mrkdwn', 'text': t[:2900]}}
+
+
+def run_grants_scan(triggered_by='schedule'):
+    """Search, fetch details for new ones, score, store, alert. Returns a summary dict."""
+    if not _grants_scan_lock.acquire(blocking=False):
+        return {'error': 'A scan is already running'}
+    conn = get_db()
+    summary = {'searched': 0, 'found': 0, 'new': 0, 'matches': 0, 'alerted': False, 'error': ''}
+    try:
+        _grants_ready(conn)
+        cfg = _grants_settings(conn)
+        searches = [s.strip() for s in (cfg['searches'] or '').splitlines() if s.strip()][:12]
+        seen = {}
+        for kw in searches:
+            try:
+                for h in _grants_search(kw):
+                    seen.setdefault(h['opp_id'], dict(h, matched_search=kw))
+                summary['searched'] += 1
+            except Exception as e:
+                app.logger.warning(f'Grants search "{kw}": {e}')
+                summary['error'] = f'grants.gov search failed: {e}'
+            _gr_time.sleep(0.3)
+        summary['found'] = len(seen)
+        known = {r['opp_id']: r for r in (fetchall(conn, "SELECT opp_id, close_date, opp_status FROM grant_opportunities WHERE source='grants.gov'") or [])}
+        new_matches = []
+        fresh = [h for h in seen.values() if h['opp_id'] not in known][:40]   # keep each run bounded
+        for h in seen.values():
+            k = known.get(h['opp_id'])
+            if k and (k.get('close_date') != h['close_date'] or k.get('opp_status') != h['opp_status']) and h['close_date']:
+                execute(conn, "UPDATE grant_opportunities SET close_date=%s, opp_status=%s, updated_at=CURRENT_TIMESTAMP WHERE source='grants.gov' AND opp_id=%s",
+                        (h['close_date'], h['opp_status'], h['opp_id']))
+        conn.commit()
+        for h in fresh:
+            det = _grants_detail(h['opp_id'])
+            g = dict(h)
+            for k, v in det.items():
+                if v not in (None, '') or k not in g:
+                    if k == 'close_date' and g.get('close_date'):
+                        continue
+                    g[k] = v
+            sc = _grants_score(g, cfg['profile'])
+            g.update(sc)
+            gid = str(uuid.uuid4())
+            execute(conn, '''INSERT INTO grant_opportunities (id, source, opp_id, number, title, agency, open_date, close_date, opp_status, url,
+                    summary, award_floor, award_ceiling, eligibility, cost_sharing, fit_score, reason, action, scored_by, matched_search,
+                    status) VALUES (%s,'grants.gov',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (source, opp_id) DO NOTHING''',
+                (gid, g['opp_id'], g.get('number') or '', g.get('title') or '', g.get('agency') or '', g.get('open_date') or '',
+                 g.get('close_date') or '', g.get('opp_status') or '', g.get('url') or '', g.get('summary') or '',
+                 g.get('award_floor'), g.get('award_ceiling'), g.get('eligibility') or '', g.get('cost_sharing'),
+                 g['fit_score'], g.get('reason') or '', g.get('action') or '', g.get('scored_by') or '', g.get('matched_search') or '',
+                 'new' if g['fit_score'] >= cfg['min_score'] else 'passed'))
+            conn.commit()
+            summary['new'] += 1
+            if g['fit_score'] >= cfg['min_score']:
+                g['id'] = gid
+                new_matches.append(g)
+            _gr_time.sleep(0.25)
+        summary['matches'] = len(new_matches)
+        if new_matches and cfg['slack_channel']:
+            new_matches.sort(key=lambda x: (-x['fit_score'], x.get('close_date') or '9999'))
+            shown = new_matches[:10]
+            blocks = [{'type': 'header', 'text': {'type': 'plain_text', 'text': f"🎭 {len(new_matches)} new grant{'s' if len(new_matches) != 1 else ''} that could fit HWTC"}}]
+            for g in shown:
+                blocks.append(_grants_block(g))
+            more = f'{len(new_matches) - len(shown)} more in RoleCall. ' if len(new_matches) > len(shown) else ''
+            blocks.append({'type': 'context', 'elements': [{'type': 'mrkdwn', 'text': f"{more}<{APP_BASE_URL.rstrip('/')}/#grants|Review and track them in RoleCall → Grants>"}]})
+            ok, err = _grants_slack(conn, f'{len(new_matches)} new grants that could fit HWTC', blocks)
+            summary['alerted'] = ok
+            if ok:
+                execute(conn, 'UPDATE grant_opportunities SET alerted_at=CURRENT_TIMESTAMP WHERE id = ANY(%s)', ([g['id'] for g in new_matches],))
+            else:
+                summary['error'] = (summary['error'] + ' ' if summary['error'] else '') + f'Slack: {err}'
+        stamp = now_eastern().strftime('%Y-%m-%d %H:%M')
+        _set_setting(conn, 'grants_last_run', stamp)
+        _set_setting(conn, 'grants_last_result', json.dumps(dict(summary, by=triggered_by)))
+        conn.commit()
+        return summary
+    except Exception as e:
+        app.logger.warning(f'Grants scan failed: {e}')
+        summary['error'] = str(e)
+        try:
+            _set_setting(conn, 'grants_last_result', json.dumps(dict(summary, by=triggered_by))); conn.commit()
+        except Exception:
+            pass
+        return summary
+    finally:
+        conn.close()
+        _grants_scan_lock.release()
+
+
+def _grants_weekly_job():
+    c = get_db()
+    try:
+        _grants_ready(c)
+        on = (_setting(c, 'grants_enabled', '1') or '1') == '1'
+    finally:
+        c.close()
+    if on:
+        run_grants_scan('schedule')
+
+
+def _grants_deadline_reminders():
+    """Daily: grants marked interested/applying due in 14 or 3 days get a nudge in the channel."""
+    conn = get_db()
+    try:
+        _grants_ready(conn)
+        rows = fetchall(conn, """SELECT * FROM grant_opportunities WHERE status IN ('interested','applying')
+            AND close_date <> '' AND close_date >= %s""", (today_eastern().isoformat(),)) or []
+        for g in rows:
+            n = _grants_days_left(g['close_date'])
+            col = 'reminded_3' if n is not None and n <= 3 else 'reminded_14' if n is not None and n <= 14 else None
+            if not col or g.get(col):
+                continue
+            when = 'in 3 days or less' if col == 'reminded_3' else 'in 2 weeks'
+            blocks = [{'type': 'section', 'text': {'type': 'mrkdwn', 'text': f"⏰ *Grant due {when}* (marked *{g['status']}*)"}}, _grants_block(g)]
+            if g.get('notes'):
+                blocks.append({'type': 'context', 'elements': [{'type': 'mrkdwn', 'text': 'Notes: ' + g['notes'][:500]}]})
+            ok, err = _grants_slack(conn, f"Grant due {when}: {g['title']}", blocks)
+            if ok:
+                execute(conn, f'UPDATE grant_opportunities SET {col}=TRUE WHERE id=%s', (g['id'],))
+                conn.commit()
+    except Exception as e:
+        app.logger.warning(f'Grant reminders: {e}')
+    finally:
+        conn.close()
+
+
+@app.route('/api/grants')
+def api_grants_list():
+    err = require_permission('donors', 'view')
+    if err: return err
+    conn = get_db()
+    try:
+        _grants_ready(conn)
+        rows = fetchall(conn, 'SELECT * FROM grant_opportunities ORDER BY first_seen DESC LIMIT 1000') or []
+        cfg = _grants_settings(conn)
+        try:
+            cfg['last_result'] = json.loads(cfg['last_result']) if cfg['last_result'] else None
+        except Exception:
+            cfg['last_result'] = None
+        return jsonify({'grants': rows, 'settings': cfg, 'today': today_eastern().isoformat()})
+    finally:
+        conn.close()
+
+
+@app.route('/api/grants/<gid>', methods=['PUT'])
+def api_grants_update(gid):
+    err = require_permission('donors')
+    if err: return err
+    d = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        _grants_ready(conn)
+        who = (fetchone(conn, 'SELECT name FROM users WHERE id=%s', (session.get('user_id'),)) or {}).get('name') or ''
+        if 'status' in d:
+            if d['status'] not in ('new', 'interested', 'applying', 'submitted', 'awarded', 'declined', 'passed'):
+                return jsonify({'error': 'Unknown status'}), 400
+            execute(conn, 'UPDATE grant_opportunities SET status=%s, updated_at=CURRENT_TIMESTAMP, updated_by=%s WHERE id=%s', (d['status'], who, gid))
+        if 'notes' in d:
+            execute(conn, 'UPDATE grant_opportunities SET notes=%s, updated_at=CURRENT_TIMESTAMP, updated_by=%s WHERE id=%s', ((d.get('notes') or '')[:4000], who, gid))
+        conn.commit()
+        return jsonify(fetchone(conn, 'SELECT * FROM grant_opportunities WHERE id=%s', (gid,)) or {})
+    finally:
+        conn.close()
+
+
+@app.route('/api/grants/settings', methods=['PUT'])
+def api_grants_settings():
+    err = require_permission('donors')
+    if err: return err
+    d = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        if 'enabled' in d: _set_setting(conn, 'grants_enabled', '1' if d['enabled'] else '0')
+        if 'slack_channel' in d: _set_setting(conn, 'grants_slack_channel', (d['slack_channel'] or '').strip()[:80])
+        if 'min_score' in d: _set_setting(conn, 'grants_min_score', str(max(1, min(5, int(d['min_score'] or 3)))))
+        if 'searches' in d: _set_setting(conn, 'grants_searches', '\n'.join(s.strip()[:80] for s in (d['searches'] or '').splitlines() if s.strip())[:2000] or GRANTS_DEFAULT_SEARCHES)
+        if 'profile' in d: _set_setting(conn, 'grants_profile', (d['profile'] or '').strip()[:3000] or GRANTS_DEFAULT_PROFILE)
+        conn.commit()
+        return jsonify({'ok': True})
+    finally:
+        conn.close()
+
+
+@app.route('/api/grants/scan', methods=['POST'])
+def api_grants_scan():
+    err = require_permission('donors')
+    if err: return err
+    if _grants_scan_lock.locked():
+        return jsonify({'ok': True, 'running': True})
+    who = session.get('user_id') or 'staff'
+    _gr_threading.Thread(target=run_grants_scan, args=(f'manual:{who}',), daemon=True).start()
+    return jsonify({'ok': True, 'running': True})
+
+
+@app.route('/api/grants/test-slack', methods=['POST'])
+def api_grants_test_slack():
+    err = require_permission('donors')
+    if err: return err
+    conn = get_db()
+    try:
+        ok, e = _grants_slack(conn, 'RoleCall grants alerts are connected', [{'type': 'section', 'text': {'type': 'mrkdwn', 'text': '✅ RoleCall grant alerts will post here. New grants that could fit HWTC show up after each weekly scan.'}}])
+        return jsonify({'ok': ok, 'error': e})
+    finally:
+        conn.close()
+
+
+# ─────────────────────────────────────────────
 #  BOARD ONBOARDING
 #
 # Starting onboarding for a board member gives them one personal link
@@ -42754,6 +43198,11 @@ def _build_and_start_scheduler():
         scheduler.add_job(_schedule_events_tick, CronTrigger(minute='7,37'), id='schedule_events_sync',
                           max_instances=1, coalesce=True)
         scheduler.add_job(_board_onboarding_reminders, CronTrigger(hour=9, minute=20), id='board_onboarding_reminders',
+                          max_instances=1, coalesce=True)
+        # Grants finder: weekly scan Monday morning, deadline nudges daily
+        scheduler.add_job(_grants_weekly_job, CronTrigger(day_of_week='mon', hour=8, minute=41), id='grants_weekly_scan',
+                          max_instances=1, coalesce=True)
+        scheduler.add_job(_grants_deadline_reminders, CronTrigger(hour=9, minute=47), id='grants_deadline_reminders',
                           max_instances=1, coalesce=True)
         def _daily_ticket_report_tick():
             try:

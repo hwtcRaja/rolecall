@@ -37476,6 +37476,393 @@ def public_programs_list():
 
 
 # ─────────────────────────────────────────────
+#  ENROLLMENT TRACKING  (Slack, like ticket tracking)
+#
+# A second Slack channel (e.g. #enrollment-tracking) for classes, camps,
+# workshops and youth productions:
+#   • an alert for every new registration (paid, free, comped, payment plan,
+#     Step Up) and every new waitlist spot, with running totals for that
+#     class and a note when it fills up
+#   • an alert when a registration is cancelled or refunded
+#   • an optional morning report: every class open for registration or
+#     coming up, how full it is, what changed yesterday, money in, and
+#     which ones are running low close to their start date
+# New registrations are picked up by a job every 2 minutes, so every way in
+# (single form, cart, Hours Store, staff-added, waitlist) is covered without
+# touching each path. Only registrations made after alerts are switched on
+# are announced, so turning it on doesn't replay history.
+# ─────────────────────────────────────────────
+import datetime as _en_dt
+
+
+def _enroll_ready(conn):
+    execute(conn, 'ALTER TABLE program_registrations ADD COLUMN IF NOT EXISTS enroll_alerted_at TIMESTAMP')
+    execute(conn, 'ALTER TABLE program_registrations ADD COLUMN IF NOT EXISTS enroll_cancel_alerted_at TIMESTAMP')
+    conn.commit()
+
+
+def _enroll_url(conn):
+    if _setting(conn, 'slack_enroll_enabled', '1') != '1':
+        return ''
+    return (_setting(conn, 'slack_enroll_webhook') or '').strip()
+
+
+def _en_fmt_date(v, with_weekday=True):
+    try:
+        d = _en_dt.date.fromisoformat(str(v)[:10])
+        return d.strftime('%a %b %-d') if with_weekday else d.strftime('%b %-d')
+    except (ValueError, TypeError):
+        return ''
+
+
+def _en_fmt_time(t):
+    t = (t or '')[:5]
+    if len(t) < 5:
+        return ''
+    h, m = int(t[:2]), t[3:5]
+    return str((h % 12) or 12) + (':' + m if m != '00' else '') + (' PM' if h >= 12 else ' AM')
+
+
+def _enroll_context(conn, reg):
+    """The class or production a registration belongs to, as a small dict."""
+    if reg.get('program_id'):
+        p = fetchone(conn, 'SELECT id, name, capacity, start_date, sessions_enabled, booking_mode FROM youth_programs WHERE id=%s', (reg['program_id'],)) or {}
+        return {'kind': 'program', 'id': p.get('id'), 'name': p.get('name') or 'a class', 'capacity': p.get('capacity'),
+                'start_date': p.get('start_date'), 'sessions_enabled': p.get('sessions_enabled'), 'booking_mode': p.get('booking_mode')}
+    if reg.get('production_id'):
+        p = fetchone(conn, 'SELECT id, name, start_date FROM productions WHERE id=%s', (reg['production_id'],)) or {}
+        cap = (fetchone(conn, 'SELECT capacity FROM productions WHERE id=%s', (reg['production_id'],)) or {}).get('capacity')
+        return {'kind': 'production', 'id': p.get('id'), 'name': p.get('name') or 'a production', 'capacity': cap,
+                'start_date': p.get('start_date'), 'sessions_enabled': False, 'booking_mode': False}
+    return None
+
+
+def _enroll_totals(conn, ctx):
+    col = 'program_id' if ctx['kind'] == 'program' else 'production_id'
+    r = fetchone(conn, f"""SELECT
+            COUNT(*) FILTER (WHERE status IN ('confirmed','pending_payment')) AS spots,
+            COUNT(*) FILTER (WHERE status = 'confirmed') AS confirmed,
+            COALESCE(SUM(COALESCE(participant_count,1)) FILTER (WHERE status='confirmed'),0) AS people,
+            COUNT(*) FILTER (WHERE status = 'waitlisted') AS waitlisted,
+            COALESCE(SUM(COALESCE(amount_paid_cents,0) - COALESCE(refund_amount_cents,0)) FILTER (WHERE status IN ('confirmed','cancelled')),0) AS cents
+        FROM program_registrations WHERE {col}=%s""", (ctx['id'],)) or {}
+    return {k: int(r.get(k) or 0) for k in ('spots', 'confirmed', 'people', 'waitlisted', 'cents')}
+
+
+def _enroll_session_lines(conn, reg, ctx):
+    """For classes with sessions: the picked sessions and how full each is."""
+    try:
+        ids = json.loads(reg.get('session_ids') or '[]') or []
+    except Exception:
+        ids = []
+    if not ids or ctx['kind'] != 'program':
+        return []
+    rows = fetchall(conn, '''SELECT ps.id, ps.name, ps.start_date, ps.start_time, ps.capacity,
+            (SELECT COUNT(*) FROM program_registrations r WHERE r.program_id=ps.program_id
+               AND r.session_ids LIKE '%%"' || ps.id || '"%%' AND r.status IN ('confirmed','pending_payment')) AS taken
+        FROM program_sessions ps WHERE ps.id = ANY(%s) ORDER BY ps.start_date, ps.start_time''', (ids,)) or []
+    out = []
+    for s in rows[:6]:
+        when = ' · '.join(x for x in [_en_fmt_date(s.get('start_date')), _en_fmt_time(s.get('start_time'))] if x) or (s.get('name') or '')
+        cap = s.get('capacity')
+        out.append(f"{when}: {int(s.get('taken') or 0)}" + (f" of {cap}" if cap else '') + (' :white_check_mark: full' if cap and int(s.get('taken') or 0) >= int(cap) else ''))
+    if len(rows) > 6:
+        out.append(f'…and {len(rows) - 6} more sessions')
+    return out
+
+
+def _enroll_link(ctx):
+    base = APP_BASE_URL.rstrip('/')
+    if ctx['kind'] == 'program':
+        return f"{base}/#youth-programs-page/{ctx['id']}"
+    return f"{base}/#productions"
+
+
+def _enroll_message(conn, reg, show_names):
+    ctx = _enroll_context(conn, reg)
+    if not ctx or not ctx.get('id'):
+        return None
+    kid = ' '.join(x for x in [(reg.get('child_first_name') or '').strip(), (reg.get('child_last_name') or '').strip()] if x)
+    guardian = (reg.get('guardian_name') or '').strip()
+    adult = (reg.get('registration_form_type') or '') == 'adult' or (kid and guardian and kid.lower() == guardian.lower())
+    extra = max(0, int(reg.get('participant_count') or 1) - 1)
+    if not show_names:
+        kid, guardian = ('Someone', '') if adult else ('a participant', 'Someone')
+    waitlisted = reg.get('status') == 'waitlisted'
+    name = ctx['name']
+    if adult or not guardian:
+        who = f"*{kid or guardian or 'Someone'}*"
+        head = f":hourglass_flowing_sand: {who} joined the waitlist for *{name}*" if waitlisted else f":clipboard: {who} signed up for *{name}*"
+    else:
+        kids = f"*{kid or 'a participant'}*" + (f" (+{extra} sibling{'s' if extra != 1 else ''})" if extra else '')
+        head = (f":hourglass_flowing_sand: *{guardian}* put {kids} on the waitlist for *{name}*" if waitlisted
+                else f":clipboard: *{guardian}* signed up {kids} for *{name}*")
+    # money / how they paid
+    cents = int(reg.get('amount_paid_cents') or 0)
+    pt = (reg.get('payment_type') or 'full')
+    if waitlisted:
+        money = f"Waitlist spot #{reg.get('waitlist_position')}" if reg.get('waitlist_position') else 'On the waitlist'
+    elif reg.get('is_comped'):
+        money = 'Comped'
+    elif pt == 'step_up_hold':
+        money = 'Step Up Awards hold'
+    elif pt == 'hours':
+        money = 'Paid with volunteer hours'
+    elif pt in ('deposit', 'payment_plan') or int(reg.get('balance_due') or 0) > 0:
+        money = f"Paid {_money(cents)}" + (f", {_money(int(reg.get('balance_due') or 0))} still due" if int(reg.get('balance_due') or 0) else '')
+    else:
+        money = f"Paid *{_money(cents)}*" if cents else 'Free'
+    if reg.get('discount_code'):
+        money += f" (code {reg['discount_code']})"
+    lines = [head, money]
+    sess = _enroll_session_lines(conn, reg, ctx)
+    if sess:
+        lines.append('Sessions: ' + '; '.join(sess))
+    t = _enroll_totals(conn, ctx)
+    cap = int(ctx['capacity']) if ctx.get('capacity') else None
+    start = ''
+    if ctx.get('start_date'):
+        try:
+            sd = _en_dt.date.fromisoformat(str(ctx['start_date'])[:10])
+            days = (sd - today_eastern()).days
+            start = f"starts {sd.strftime('%a %b %-d')}" + (f" (in {days} day{'s' if days != 1 else ''})" if days > 0 else ' (today)' if days == 0 else '')
+            if days < 0:
+                start = 'running now'
+        except ValueError:
+            pass
+    fill = f"{t['spots']} of {cap} spots filled" if cap else f"{t['spots']} registered"
+    tot = f"*{name}* now: {fill}" + (f" · {t['waitlisted']} on the waitlist" if t['waitlisted'] else '') + (f" · {_money(t['cents'])} collected" if t['cents'] else '') + (f" · {start}" if start else '')
+    lines.append('')
+    lines.append(tot)
+    if cap and not waitlisted and t['spots'] >= cap:
+        lines.append(':tada: That fills it!')
+    lines.append(f"<{_enroll_link(ctx)}|Open in RoleCall →>")
+    return '\n'.join(lines)
+
+
+def _cancel_message(conn, reg, show_names):
+    ctx = _enroll_context(conn, reg)
+    if not ctx or not ctx.get('id'):
+        return None
+    kid = ' '.join(x for x in [(reg.get('child_first_name') or '').strip(), (reg.get('child_last_name') or '').strip()] if x) or 'A participant'
+    if not show_names:
+        kid = 'A participant'
+    ref = int(reg.get('refund_amount_cents') or 0)
+    t = _enroll_totals(conn, ctx)
+    cap = int(ctx['capacity']) if ctx.get('capacity') else None
+    fill = f"{t['spots']} of {cap} spots filled" if cap else f"{t['spots']} registered"
+    return '\n'.join([f":x: *{kid}*'s registration for *{ctx['name']}* was cancelled" + (f" (refunded {_money(ref)})" if ref else ''),
+                      f"*{ctx['name']}* now: {fill}" + (f" · {t['waitlisted']} on the waitlist" if t['waitlisted'] else ''),
+                      f"<{_enroll_link(ctx)}|Open in RoleCall →>"])
+
+
+def post_enrollment_alerts():
+    """Every 2 minutes: announce new registrations/waitlist spots and cancellations."""
+    conn = get_db()
+    try:
+        _enroll_ready(conn)
+        url = _enroll_url(conn)
+        since = _setting(conn, 'slack_enroll_since') or ''
+        if not url or not since:
+            return
+        show_names = _setting(conn, 'slack_enroll_names', '1') == '1'
+        new = fetchall(conn, """SELECT * FROM program_registrations WHERE enroll_alerted_at IS NULL
+            AND status IN ('confirmed','waitlisted') AND created_at >= %s
+            AND COALESCE(registration_type,'registration') <> 'interest'
+            ORDER BY created_at LIMIT 25""", (since,)) or []
+        for reg in new:
+            # claim it first so two workers never double-post
+            execute(conn, 'UPDATE program_registrations SET enroll_alerted_at=NOW() WHERE id=%s AND enroll_alerted_at IS NULL', (reg['id'],))
+            conn.commit()
+            try:
+                msg = _enroll_message(conn, reg, show_names)
+                if msg:
+                    requests.post(url, json={'text': msg}, timeout=10)
+            except Exception as e:
+                app.logger.warning(f'Enrollment alert failed: {e}')
+        gone = fetchall(conn, """SELECT * FROM program_registrations WHERE enroll_alerted_at IS NOT NULL
+            AND enroll_cancel_alerted_at IS NULL AND status='cancelled' AND COALESCE(updated_at, created_at) >= %s
+            ORDER BY updated_at LIMIT 25""", (since,)) or []
+        for reg in gone:
+            execute(conn, 'UPDATE program_registrations SET enroll_cancel_alerted_at=NOW() WHERE id=%s AND enroll_cancel_alerted_at IS NULL', (reg['id'],))
+            conn.commit()
+            try:
+                msg = _cancel_message(conn, reg, show_names)
+                if msg:
+                    requests.post(url, json={'text': msg}, timeout=10)
+            except Exception as e:
+                app.logger.warning(f'Enrollment cancel alert failed: {e}')
+    except Exception as e:
+        app.logger.warning(f'Enrollment alerts: {e}')
+        try: conn.rollback()
+        except Exception: pass
+    finally:
+        conn.close()
+
+
+def build_daily_enrollment_report(conn):
+    """Every class/camp/production open for registration or still to come,
+    with how full it is and what changed yesterday. None when there's nothing to say."""
+    today = today_eastern()
+    y0 = (today - _en_dt.timedelta(days=1)).isoformat()
+    t0 = today.isoformat()
+    progs = fetchall(conn, """SELECT id, name, capacity, start_date, end_date, registration_status, booking_mode
+        FROM youth_programs WHERE COALESCE(status,'active') NOT IN ('archived','cancelled','inactive','draft')
+          AND (registration_status='open' OR (COALESCE(start_date,'') >= %s))
+          AND COALESCE(end_date, start_date, '9999') >= %s""", (t0, t0)) or []
+    items = []
+    for p in progs:
+        ctx = {'kind': 'program', 'id': p['id'], 'name': p['name'], 'capacity': p.get('capacity'), 'start_date': p.get('start_date')}
+        t = _enroll_totals(conn, ctx)
+        y = fetchone(conn, """SELECT COUNT(*) AS n, COALESCE(SUM(amount_paid_cents),0) AS c FROM program_registrations
+            WHERE program_id=%s AND status IN ('confirmed','waitlisted') AND created_at >= %s AND created_at < %s""", (p['id'], y0, t0)) or {}
+        if p.get('registration_status') != 'open' and not t['spots'] and not t['waitlisted']:
+            continue
+        items.append((p, ctx, t, int(y.get('n') or 0), int(y.get('c') or 0)))
+    if not items:
+        return None
+    items.sort(key=lambda x: (str(x[0].get('start_date') or '9999')))
+    new_n = sum(x[3] for x in items)
+    new_c = sum(x[4] for x in items)
+    blocks = [{'type': 'header', 'text': {'type': 'plain_text', 'text': f":clipboard: Enrollment report · {today.strftime('%a %b %-d')}"}},
+              {'type': 'section', 'text': {'type': 'mrkdwn', 'text': (f"*{new_n} new registration{'s' if new_n != 1 else ''}* yesterday" + (f" · {_money(new_c)}" if new_c else '')) if new_n else 'No new registrations yesterday.'}}]
+    lines, watch = [], []
+    for p, ctx, t, yn, yc in items:
+        cap = int(p['capacity']) if p.get('capacity') else None
+        days = None
+        try:
+            days = (_en_dt.date.fromisoformat(str(p.get('start_date'))[:10]) - today).days
+        except (ValueError, TypeError):
+            pass
+        when = ('running now' if days is not None and days < 0 else f"starts {_en_fmt_date(p.get('start_date'), False)}" + (f" ({days}d)" if days is not None and days >= 0 else '')) if days is not None else ''
+        pct = int(round(t['spots'] * 100.0 / cap)) if cap else None
+        bar = ''
+        if cap:
+            filled = min(10, int(round(t['spots'] * 10.0 / cap)))
+            bar = '`' + '█' * filled + '░' * (10 - filled) + '` '
+        flag = ''
+        if cap and t['spots'] >= cap:
+            flag = ' :white_check_mark: full'
+        elif cap and days is not None and 0 <= days <= 14 and pct is not None and pct < 50:
+            flag = ' :warning: under half full'
+            watch.append(p['name'])
+        line = (f"{bar}*<{_enroll_link(ctx)}|{p['name']}>* " + (f"{t['spots']}/{cap}" if cap else f"{t['spots']} registered")
+                + (f" · +{yn} yesterday" if yn else '') + (f" · {t['waitlisted']} waitlisted" if t['waitlisted'] else '')
+                + (f" · {_money(t['cents'])}" if t['cents'] else '') + (f" · {when}" if when else '') + flag
+                + ('' if p.get('registration_status') == 'open' else ' · _registration closed_'))
+        lines.append(line)
+    chunk = ''
+    for ln in lines:
+        if len(chunk) + len(ln) > 2800:
+            blocks.append({'type': 'section', 'text': {'type': 'mrkdwn', 'text': chunk}}); chunk = ''
+        chunk += ln + '\n'
+    if chunk:
+        blocks.append({'type': 'section', 'text': {'type': 'mrkdwn', 'text': chunk}})
+    if watch:
+        blocks.append({'type': 'context', 'elements': [{'type': 'mrkdwn', 'text': ':warning: Starting within 2 weeks and under half full: ' + ', '.join(watch[:8]) + '. Time for a reminder post or email?'}]})
+    blocks.append({'type': 'actions', 'elements': [{'type': 'button', 'text': {'type': 'plain_text', 'text': 'Open Programs & Classes'},
+                                                    'url': APP_BASE_URL.rstrip('/') + '/#youth-programs-page'}]})
+    return {'text': f"Enrollment report: {new_n} new registrations yesterday", 'blocks': blocks}
+
+
+def post_daily_enrollment_report(force=False):
+    conn = get_db()
+    try:
+        _enroll_ready(conn)
+        url = _enroll_url(conn)
+        if not url or (not force and _setting(conn, 'slack_enroll_daily', '0') != '1'):
+            return {'error': 'Enrollment alerts aren\'t set up'} if force else None
+        if not force:
+            hhmm = (_setting(conn, 'slack_enroll_daily_time', '08:30') or '08:30')[:5]
+            now = now_eastern()
+            if now.strftime('%H:%M') < hhmm or (_setting(conn, 'slack_enroll_daily_sent') or '') == now.strftime('%Y-%m-%d'):
+                return None
+            _set_setting(conn, 'slack_enroll_daily_sent', now.strftime('%Y-%m-%d'))
+            conn.commit()
+        payload = build_daily_enrollment_report(conn)
+    finally:
+        conn.close()
+    if not payload:
+        return {'ok': True, 'skipped': 'Nothing open or coming up'}
+    try:
+        r = requests.post(url, json=payload, timeout=15)
+        if r.status_code >= 300:
+            return {'error': 'Slack said: ' + (r.text or str(r.status_code))[:200]}
+    except Exception as e:
+        return {'error': str(e)[:200]}
+    return {'ok': True}
+
+
+@app.route('/api/settings/slack-enrollment', methods=['GET', 'PUT'])
+def slack_enrollment_settings():
+    err = require_permission('settings', 'edit' if request.method == 'PUT' else 'view')
+    if err: return err
+    conn = get_db()
+    try:
+        _enroll_ready(conn)
+        if request.method == 'PUT':
+            d = request.json or {}
+            if 'webhook' in d:
+                url = (d.get('webhook') or '').strip()
+                if url and not url.startswith('https://hooks.slack.com/'):
+                    return jsonify({'error': 'That doesn\'t look like a Slack webhook URL (it should start with https://hooks.slack.com/).'}), 400
+                _set_setting(conn, 'slack_enroll_webhook', url)
+            on = bool(d.get('enabled', True))
+            _set_setting(conn, 'slack_enroll_enabled', '1' if on else '0')
+            # only registrations from now on get announced
+            if on and (_setting(conn, 'slack_enroll_webhook') or '') and not (_setting(conn, 'slack_enroll_since') or ''):
+                _set_setting(conn, 'slack_enroll_since', now_eastern().strftime('%Y-%m-%d %H:%M:%S'))
+            _set_setting(conn, 'slack_enroll_names', '1' if d.get('names', True) else '0')
+            if 'daily' in d:
+                _set_setting(conn, 'slack_enroll_daily', '1' if d.get('daily') else '0')
+            if d.get('daily_time'):
+                t = str(d['daily_time'])[:5]
+                if len(t) == 5 and t[2] == ':' and t[:2].isdigit() and t[3:].isdigit():
+                    _set_setting(conn, 'slack_enroll_daily_time', t)
+            conn.commit()
+        url = _setting(conn, 'slack_enroll_webhook') or ''
+        return jsonify({'configured': bool(url), 'webhook_hint': (url[:34] + '…' + url[-4:]) if url else '',
+                        'enabled': _setting(conn, 'slack_enroll_enabled', '1') == '1',
+                        'names': _setting(conn, 'slack_enroll_names', '1') == '1',
+                        'daily': _setting(conn, 'slack_enroll_daily', '0') == '1',
+                        'daily_time': _setting(conn, 'slack_enroll_daily_time', '08:30') or '08:30',
+                        'since': _setting(conn, 'slack_enroll_since') or ''})
+    finally:
+        conn.close()
+
+
+@app.route('/api/settings/slack-enrollment/test', methods=['POST'])
+def slack_enrollment_test():
+    err = require_permission('settings', 'edit')
+    if err: return err
+    conn = get_db()
+    try:
+        url = (_setting(conn, 'slack_enroll_webhook') or '').strip()
+        if not url:
+            return jsonify({'error': 'Save a webhook URL first.'}), 400
+        n = fetchone(conn, "SELECT COUNT(*) AS n FROM youth_programs WHERE registration_status='open'") or {}
+    finally:
+        conn.close()
+    try:
+        r = requests.post(url, json={'text': f":white_check_mark: RoleCall enrollment alerts are connected. {int(n.get('n') or 0)} classes are open for registration right now."}, timeout=10)
+        if r.status_code >= 300:
+            return jsonify({'error': 'Slack said: ' + (r.text or str(r.status_code))[:200]}), 400
+    except Exception as e:
+        return jsonify({'error': 'Couldn\'t reach Slack: ' + str(e)[:150]}), 400
+    return jsonify({'ok': True})
+
+
+@app.route('/api/settings/slack-enrollment/daily-now', methods=['POST'])
+def slack_enrollment_daily_now():
+    err = require_permission('settings', 'edit')
+    if err: return err
+    res = post_daily_enrollment_report(force=True) or {}
+    if res.get('error'):
+        return jsonify(res), 400
+    return jsonify(res)
+
+
+# ─────────────────────────────────────────────
 #  GRANTS FINDER  (Donors & Sponsors → Grants)
 #
 # Weekly scan of grants.gov for opportunities that fit HWTC. Each new
@@ -39635,6 +40022,14 @@ def cart_checkout():
         if _item_form == 'open':
             conn.close()
             return jsonify({'error': f'Please add the participant\'s date of birth for {prog["name"]}.'}), 400
+        # Age limits: the cart used to skip these entirely
+        _age_act, _age_msg = _age_check_for(conn, prog, item)
+        if _age_act == 'reject':
+            conn.close()
+            return jsonify({'error': f'{prog["name"]}: {_age_msg}'}), 400
+        if _age_act == 'waitlist':
+            conn.close()
+            return jsonify({'error': f'{prog["name"]}: the participant is a little under the minimum age when it starts. Take it out of the cart and register for it on its own page, and we\'ll add them to the waitlist so our team can review.'}), 400
 
         # Program promo code
         prog_discount = 0
@@ -39998,6 +40393,43 @@ def package_sessions(p, pkg, rows):
         return [r for r in rows if ((r.get('audience') or base) == pkg['scope'])]
     ids = set(pkg.get('session_ids') or [])
     return [r for r in rows if r['id'] in ids]
+
+
+def _age_check_for(conn, p, d):
+    """The same age-limit check a single registration gets, for a cart item:
+    every participant against the class's limits, or each picked session's.
+    Returns ('ok'|'waitlist'|'reject', message)."""
+    specs = []
+    sids = d.get('session_ids') if isinstance(d.get('session_ids'), list) else []
+    for _sid in sids:
+        sr = fetchone(conn, 'SELECT name, start_date, min_age, max_age, age_grace_days FROM program_sessions WHERE id=%s AND program_id=%s', (_sid, p['id']))
+        if sr:
+            specs.append((sr['min_age'] if sr.get('min_age') is not None else p.get('min_age'),
+                          sr['max_age'] if sr.get('max_age') is not None else p.get('max_age'),
+                          sr['age_grace_days'] if sr.get('age_grace_days') is not None else p.get('age_grace_days'),
+                          sr.get('start_date') or p.get('start_date'), sr.get('name') or ''))
+    if not specs:
+        specs.append((p.get('min_age'), p.get('max_age'), p.get('age_grace_days'), p.get('start_date'), ''))
+    if not any(sp[0] or sp[1] for sp in specs):
+        return 'ok', None
+    dob = (d.get('child_dob') or '').strip()
+    if not dob and (d.get('reported_under_18') or '').strip() == 'no':
+        _t = date.today()
+        try: dob = _t.replace(year=_t.year - 18).isoformat()
+        except ValueError: dob = _t.replace(year=_t.year - 18, day=28).isoformat()
+    people = [((d.get('child_first_name') or '').strip(), dob)]
+    for sb in (d.get('siblings') or []):
+        if isinstance(sb, dict):
+            people.append(((sb.get('first_name') or '').strip(), sb.get('dob')))
+    result = ('ok', None)
+    for nm, pdob in people:
+        for (mn, mx, gr, ref, label) in specs:
+            act, msg = _check_age_eligibility(pdob, mn, mx, gr, ref)
+            if act == 'reject':
+                return 'reject', (f'{nm}: ' if nm else '') + msg + (f' (session: {label})' if label else '')
+            if act == 'waitlist':
+                result = ('waitlist', (f'{nm}: ' if nm else '') + msg)
+    return result
 
 
 def _open_form_type(p, d, rows=None):
@@ -43516,6 +43948,11 @@ def _build_and_start_scheduler():
         scheduler.add_job(_grants_weekly_job, CronTrigger(day_of_week='mon', hour=GRANTS_SCAN_HOUR, minute=GRANTS_SCAN_MIN), id='grants_weekly_scan',
                           max_instances=1, coalesce=True)
         scheduler.add_job(_grants_deadline_reminders, CronTrigger(hour=9, minute=47), id='grants_deadline_reminders',
+                          max_instances=1, coalesce=True)
+        # Enrollment tracking: new sign-ups every 2 minutes; the morning report checks its own time
+        scheduler.add_job(post_enrollment_alerts, CronTrigger(minute='*/2'), id='enrollment_alerts',
+                          max_instances=1, coalesce=True)
+        scheduler.add_job(post_daily_enrollment_report, CronTrigger(minute='*/5'), id='enrollment_daily_report',
                           max_instances=1, coalesce=True)
         def _daily_ticket_report_tick():
             try:

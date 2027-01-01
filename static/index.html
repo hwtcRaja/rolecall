@@ -45751,7 +45751,7 @@ async function csSaveBasics(){
 // the session's time in "When it meets" (the class itself stays youth
 // underneath, so a session nobody set still asks for a parent or guardian).
 function csCardPaint(name){ document.querySelectorAll('input[name="'+name+'"]').forEach(function(r){ var l = r.closest('label'); l.style.borderColor = r.checked ? 'var(--teal-dark,#145466)' : 'var(--border-md)'; l.style.background = r.checked ? '#f0f9fb' : 'var(--surface)' }) }
-function csAudMode(p){ p = p || CS.p; return p.audience_mode === 'mixed' ? 'mixed' : (p.registration_form_type === 'adult' ? 'adult' : 'youth') }
+function csAudMode(p){ p = p || CS.p; return p.audience_mode === 'mixed' ? 'mixed' : (p.registration_form_type === 'adult' ? 'adult' : p.registration_form_type === 'open' ? 'open' : 'youth') }
 function csStepWho(){
   var p = CS.p, mode = csAudMode(p)
   var mn = p.min_age == null ? '' : p.min_age, mx = p.max_age == null ? '' : p.max_age
@@ -45759,6 +45759,7 @@ function csStepWho(){
     + csField('Who is this for?', '<div style="display:flex;flex-direction:column;gap:8px">'
       + csCard('cs-aud','youth',mode,'Youth participants','A parent or guardian signs them up.','csWhoChanged()')
       + csCard('cs-aud','adult',mode,'Adults','People sign themselves up.','csWhoChanged()')
+      + csCard('cs-aud','open',mode,'Youth and adults together','Same sessions for everyone. The form asks for the participant\'s birthday first: under 18 adds a parent or guardian, 18 and over sign themselves up.','csWhoChanged()')
       + csCard('cs-aud','mixed',mode,'Both, in separate sessions','For example youth at 7:00 and adults at 8:00. You\'ll choose the group for each session in the next step.','csWhoChanged()')
       + '</div>')
     + '<div id="cs-who-form" style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:18px;font-size:13px;line-height:1.55">'+csWhoFormText(mode)+'</div>'
@@ -45778,6 +45779,8 @@ function csWhoFormText(mode){
   var h = '<div style="font-weight:700;color:var(--teal-dark);margin-bottom:4px">The form will ask for</div>'
   if(mode === 'adult') return h + row('Their own','name, email and phone') + '<div style="color:var(--text-muted);font-size:12px;margin-top:4px">If someone says they\'re under 18, it also asks their birthday.</div>'
   if(mode === 'youth') return h + row('Parent or guardian:','name, email and phone') + row('Each child:','name and birthday') + '<div style="color:var(--text-muted);font-size:12px;margin-top:4px">A parent can sign up more than one child at once.</div>'
+  if(mode === 'open') return h + row('First:','the participant\'s birthday') + row('Under 18:','a parent or guardian\'s details and the participant\'s name') + row('18 and over:','their own name, email and phone')
+    + '<div style="color:var(--text-muted);font-size:12px;margin-top:4px">Age is counted on the first day of the class. The form switches as soon as the birthday is entered.</div>'
   return h + row('Youth sessions:','a parent or guardian\'s details and the participant\'s name and birthday') + row('Adult sessions:','their own name, email and phone')
     + '<div style="color:var(--text-muted);font-size:12px;margin-top:4px">The form switches as people pick sessions. You can change the other questions in the Questions step.</div>'
 }
@@ -45794,7 +45797,7 @@ async function csSaveWho(){
       for(var i=0;i<tagged.length;i++){ await api('/api/programs/'+CS.pid+'/sessions/'+tagged[i].id+'/theme','PUT',{audience: ''}); tagged[i].audience = '' }
     }
   }
-  var ok = await csPutSettings({registration_form_type: mode === 'adult' ? 'adult' : 'youth', audience_mode: mode === 'mixed' ? 'mixed' : '',
+  var ok = await csPutSettings({registration_form_type: mode === 'adult' ? 'adult' : mode === 'open' ? 'open' : 'youth', audience_mode: mode === 'mixed' ? 'mixed' : '',
     min_age: mn === '' ? null : parseInt(mn), max_age: mx === '' ? null : parseInt(mx), age_grace_days: mn === '' ? 30 : parseInt(csVal('cs-grace')||0)})
   if(ok && CS.p.program_type === 'event') ok = await csPutProgram({})   // keeps the event's own "who it's for" in step
   if(ok && mode === 'mixed') CS.signup = 'pick'
@@ -45898,7 +45901,7 @@ function csInitBlocks(st, et){
 function csBlocksHTML(){
   var mixed = csAudMode() === 'mixed'
   var multi = CS.blocks.length > 1 || mixed
-  var audOpts = mixed ? [['youth','Youth'],['adult','Adults']] : [['','Same group as the class'],['youth','Youth'],['adult','Adults']]
+  var audOpts = mixed ? [['youth','Youth'],['adult','Adults'],['open','Youth & adults together']] : [['','Same group as the class'],['youth','Youth'],['adult','Adults'],['open','Youth & adults together']]
   return CS.blocks.map(function(b, i){
     return '<div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">'
       + (multi ? '<input value="'+csEsc(b.label)+'" placeholder="Label, e.g. Youth" oninput="CS.blocks['+i+'].label=this.value" style="'+CS_INP+';width:120px"/>' : '')
@@ -46283,21 +46286,21 @@ function csStepQuestions(){
   CS.cf = CS.cf || csJSON(p.custom_fields, []).map(function(f){ return Object.assign({}, f) })
   var dated = p.sessions_enabled && CS.sessions.length
   var h = '<div style="max-width:720px">'
-    + '<div style="font-size:13px;color:var(--text-muted);margin-bottom:14px;line-height:1.5">Name and email are always asked. '+(csAudMode()==='mixed'?'Youth sessions also ask for a parent or guardian; adult sessions don\'t.':ft==='youth'?'Since this is for <strong>youth participants</strong>, the parent or guardian\'s details are asked too.':'Since this is for <strong>adults</strong>, people fill it out for themselves.')+'</div>'
+    + '<div style="font-size:13px;color:var(--text-muted);margin-bottom:14px;line-height:1.5">Name and email are always asked. '+(csAudMode()==='mixed'?'Youth sessions also ask for a parent or guardian; adult sessions don\'t.':ft==='open'?'Since this class is for <strong>youth and adults together</strong>, the form asks for a birthday first, then a parent or guardian\'s details only for anyone under 18.':ft==='youth'?'Since this is for <strong>youth participants</strong>, the parent or guardian\'s details are asked too.':'Since this is for <strong>adults</strong>, people fill it out for themselves.')+'</div>'
     + csField('Also ask for', '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">'+CS_BUILTIN.map(function(f){
-        var on = ff.hasOwnProperty(f.key) ? ff[f.key] : f.def, dis = f.youthOnly && ft !== 'youth'
+        var on = ff.hasOwnProperty(f.key) ? ff[f.key] : f.def, dis = f.youthOnly && ft !== 'youth' && ft !== 'open'
         return '<label style="display:flex;align-items:center;gap:7px;padding:7px 10px;border:1.5px solid var(--border-md);border-radius:8px;font-size:12.5px;cursor:pointer;background:var(--surface);opacity:'+(dis?.5:1)+'" title="'+(dis?'Only asked on youth forms':'')+'"><input type="checkbox" name="cs-ff" value="'+f.key+'" '+(on?'checked':'')+' style="accent-color:#145466"/>'+f.label+'</label>' }).join('')+'</div>')
     + '<div style="margin-bottom:14px"><label style="'+CS_LBL+'">Your own questions</label><div id="cs-cf">'+csCfRows()+'</div>'
     + '<button class="btn btn-secondary btn-sm" onclick="csCfAdd()">+ Add a question</button></div>'
   if(dated){
     var mixedQ = csAudMode() === 'mixed'
     h += '<div style="border-top:1px solid var(--border);padding-top:14px"><label style="'+CS_LBL+'">Each session: group and ages</label>'
-      + '<div style="font-size:12px;color:var(--text-muted);margin:-2px 0 8px;line-height:1.5">'+(mixedQ?'Set when you added the times. Change any one session here.':'Normally every session follows the class ('+(ft==='youth'?'youth participants':'adults')+(CS.p.min_age!=null||CS.p.max_age!=null?', ages '+(CS.p.min_age!=null?CS.p.min_age:'any')+'–'+(CS.p.max_age!=null?CS.p.max_age:'any'):'')+'). Change one here if it\'s different.')+' Blank ages use the class\'s ages. If someone picks any youth session, the form asks for a parent or guardian.</div>'
+      + '<div style="font-size:12px;color:var(--text-muted);margin:-2px 0 8px;line-height:1.5">'+(mixedQ?'Set when you added the times. Change any one session here.':'Normally every session follows the class ('+(ft==='youth'?'youth participants':ft==='open'?'youth and adults together':'adults')+(CS.p.min_age!=null||CS.p.max_age!=null?', ages '+(CS.p.min_age!=null?CS.p.min_age:'any')+'–'+(CS.p.max_age!=null?CS.p.max_age:'any'):'')+'). Change one here if it\'s different.')+' Blank ages use the class\'s ages. If someone picks any youth session, the form asks for a parent or guardian. "Together" sessions ask for a birthday and add a parent or guardian for anyone under 18.</div>'
       + '<div style="max-height:260px;overflow:auto;border:1px solid var(--border);border-radius:8px;background:var(--surface)">'
       + CS.sessions.map(function(s){ var a = s.audience || ''
           return '<div style="display:flex;align-items:center;gap:10px;padding:7px 10px;border-bottom:1px solid var(--border);font-size:12.5px"><div style="flex:1;min-width:0">'+csSessLabel(s)+(s.theme?' · <span style="color:#7c3aed;font-weight:600">'+csEsc(s.theme)+'</span>':'')+'</div>'
             + '<select data-sid="'+s.id+'" class="cs-aud-sel" style="padding:4px 8px;border:1.5px solid '+(a?'#7c3aed':'var(--border-md)')+';border-radius:6px;font-family:inherit;font-size:12px">'
-            + (mixedQ ? [['youth','Youth'],['adult','Adults']] : [['','Same as the class'],['youth','Youth'],['adult','Adults']]).map(function(o){ return '<option value="'+o[0]+'"'+((mixedQ ? (a||'youth') : a)===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select>'
+            + (mixedQ ? [['youth','Youth'],['adult','Adults'],['open','Together']] : [['','Same as the class'],['youth','Youth'],['adult','Adults'],['open','Together']]).map(function(o){ return '<option value="'+o[0]+'"'+((mixedQ ? (a||'youth') : a)===o[0]?' selected':'')+'>'+o[1]+'</option>' }).join('')+'</select>'
             + '<span style="color:var(--text-muted)">Ages</span><input type="number" min="0" max="99" class="cs-sess-min" data-sid="'+s.id+'" value="'+(s.min_age==null?'':s.min_age)+'" placeholder="'+(CS.p.min_age==null?'any':CS.p.min_age)+'" style="width:56px;padding:4px 6px;border:1.5px solid var(--border-md);border-radius:6px;font-family:inherit;font-size:12px"/>'
             + '<span style="color:var(--text-muted)">–</span><input type="number" min="0" max="99" class="cs-sess-max" data-sid="'+s.id+'" value="'+(s.max_age==null?'':s.max_age)+'" placeholder="'+(CS.p.max_age==null?'any':CS.p.max_age)+'" style="width:56px;padding:4px 6px;border:1.5px solid var(--border-md);border-radius:6px;font-family:inherit;font-size:12px"/></div>' }).join('')
       + '</div></div>'
@@ -46394,7 +46397,7 @@ function csSummary(){
   var price = p.booking_mode ? '$'+csMoney(p.price||0)+' per slot' : p.sessions_enabled ? '$'+csMoney(p.price||0)+' per session'+(pkSum?' · '+pkSum:'') : (p.price ? '$'+csMoney(p.price) : 'Free')+(p.capacity?' · '+p.capacity+' spots':'')
   var cf = csJSON(p.custom_fields, []), overrides = CS.sessions.filter(function(s){ return s.audience }).length
   var rows = [['Basics', csEsc(p.name)+' · '+((PROGRAM_TYPE_LABELS||{})[p.program_type]||p.program_type), 'basics'],
-    ['Who it\'s for', (csAudMode(p)==='mixed'?'Youth and adults, in separate sessions':p.registration_form_type==='adult'?'Adults':'Youth (parent/guardian signs up)')+(p.min_age!=null||p.max_age!=null?' · ages '+(p.min_age!=null?p.min_age:'any')+'–'+(p.max_age!=null?p.max_age:'any'):''), 'who'],
+    ['Who it\'s for', (csAudMode(p)==='mixed'?'Youth and adults, in separate sessions':p.registration_form_type==='adult'?'Adults':p.registration_form_type==='open'?'Youth and adults together (birthday decides)':'Youth (parent/guardian signs up)')+(p.min_age!=null||p.max_age!=null?' · ages '+(p.min_age!=null?p.min_age:'any')+'–'+(p.max_age!=null?p.max_age:'any'):''), 'who'],
     ['When', when+(p.program_location?' · '+csEsc(p.program_location):''), 'when'],
     ['Price', price, 'price'],
     ['Payments', [p.deposit_amount?'Deposit $'+csMoney(p.deposit_amount):'', p.sibling_discount_enabled?'Sibling discount':'', p.step_up_hold_enabled?'Step Up':''].filter(Boolean).join(' · ') || 'Pay in full', 'pay'],

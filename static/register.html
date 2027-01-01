@@ -493,6 +493,7 @@ function openDobChanged(){
   if(!openModeOn()) return
   _openDob = (document.getElementById('f-dob') || {}).value || ''
   applyEffectiveForm()
+  renderAgeCheck()
 }
 
 // "Who it's for" and ages, shown at the top of the page so people know
@@ -567,8 +568,118 @@ function ageFromDob(dobStr){
   return age
 }
 
+// ── Age limits, checked as soon as a birthday is entered ──
+// Mirrors the server's rule (_check_age_eligibility): age is counted on the
+// class's start date (or each picked session's date); a little under the
+// minimum but inside the grace period goes to the waitlist; anything else
+// outside the range can't register. Checked for every participant.
+function _ageOnDate(dobIso, refIso){
+  var b = String(dobIso).slice(0, 10).split('-').map(Number), r = String(refIso).slice(0, 10).split('-').map(Number)
+  if(b.length < 3 || r.length < 3 || b.some(isNaN) || r.some(isNaN)) return null
+  return r[0] - b[0] - ((r[1] < b[1] || (r[1] === b[1] && r[2] < b[2])) ? 1 : 0)
+}
+function _fmtLongDate(iso){
+  var d = new Date(String(iso).slice(0, 10) + 'T12:00:00'); if(isNaN(d)) return iso
+  return d.toLocaleDateString('en-US', {month: 'long', day: 'numeric', year: 'numeric'})
+}
+function _ageNum(v){ return (v === null || v === undefined || v === '') ? null : parseInt(v) }
+function ageSpecs(){
+  var ids = selectedSessionIds || [], today = new Date().toISOString().slice(0, 10)
+  var picked = (program._sessions || []).filter(function(s){ return ids.indexOf(s.id) >= 0 })
+  var mk = function(s){
+    return {min: _ageNum(s && s.min_age != null ? s.min_age : program.min_age), max: _ageNum(s && s.max_age != null ? s.max_age : program.max_age),
+      grace: _ageNum(s && s.age_grace_days != null ? s.age_grace_days : program.age_grace_days) || 0,
+      ref: String((s && s.start_date) || program.start_date || today).slice(0, 10), label: s ? (s.name || '') : '', sid: s ? s.id : ''}
+  }
+  return picked.length ? picked.map(mk) : [mk(null)]
+}
+function checkOneAge(dob, sp){
+  if(!sp.min && !sp.max) return {action: 'ok'}
+  var age = _ageOnDate(dob, sp.ref); if(age == null) return {action: 'ok'}
+  if(sp.max && age > sp.max) return {action: 'reject', why: 'max', age: age}
+  if(sp.min && age < sp.min){
+    var b = String(dob).slice(0, 10).split('-').map(Number)
+    var turn = new Date(b[0] + sp.min, b[1] - 1, b[2], 12), ref = new Date(sp.ref + 'T12:00:00')
+    var short = Math.round((turn - ref) / 86400000)
+    if(sp.grace && short >= 0 && short <= sp.grace) return {action: 'waitlist', age: age, turn: turn.toISOString().slice(0, 10)}
+    return {action: 'reject', why: 'min', age: age}
+  }
+  return {action: 'ok'}
+}
+function ageParticipants(){
+  var out = []
+  var dob = ((document.getElementById('f-dob') || {}).value || '').trim()
+  var first = ((document.getElementById('f-first') || {}).value || '').trim()
+  if(dob) out.push({name: first, dob: dob})
+  document.querySelectorAll('.sibling-block').forEach(function(b){
+    var d = ((b.querySelector('.sib-dob') || {}).value || '').trim()
+    if(d) out.push({name: ((b.querySelector('.sib-first') || {}).value || '').trim(), dob: d})
+  })
+  return out
+}
+function ageCheckResult(){
+  var specs = ageSpecs(), people = ageParticipants(), lines = [], worst = 'ok'
+  people.forEach(function(p, i){
+    specs.forEach(function(sp){
+      var r = checkOneAge(p.dob, sp); if(r.action === 'ok') return
+      var who = p.name || (people.length > 1 ? 'Participant ' + (i + 1) : (program.registration_form_type === 'adult' ? 'You' : 'The participant'))
+      var willBe = who === 'You' ? 'You\'ll be ' : who + ' will be '
+      var what = sp.label ? '"' + sp.label + '"' : 'This ' + (program.program_type === 'event' ? 'event' : 'class')
+      var range = sp.min && sp.max ? 'ages ' + sp.min + '–' + sp.max : sp.min ? 'ages ' + sp.min + ' and up' : 'ages ' + sp.max + ' and under'
+      if(r.action === 'reject'){
+        worst = 'reject'
+        var line = what + ' is for ' + range + '. ' + willBe + r.age + ' on ' + _fmtLongDate(sp.ref) + '.'
+        if(sp.sid){
+          var fit = (program._sessions || []).filter(function(s){
+            if((selectedSessionIds || []).indexOf(s.id) >= 0) return false
+            var o = {min: _ageNum(s.min_age != null ? s.min_age : program.min_age), max: _ageNum(s.max_age != null ? s.max_age : program.max_age), grace: 0, ref: String(s.start_date || program.start_date || '').slice(0, 10)}
+            return (o.min || o.max) && checkOneAge(p.dob, o).action === 'ok'
+          })[0]
+          if(fit) line += ' "' + fit.name + '" looks like the right fit instead.'
+        }
+        lines.push({bad: true, text: line})
+      } else {
+        if(worst !== 'reject') worst = 'waitlist'
+        lines.push({bad: false, text: what + ' is for ' + range + '. ' + (who === 'You' ? 'You turn ' : who + ' turns ') + sp.min + ' on ' + _fmtLongDate(r.turn) + ', just after it starts. You can still register, and we\'ll put ' + (who === 'You' ? 'you' : 'them') + ' on the waitlist so our team can review.'})
+      }
+    })
+  })
+  var seen = {}; lines = lines.filter(function(l){ if(seen[l.text]) return false; seen[l.text] = 1; return true })
+  return {status: worst, lines: lines}
+}
+function renderAgeCheck(){
+  if(!program) return {status: 'ok', lines: []}
+  var res = ageCheckResult()
+  var dobEl = document.getElementById('f-dob')
+  var box = document.getElementById('age-check-msg')
+  if(!box && dobEl){
+    box = document.createElement('div'); box.id = 'age-check-msg'
+    var anchor = dobEl.closest('.form-row') || dobEl.closest('.form-group')
+    if(anchor && anchor.parentNode) anchor.parentNode.insertBefore(box, anchor.nextSibling)
+  }
+  if(box){
+    box.innerHTML = res.lines.map(function(l){
+      return '<div style="background:' + (l.bad ? '#fef2f2;border:1.5px solid #fecaca;color:#991b1b' : '#fffbeb;border:1.5px solid #fde68a;color:#92400e') + ';border-radius:8px;padding:10px 12px;margin:4px 0 10px;font-size:13px;line-height:1.5;font-weight:600">' + escHtml(l.text) + '</div>'
+    }).join('')
+  }
+  ;['submit-btn', 'add-to-cart-btn'].forEach(function(id){
+    var b = document.getElementById(id); if(!b) return
+    var block = res.status === 'reject'
+    b.disabled = block; b.style.opacity = block ? '.5' : ''; b.title = block ? 'Outside this class\'s age range' : ''
+  })
+  return res
+}
+document.addEventListener('input', function(e){ if(e.target && e.target.classList && (e.target.classList.contains('sib-dob') || e.target.classList.contains('sib-first') || e.target.id === 'f-first')) renderAgeCheck() })
+document.addEventListener('change', function(e){ if(e.target && e.target.classList && e.target.classList.contains('session-checkbox')) setTimeout(renderAgeCheck, 0) })
+
 function checkAgeMismatch(){
+  // The full age check (class and session limits, grace period, every
+  // participant) shows right under the birthday; the older session-only
+  // hint here stays hidden so the two never disagree.
+  renderAgeCheck()
   var warnEl = document.getElementById('session-age-warning')
+  if(warnEl){ warnEl.style.display = 'none'; warnEl.innerHTML = '' }
+  return
   if(!warnEl) return
   var dobVal = ((document.getElementById('f-dob')||{}).value||'').trim()
   var age = ageFromDob(dobVal)
@@ -1605,6 +1716,8 @@ async function submitRegistration(){
   if(formType === 'open'){
     show('Please enter the participant\'s date of birth first.','error'); return
   }
+  var _ac = renderAgeCheck()
+  if(_ac.status === 'reject'){ show(_ac.lines.filter(function(l){ return l.bad }).map(function(l){ return l.text }).join(' '),'error'); return }
   if(!email.trim() || !firstName.trim() || (isYouth && !contactName.trim())){
     show('Please fill in all required fields.','error'); return
   }
@@ -2169,6 +2282,8 @@ function validateForm(){
   if(formType === 'open'){
     show('Please enter the participant\'s date of birth first.','error'); return false
   }
+  var _ac = renderAgeCheck()
+  if(_ac.status === 'reject'){ show(_ac.lines.filter(function(l){ return l.bad }).map(function(l){ return l.text }).join(' '),'error'); return false }
   if(!email.trim() || !firstName.trim() || (isYouth && !contactName.trim())){
     show('Please fill in all required fields.','error'); return false
   }

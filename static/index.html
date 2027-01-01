@@ -2635,6 +2635,27 @@ tbody td{padding:12px 20px;font-size:13px;vertical-align:middle}
       <button class="btn btn-secondary btn-sm" style="color:#b91c1c;margin-left:auto" onclick="clearSlackTicketWebhook()">Disconnect</button>
      </div>
     </div>
+    <div class="settings-section" style="margin-bottom:16px" id="slack-enroll-section">
+     <div style="font-weight:600;font-size:14px;margin-bottom:4px">Slack Enrollment Alerts</div>
+     <div style="font-size:13px;color:var(--text-muted);margin-bottom:14px;line-height:1.6">Post to a Slack channel (e.g. #enrollment-tracking) every time someone registers for a class, camp, workshop or youth production, joins a waitlist, or cancels. Each post shows how they paid and where that class stands: spots filled, waitlist, money collected and when it starts, plus a note when it fills up.</div>
+     <div id="slack-enroll-status" style="font-size:12.5px;margin-bottom:10px"></div>
+     <div class="form-group"><label>Slack webhook URL</label>
+      <input type="password" id="slack-enroll-webhook" placeholder="https://hooks.slack.com/services/…" autocomplete="off"/>
+      <div style="font-size:11px;color:var(--text-hint);margin-top:3px;line-height:1.6">Same as for tickets: in Slack, <strong>Apps → Incoming WebHooks → Add to Slack</strong>, pick the enrollment channel, and copy the Webhook URL here. Leave blank to keep the current one.</div></div>
+     <label style="display:flex;gap:8px;align-items:center;font-size:13px;margin-bottom:6px;cursor:pointer"><input type="checkbox" id="slack-enroll-enabled" style="width:auto" checked/> Send enrollment alerts <span style="font-size:11px;color:var(--text-hint)">(only for registrations made after you turn this on)</span></label>
+     <label style="display:flex;gap:8px;align-items:center;font-size:13px;margin-bottom:14px;cursor:pointer"><input type="checkbox" id="slack-enroll-names" style="width:auto" checked/> Include names (otherwise it just says "Someone")</label>
+     <div style="border-top:1px solid var(--border);padding-top:12px;margin-bottom:14px">
+      <div style="font-weight:600;font-size:13.5px;margin-bottom:4px">Daily enrollment report</div>
+      <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;line-height:1.6">A morning summary in the same channel: yesterday's registrations, and every class that's open or coming up with how full it is, its waitlist, money in and start date. Classes starting within 2 weeks that are under half full are flagged. Skipped on days with nothing open.</div>
+      <label style="display:flex;gap:8px;align-items:center;font-size:13px;margin-bottom:8px;cursor:pointer"><input type="checkbox" id="slack-enroll-daily" style="width:auto"/> Post a daily report at <input type="time" id="slack-enroll-daily-time" value="08:30" style="width:auto;padding:3px 6px;margin-left:4px"/></label>
+      <button class="btn btn-secondary btn-sm" onclick="sendEnrollReportNow()">Send today's report now</button>
+     </div>
+     <div style="display:flex;gap:8px">
+      <button class="btn btn-primary btn-sm" onclick="saveSlackEnrollSettings()">Save</button>
+      <button class="btn btn-secondary btn-sm" onclick="testSlackEnrollSettings()">Send test message</button>
+      <button class="btn btn-secondary btn-sm" style="color:#b91c1c;margin-left:auto" onclick="clearSlackEnrollWebhook()">Disconnect</button>
+     </div>
+    </div>
    </div>
 
    <div id="settings-panel-twilio" class="settings-panel" style="display:none;">
@@ -4928,6 +4949,9 @@ async function loginSuccess(user){
  if(hashPage.indexOf('/') > 0){ hashSub = hashPage.split('/')[1]; hashPage = hashPage.split('/')[0] }
   if(hashPage && document.getElementById('page-'+hashPage)){
   navTo(hashPage)
+  if(hashPage === 'youth-programs-page' && hashSub){
+   setTimeout(function(){ try { openProgramDetail(hashSub) } catch(e){} }, 900)
+  }
   if(hashPage === 'board' && hashSub){
    setTimeout(function(){ try { switchBoardTab(hashSub) } catch(e){} }, 400)
   }
@@ -13193,7 +13217,7 @@ function switchSettingsPanel(id, btn){
  if(btn) btn.classList.add('active')
  if(id==='email'||id==='general') loadEmailSettings()
  if(id==='twilio') loadTwilioSettings()
- if(id==='slack') loadSlackTicketSettings()
+ if(id==='slack'){ loadSlackTicketSettings(); loadSlackEnrollSettings() }
  if(id==='kiosk' || id==='checklists') loadInstructorDayLogs()
  if(id==='integrations') bbLoad()
  if(id==='tvdisplays') loadTvSpotlights()
@@ -42564,6 +42588,49 @@ async function testSlackTicketSettings(){
   if(res && res.error){ toast(res.error,'error'); return }
   toast('Test message sent to Slack','success')
 }
+// ── Enrollment tracking (Slack) ──
+async function loadSlackEnrollSettings(){
+  var st = document.getElementById('slack-enroll-status'); if(!st) return
+  var d = await api('/api/settings/slack-enrollment')
+  if(!d || d.error){ st.innerHTML = ''; return }
+  st.innerHTML = d.configured
+    ? '<span style="color:#166534;font-weight:700">Connected</span> <span style="color:var(--text-muted)">('+escHtml(d.webhook_hint)+')</span>'
+    : '<span style="color:var(--text-muted)">Not connected yet.</span>'
+  document.getElementById('slack-enroll-enabled').checked = !!d.enabled
+  document.getElementById('slack-enroll-names').checked = !!d.names
+  document.getElementById('slack-enroll-daily').checked = !!d.daily
+  document.getElementById('slack-enroll-daily-time').value = d.daily_time || '08:30'
+}
+async function saveSlackEnrollSettings(extra){
+  var body = Object.assign({
+    enabled: document.getElementById('slack-enroll-enabled').checked,
+    names: document.getElementById('slack-enroll-names').checked,
+    daily: document.getElementById('slack-enroll-daily').checked,
+    daily_time: document.getElementById('slack-enroll-daily-time').value || '08:30'
+  }, extra || {})
+  var url = (document.getElementById('slack-enroll-webhook').value||'').trim()
+  if(url && !('webhook' in body)) body.webhook = url
+  var res = await api('/api/settings/slack-enrollment','PUT', body)
+  if(res && res.error){ toast(res.error,'error'); return false }
+  document.getElementById('slack-enroll-webhook').value = ''
+  toast('Enrollment alert settings saved','success'); loadSlackEnrollSettings(); return true
+}
+async function testSlackEnrollSettings(){
+  if((document.getElementById('slack-enroll-webhook').value||'').trim()){ if(!(await saveSlackEnrollSettings())) return }
+  var res = await api('/api/settings/slack-enrollment/test','POST',{})
+  if(res && res.error){ toast(res.error,'error'); return }
+  toast('Test message sent to Slack','success')
+}
+async function sendEnrollReportNow(){
+  if(!(await saveSlackEnrollSettings())) return
+  var res = await api('/api/settings/slack-enrollment/daily-now','POST',{})
+  if(res && res.error){ toast(res.error,'error'); return }
+  toast(res && res.skipped ? 'Nothing open or coming up, so there was nothing to report' : 'Enrollment report posted to Slack', res && res.skipped ? '' : 'success')
+}
+function clearSlackEnrollWebhook(){
+  obDialog('Disconnect enrollment alerts?', 'RoleCall will stop posting registrations to Slack until you add a webhook again.', 'Disconnect', function(){ return saveSlackEnrollSettings({webhook: ''}) }, true)
+}
+
 async function clearSlackTicketWebhook(){
   if(!confirm('Disconnect Slack ticket alerts?')) return
   saveSlackTicketSettings({webhook: ''})

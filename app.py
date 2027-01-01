@@ -9623,7 +9623,9 @@ def _save_event_program_fields(conn, pid, d):
          (d.get('event_arrival_time') or '')[:5], (d.get('event_location') or '').strip()[:300], cents(d.get('event_price')), cap, aud,
          (d.get('event_includes') or '').strip()[:2000], (d.get('event_bring') or '').strip()[:2000],
          (d.get('event_refund_policy') or '').strip()[:2000],
-         'adult' if aud == 'adults' else 'youth', aud == 'youth', pid))
+         ('adult' if aud == 'adults' else 'open' if (aud == 'all' and (d.get('registration_form_type') == 'open'
+            or (fetchone(conn, 'SELECT registration_form_type FROM youth_programs WHERE id=%s', (pid,)) or {}).get('registration_form_type') == 'open')) else 'youth'),
+         aud == 'youth', pid))
 
 @app.route('/api/youth-programs', methods=['POST'])
 def create_youth_program():
@@ -35914,6 +35916,12 @@ def public_submit_registration(slug):
     p['_base_form_type'] = p.get('registration_form_type') or 'youth'
     p['registration_form_type'] = effective_form_type(conn, p, d)
     d['registration_form_type'] = p['registration_form_type']
+    if p['registration_form_type'] == 'open' and (d.get('type') or 'registration') != 'interest' and p.get('registration_status') != 'interest_list':
+        conn.close()
+        return jsonify({'error': "Please enter the participant's date of birth. This class is open to youth and adults, and it decides which questions we ask."}), 400
+    if p['registration_form_type'] == 'youth' and p['_base_form_type'] == 'open' and not (d.get('guardian_name') or '').strip():
+        conn.close()
+        return jsonify({'error': 'Participants under 18 need a parent or guardian to register them. Please add their details.'}), 400
 
     reg_type = d.get('type', 'registration')  # 'registration' or 'interest'
     email = (d.get('guardian_email') or d.get('email') or '').strip().lower()
@@ -37525,8 +37533,22 @@ def _grants_settings(conn):
         'last_run': _setting(conn, 'grants_last_run', '') or '',
         'last_result': _setting(conn, 'grants_last_result', '') or '',
         'running': _grants_scan_lock.locked(),
+        'next_run': _grants_next_run() if (_setting(conn, 'grants_enabled', '1') or '1') == '1' else '',
         'has_claude': bool(os.environ.get('ANTHROPIC_API_KEY', '').strip()),
     }
+
+
+# The weekly scan job runs Mondays at 8:41 Eastern (see the scheduler setup).
+GRANTS_SCAN_DOW, GRANTS_SCAN_HOUR, GRANTS_SCAN_MIN = 0, 8, 41
+
+
+def _grants_next_run():
+    now = now_eastern().replace(tzinfo=None)
+    days = (GRANTS_SCAN_DOW - now.weekday()) % 7
+    nxt = (now + _gr_dt.timedelta(days=days)).replace(hour=GRANTS_SCAN_HOUR, minute=GRANTS_SCAN_MIN, second=0, microsecond=0)
+    if nxt <= now:
+        nxt += _gr_dt.timedelta(days=7)
+    return nxt.strftime('%Y-%m-%d %H:%M')
 
 
 def _grants_date(v):
@@ -37988,7 +38010,8 @@ def _grants_weekly_job():
     finally:
         c.close()
     if on:
-        run_grants_scan('schedule')
+        res = run_grants_scan('schedule')
+        _sched_record('grants_weekly_scan', ok=not (res or {}).get('error'), result=res, error=(res or {}).get('error'))
 
 
 def _grants_deadline_reminders():
@@ -39608,6 +39631,10 @@ def cart_checkout():
         siblings = item.get('siblings') or []
         participant_count = 1 + len(siblings)
         basket = price * participant_count
+        _item_form = effective_form_type(conn, dict(prog), item)
+        if _item_form == 'open':
+            conn.close()
+            return jsonify({'error': f'Please add the participant\'s date of birth for {prog["name"]}.'}), 400
 
         # Program promo code
         prog_discount = 0
@@ -39665,6 +39692,7 @@ def cart_checkout():
             'promo_discount': prog_discount,
             'sibling_discount': sib_discount,
             'effective_price': effective,
+            'registration_form_type': _item_form,
             'payment_type': item.get('payment_type') or 'full',
             'deposit_amount': prog.get('deposit_amount') or 0,
         }
@@ -39764,7 +39792,7 @@ def cart_checkout():
              participant_count, siblings_json, custom_field_values,
              payment_type, balance_due, waitlist_position,
              allergies, pronouns, pickup_contacts, photo_consent,
-             emergency_contact_name, emergency_contact_phone, reviewed_fields)
+             emergency_contact_name, emergency_contact_phone, reviewed_fields, registration_form_type)
             VALUES (%s,%s,'registration',%s,
                     %s,%s,%s,%s,
                     %s,%s,%s,%s,
@@ -39772,7 +39800,7 @@ def cart_checkout():
                     %s,%s,%s,
                     %s,%s,%s,
                     %s,%s,%s,%s,
-                    %s,%s,%s)''',
+                    %s,%s,%s,%s)''',
             (rid, it['program_id'], status,
              it['child_first_name'], it['child_last_name'],
              it['child_dob'] or None, it['shirt_size'] or None,
@@ -39781,7 +39809,8 @@ def cart_checkout():
              it['participant_count'], _jc.dumps(it['siblings']), _jc.dumps(it.get('custom_field_values') or {}),
              'deposit' if use_deposit else 'full', balance_due, wpos,
              it['allergies'] or None, it['pronouns'] or None, it['pickup_contacts'] or None, it['photo_consent'],
-             it['emergency_contact_name'] or None, it['emergency_contact_phone'] or None, it['reviewed_fields']))
+             it['emergency_contact_name'] or None, it['emergency_contact_phone'] or None, it['reviewed_fields'],
+             it.get('registration_form_type') or 'youth'))
         reg_ids.append(rid)
         if status == 'confirmed':
             finalize_registration(conn, rid)
@@ -39971,24 +40000,58 @@ def package_sessions(p, pkg, rows):
     return [r for r in rows if r['id'] in ids]
 
 
+def _open_form_type(p, d, rows=None):
+    """For a class open to youth and adults together ('open'): the person's
+    age on the first day decides. Under 18 → 'youth' (a parent or guardian
+    signs up), 18 and over → 'adult'. No birthday yet → 'open'."""
+    import datetime as _od
+    dob = (d.get('child_dob') or '').strip()[:10]
+    try:
+        born = _od.date.fromisoformat(dob)
+    except ValueError:
+        return 'open'
+    ref = None
+    for r in (rows or []):
+        try:
+            x = _od.date.fromisoformat(str(r.get('start_date') or '')[:10])
+            ref = x if ref is None or x < ref else ref
+        except ValueError:
+            pass
+    if ref is None:
+        try:
+            ref = _od.date.fromisoformat(str(p.get('start_date') or '')[:10])
+        except ValueError:
+            ref = None
+    if ref is None or ref < today_eastern():
+        ref = today_eastern()
+    age = ref.year - born.year - ((ref.month, ref.day) < (born.month, born.day))
+    return 'youth' if age < 18 else 'adult'
+
+
 def effective_form_type(conn, p, d):
     """'youth' or 'adult' for this registration. The class's own setting,
     unless the picked dates say otherwise: any youth date makes it youth
-    (a guardian is needed), and all-adult dates make it adult."""
+    (a guardian is needed), and all-adult dates make it adult. A class or
+    date open to youth and adults together ('open') goes by the person's
+    birthday; with no birthday yet this returns 'open'."""
     base = p.get('registration_form_type') or 'youth'
     if not p.get('sessions_enabled'):
-        return base
+        return _open_form_type(p, d) if base == 'open' else base
     ids = [str(x) for x in (d.get('session_ids') or []) if x]
     if d.get('is_bundle'):
-        rows = fetchall(conn, "SELECT id, COALESCE(audience,'') AS audience FROM program_sessions WHERE program_id=%s AND status='open'", (p['id'],)) or []
+        rows = fetchall(conn, "SELECT id, COALESCE(audience,'') AS audience, start_date FROM program_sessions WHERE program_id=%s AND status='open'", (p['id'],)) or []
         pkg = next((x for x in program_packages(p) if x.get('id') == d.get('package_id')), None)
         if pkg: rows = package_sessions(p, pkg, rows)
     elif ids:
-        rows = fetchall(conn, "SELECT COALESCE(audience,'') AS audience FROM program_sessions WHERE program_id=%s AND id = ANY(%s)", (p['id'], ids)) or []
+        rows = fetchall(conn, "SELECT COALESCE(audience,'') AS audience, start_date FROM program_sessions WHERE program_id=%s AND id = ANY(%s)", (p['id'], ids)) or []
     else:
-        return base
+        return _open_form_type(p, d) if base == 'open' else base
     kinds = {(r['audience'] or base) for r in rows} or {base}
-    return 'youth' if 'youth' in kinds else 'adult'
+    if 'youth' in kinds:
+        return 'youth'
+    if 'open' in kinds:
+        return _open_form_type(p, d, rows)
+    return 'adult'
 
 
 def _save_session_theme(conn, pid, sid, d):
@@ -40008,7 +40071,7 @@ def _save_session_theme(conn, pid, sid, d):
             execute(conn, f'UPDATE program_sessions SET {_k}=%s WHERE id=%s AND program_id=%s', (_v, sid, pid))
     if 'audience' in d:
         aud = (d.get('audience') or '').strip()
-        execute(conn, 'UPDATE program_sessions SET audience=%s WHERE id=%s AND program_id=%s', (aud if aud in ('youth', 'adult') else '', sid, pid))
+        execute(conn, 'UPDATE program_sessions SET audience=%s WHERE id=%s AND program_id=%s', (aud if aud in ('youth', 'adult', 'open') else '', sid, pid))
 
 
 @app.route('/api/programs/<pid>/sessions/<sid>/theme', methods=['PUT'])
@@ -40109,7 +40172,7 @@ def generate_program_sessions(pid):
                 # class setup: several times on the same day, e.g. "Teens" 7–8 and "Adults" 8–9
                 _prefix = (d.get('name_prefix') or '').strip()[:60]
                 if _prefix: label = _prefix + ' · ' + label
-                _aud = d.get('audience') if d.get('audience') in ('youth', 'adult') else ''
+                _aud = d.get('audience') if d.get('audience') in ('youth', 'adult', 'open') else ''
                 execute(conn, '''INSERT INTO program_sessions
                     (id, program_id, name, day_of_week, start_time, end_time,
                      start_date, end_date, location, capacity, price_override, status, sort_order, audience)
@@ -43450,7 +43513,7 @@ def _build_and_start_scheduler():
         scheduler.add_job(_board_onboarding_reminders, CronTrigger(hour=9, minute=20), id='board_onboarding_reminders',
                           max_instances=1, coalesce=True)
         # Grants finder: weekly scan Monday morning, deadline nudges daily
-        scheduler.add_job(_grants_weekly_job, CronTrigger(day_of_week='mon', hour=8, minute=41), id='grants_weekly_scan',
+        scheduler.add_job(_grants_weekly_job, CronTrigger(day_of_week='mon', hour=GRANTS_SCAN_HOUR, minute=GRANTS_SCAN_MIN), id='grants_weekly_scan',
                           max_instances=1, coalesce=True)
         scheduler.add_job(_grants_deadline_reminders, CronTrigger(hour=9, minute=47), id='grants_deadline_reminders',
                           max_instances=1, coalesce=True)
@@ -56032,7 +56095,7 @@ def marquee_single_order_detail(rid):
     if err: return err
     import json as _jo3
     conn = get_db()
-    reg = fetchone(conn, '''SELECT pr.*, yp.name AS program_name, yp.registration_form_type
+    reg = fetchone(conn, '''SELECT pr.*, yp.name AS program_name, CASE WHEN yp.registration_form_type='open' OR COALESCE(yp.audience_mode,'')='mixed' THEN COALESCE(NULLIF(pr.registration_form_type,''), yp.registration_form_type) ELSE yp.registration_form_type END AS registration_form_type
         FROM program_registrations pr
         JOIN youth_programs yp ON yp.id=pr.program_id
         WHERE pr.id=%s''', (rid,))
@@ -57012,7 +57075,7 @@ def marquee_all_registrations():
     program_id = request.args.get('program_id')
     production_id = request.args.get('production_id')
     status = request.args.get('status')
-    q1 = '''SELECT pr.*, yp.name AS program_name, yp.registration_form_type,
+    q1 = '''SELECT pr.*, yp.name AS program_name, CASE WHEN yp.registration_form_type='open' OR COALESCE(yp.audience_mode,'')='mixed' THEN COALESCE(NULLIF(pr.registration_form_type,''), yp.registration_form_type) ELSE yp.registration_form_type END AS registration_form_type,
         yp.sessions_enabled, yp.price AS program_price, 'program' AS context_type,
         su.hold_status AS step_up_hold_status, su.amount AS step_up_amount
         FROM program_registrations pr
@@ -57152,7 +57215,7 @@ def program_sessions_summary(pid):
          AND status='waitlisted') AS waitlisted_count
         FROM program_sessions ps WHERE ps.program_id=%s
         ORDER BY ps.sort_order, ps.day_of_week, ps.start_time''', (pid, pid, pid))
-    regs = fetchall(conn, '''SELECT pr.*, yp.registration_form_type
+    regs = fetchall(conn, '''SELECT pr.*, CASE WHEN yp.registration_form_type='open' OR COALESCE(yp.audience_mode,'')='mixed' THEN COALESCE(NULLIF(pr.registration_form_type,''), yp.registration_form_type) ELSE yp.registration_form_type END AS registration_form_type
         FROM program_registrations pr
         JOIN youth_programs yp ON yp.id=pr.program_id
         WHERE pr.program_id=%s AND pr.session_ids != '[]'
@@ -57195,7 +57258,7 @@ def get_program_registrations(pid):
         if err: return err
     import json as _jreg
     conn = get_db()
-    regs = fetchall(conn, '''SELECT pr.*, yp.registration_form_type, yp.price AS program_price,
+    regs = fetchall(conn, '''SELECT pr.*, CASE WHEN yp.registration_form_type='open' OR COALESCE(yp.audience_mode,'')='mixed' THEN COALESCE(NULLIF(pr.registration_form_type,''), yp.registration_form_type) ELSE yp.registration_form_type END AS registration_form_type, yp.price AS program_price,
         su.hold_status AS step_up_hold_status, su.amount AS step_up_amount,
         TRIM(COALESCE(pm.first_name,'') || ' ' || COALESCE(pm.last_name,'')) AS possible_match_name, pm.dob AS possible_match_dob
         FROM program_registrations pr
